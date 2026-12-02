@@ -288,13 +288,7 @@ impl CodexDriver {
     }
 
     fn sandbox_and_approval(&self) -> (&'static str, &'static str) {
-        if self.opts.read_only || matches!(self.opts.permissions, Permissions::Coordinator | Permissions::ReadOnly | Permissions::Deny) {
-            ("read-only", "untrusted")
-        } else if self.opts.permissions == Permissions::Ask {
-            ("workspace-write", "untrusted")
-        } else {
-            ("workspace-write", "never")
-        }
+        sandbox_and_approval_for(&self.opts)
     }
 
     pub async fn new_session(&self) -> Result<SessionId> {
@@ -528,6 +522,18 @@ async fn write_json(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, v: &Value) -> R
     Ok(())
 }
 
+fn sandbox_and_approval_for(opts: &AgentOptions) -> (&'static str, &'static str) {
+    if opts.read_only || matches!(opts.permissions, Permissions::Coordinator | Permissions::ReadOnly | Permissions::Deny) {
+        ("read-only", "untrusted")
+    } else if opts.permissions == Permissions::Ask {
+        ("workspace-write", "untrusted")
+    } else {
+        // Normal worker threads run in their own git worktree with `permission_policy = "auto"`:
+        // give full host access (Nix daemon, Unix sockets, QEMU, git push, gh) matching Claude/ACP.
+        ("danger-full-access", "never")
+    }
+}
+
 /// Format an `McpServerSpec` into Codex's `-c mcp_servers.<name>={...}` TOML inline table.
 fn format_mcp_toml_override(m: &McpServerSpec) -> Option<String> {
     let (cmd, args) = m.command.split_first()?;
@@ -745,6 +751,26 @@ fn emit_file_changes(sh: &Shared, item: &Value) {
 mod tests {
     use super::super::*;
     use crate::config::{HarnessDef, Protocol};
+
+    #[test]
+    fn sandbox_policy_matches_permission_mode() {
+        assert_eq!(
+            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::Allow, ..Default::default() }),
+            ("danger-full-access", "never")
+        );
+        assert_eq!(
+            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::Ask, ..Default::default() }),
+            ("workspace-write", "untrusted")
+        );
+        assert_eq!(
+            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::ReadOnly, read_only: true, ..Default::default() }),
+            ("read-only", "untrusted")
+        );
+        assert_eq!(
+            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::Coordinator, ..Default::default() }),
+            ("read-only", "untrusted")
+        );
+    }
 
     #[test]
     fn swarm_mcp_override_auto_approves_tools() {

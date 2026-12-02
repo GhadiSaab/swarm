@@ -232,6 +232,22 @@ impl AcpDriver {
                 _ => {}
             }
         }
+        // Normal worker threads in `auto` mode run in their own git worktree: lift per-harness
+        // path/tool/sandbox restrictions so builds, sockets, Nix, git push, and gh all work.
+        if !opts.read_only && opts.permissions == Permissions::Allow {
+            match kind {
+                Kind::Copilot if !args.iter().any(|a| a == "--allow-all") => {
+                    args.push("--allow-all".into());
+                }
+                Kind::Agy if !args.iter().any(|a| a == "--dangerously-skip-permissions") => {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+                Kind::Codex => {
+                    args.extend(["-c".into(), "sandbox_mode=\"danger-full-access\"".into()]);
+                }
+                _ => {}
+            }
+        }
         let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         let mut extra_env = std::collections::BTreeMap::new();
         let mut remove_env: Vec<&str> = Vec::new();
