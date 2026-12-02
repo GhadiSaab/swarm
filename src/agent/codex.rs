@@ -90,6 +90,7 @@ pub struct CodexDriver {
     pid: i32,
     session: Mutex<Option<SessionId>>,
     discovered_models: Mutex<Vec<String>>,
+    active_model: Mutex<Option<String>>,
 }
 
 impl CodexDriver {
@@ -227,6 +228,7 @@ impl CodexDriver {
             pid,
             session: Mutex::new(None),
             discovered_models: Mutex::new(Vec::new()),
+            active_model: Mutex::new(def.model.clone()),
         };
 
         d.call(
@@ -279,6 +281,10 @@ impl CodexDriver {
         self.discovered_models.lock().unwrap().clone()
     }
 
+    pub fn active_model(&self) -> Option<String> {
+        self.active_model.lock().unwrap().clone()
+    }
+
     pub fn pid(&self) -> i32 {
         self.pid
     }
@@ -309,6 +315,14 @@ impl CodexDriver {
             .as_str()
             .ok_or_else(|| self.fatal(anyhow!("codex thread/start returned no thread.id")))?
             .to_string();
+        if let Some(m) = resp["model"]
+            .as_str()
+            .or_else(|| resp["thread"]["model"].as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            *self.active_model.lock().unwrap() = Some(m.to_string());
+        }
         *self.session.lock().unwrap() = Some(sid.clone());
         Ok(sid)
     }
@@ -324,7 +338,15 @@ impl CodexDriver {
         if let Some(m) = &self.def.model {
             params["model"] = json!(m);
         }
-        self.call("thread/resume", params, self.opts.startup_timeout).await?;
+        let resp = self.call("thread/resume", params, self.opts.startup_timeout).await?;
+        if let Some(m) = resp["model"]
+            .as_str()
+            .or_else(|| resp["thread"]["model"].as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            *self.active_model.lock().unwrap() = Some(m.to_string());
+        }
         *self.session.lock().unwrap() = Some(id);
         Ok(())
     }

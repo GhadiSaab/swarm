@@ -224,10 +224,11 @@ pub fn start(
         bail!("a thread needs a task");
     }
     let harness = harness_id(st, harness)?;
-    let (missing, name) = {
+    let (missing, name, default_model) = {
         let cfg = st.cfg();
         let def = cfg.harness(&harness).expect("harness_id returns configured ids");
         let name = def.name.clone();
+        let default_model = def.model.clone();
         let missing = if def.is_remote() {
             let ssh = crate::remote::ssh_bin();
             (!super::which(&ssh)).then(|| format!("{name} isn't available: ssh not found ({ssh})"))
@@ -235,12 +236,16 @@ pub fn start(
             let first = def.command.first().cloned().unwrap_or_default();
             (!super::which(&first)).then(|| format!("{name} isn't available: command not found ({first})"))
         };
-        (missing, name)
+        (missing, name, default_model)
     };
-    let model = model.map(str::trim).filter(|m| !m.is_empty()).map(|m| {
-        let avail = st.models_for(&harness);
-        crate::agent::resolve_model(m, &avail).unwrap_or_else(|| m.to_string())
-    });
+    let model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let avail = st.models_for(&harness);
+            crate::agent::resolve_model(m, &avail).unwrap_or_else(|| m.to_string())
+        })
+        .or(default_model);
     let (id, number) = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
@@ -277,7 +282,11 @@ pub fn start(
         Err(e) => missing.or(Some(format!("couldn't set up a separate copy of the project: {e:#}"))),
     };
     changed(st, id);
-    coordinator::post(st, project, Some(id), Role::System, &format!("Started thread #{number} \"{title}\" on {name}."));
+    let started_note = match model.as_deref() {
+        Some(m) => format!("Started thread #{number} \"{title}\" on {name} ({m})."),
+        None => format!("Started thread #{number} \"{title}\" on {name}."),
+    };
+    coordinator::post(st, project, Some(id), Role::System, &started_note);
     if let Some(reason) = missing {
         // keep the task in the thread's transcript so it can run once the harness exists
         coordinator::store_thread_message(st, project, id, from, task);
@@ -956,7 +965,8 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
-        if !a.has_exited() && a.harness().id == t.harness && a.harness().model == def.model {
+        let model_matches = a.harness().model == def.model || (def.model.is_some() && a.active_model() == def.model);
+        if !a.has_exited() && a.harness().id == t.harness && model_matches {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
@@ -999,6 +1009,12 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         }
     }
     st.record_models(&t.harness, agent.discovered_models());
+    if let Some(live) = agent.active_model().filter(|m| !m.is_empty()) {
+        if t.model.as_deref() != Some(live.as_str()) {
+            let _ = st.db().conn.execute("UPDATE threads SET model = ?1 WHERE id = ?2", params![live, t.id]);
+            changed(st, t.id);
+        }
+    }
     *slot.last_cum_usage.lock().unwrap() = (0, 0);
     let agent = Arc::new(agent);
     *slot.agent.lock().unwrap() = Some(agent.clone());
@@ -1211,6 +1227,13 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                 }
                 Ok(AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative }) => {
                     record_usage(st, slot, id, total_tokens, output_tokens, cost_usd, cumulative);
+                }
+                Ok(AgentEvent::ModelResolved(live)) => {
+                    let cur = st.db().thread(id).ok().and_then(|t| t.model);
+                    if !live.is_empty() && cur.as_deref() != Some(live.as_str()) {
+                        let _ = st.db().conn.execute("UPDATE threads SET model = ?1 WHERE id = ?2", params![live, id]);
+                        changed(st, id);
+                    }
                 }
                 Ok(AgentEvent::Error(e)) => problems.push(e),
                 Ok(AgentEvent::TurnEnded { .. }) => break,

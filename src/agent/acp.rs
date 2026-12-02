@@ -210,6 +210,7 @@ pub struct AcpDriver {
     session: Mutex<Option<SessionId>>,
     load_supported: bool,
     discovered_models: Mutex<Vec<String>>,
+    active_model: Mutex<Option<String>>,
     stale_turn: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -428,6 +429,7 @@ impl AcpDriver {
             session: Mutex::new(None),
             load_supported: false,
             discovered_models: Mutex::new(Vec::new()),
+            active_model: Mutex::new(def.model.clone()),
             stale_turn: Mutex::new(None),
         };
         let init = h
@@ -458,10 +460,27 @@ impl AcpDriver {
         self.discovered_models.lock().unwrap().clone()
     }
 
+    pub fn active_model(&self) -> Option<String> {
+        self.active_model.lock().unwrap().clone()
+    }
+
     fn record_models(&self, resp: &Value) {
         let found = extract_models(resp);
         if !found.is_empty() {
             *self.discovered_models.lock().unwrap() = found;
+        }
+        let cur = resp["models"]["currentModelId"]
+            .as_str()
+            .or_else(|| {
+                resp["configOptions"]
+                    .as_array()
+                    .and_then(|o| o.iter().find(|o| o["id"] == "model"))
+                    .and_then(|o| o["currentValue"].as_str())
+            })
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        if let Some(m) = cur {
+            *self.active_model.lock().unwrap() = Some(m.to_string());
         }
     }
 
@@ -595,12 +614,14 @@ impl AcpDriver {
                     })?;
                 if resp["models"]["currentModelId"].as_str() == Some(pick) {
                     eprintln!("swarm: {} model `{pick}` already current", self.def.id);
+                    *self.active_model.lock().unwrap() = Some(pick.to_string());
                     return Ok(());
                 }
                 eprintln!("swarm: {} model -> `{pick}` via session/set_model", self.def.id);
                 let req = UntypedMessage::new("session/set_model", json!({ "sessionId": sid, "modelId": pick }))
                     .map_err(|e| anyhow!("{e:?}"))?;
                 self.call_typed(req, Some(self.opts.startup_timeout), "session/set_model").await?;
+                *self.active_model.lock().unwrap() = Some(pick.to_string());
                 Ok(())
             }
             Kind::Agy | Kind::OpenCode | Kind::Other => {
@@ -612,6 +633,7 @@ impl AcpDriver {
                     .and_then(|o| o["currentValue"].as_str());
                 if current == Some(pick.as_str()) {
                     eprintln!("swarm: {} model `{pick}` already current", self.def.id);
+                    *self.active_model.lock().unwrap() = Some(pick);
                     return Ok(());
                 }
                 eprintln!("swarm: {} model -> `{pick}` via session/set_config_option", self.def.id);
@@ -629,6 +651,7 @@ impl AcpDriver {
                             format!("setting model `{pick}` on {} (available: {})", self.def.id, avail.join(", "))
                         }
                     })?;
+                *self.active_model.lock().unwrap() = Some(pick);
                 Ok(())
             }
         }

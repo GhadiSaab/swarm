@@ -43,6 +43,7 @@ struct Shared {
     pending_edits: Mutex<HashMap<String, (PathBuf, u32, u32)>>,
     got_text_delta: AtomicBool,
     session: Mutex<Option<SessionId>>,
+    active_model: Mutex<Option<String>>,
     turn_done: Mutex<Option<oneshot::Sender<(String, Option<String>)>>>,
     stderr_tail: Mutex<VecDeque<String>>,
 }
@@ -215,6 +216,7 @@ impl ClaudeDriver {
             pending_edits: Mutex::new(HashMap::new()),
             got_text_delta: AtomicBool::new(false),
             session: Mutex::new(resume),
+            active_model: Mutex::new(def.model.clone()),
             turn_done: Mutex::new(None),
             stderr_tail: Mutex::new(VecDeque::new()),
         });
@@ -265,6 +267,21 @@ impl ClaudeDriver {
                 };
                 if let Some(sid) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
                     *sh_read.session.lock().unwrap() = Some(sid.to_string());
+                }
+                let live_model = if v["type"].as_str() == Some("system") && v["subtype"].as_str() == Some("init") {
+                    v["model"].as_str()
+                } else if v["type"].as_str() == Some("assistant") {
+                    v["message"]["model"].as_str()
+                } else {
+                    None
+                };
+                if let Some(m) = live_model.map(str::trim).filter(|m| !m.is_empty() && !m.starts_with('<')) {
+                    let mut cur = sh_read.active_model.lock().unwrap();
+                    if cur.as_deref() != Some(m) {
+                        *cur = Some(m.to_string());
+                        drop(cur);
+                        sh_read.emit(AgentEvent::ModelResolved(m.to_string()));
+                    }
                 }
                 match v["type"].as_str() {
                     Some("control_response") => {
@@ -335,6 +352,10 @@ impl ClaudeDriver {
 
     pub fn discovered_models(&self) -> Vec<String> {
         self.discovered_models.lock().unwrap().clone()
+    }
+
+    pub fn active_model(&self) -> Option<String> {
+        self.shared.active_model.lock().unwrap().clone()
     }
 
     pub fn pid(&self) -> i32 {
@@ -783,7 +804,7 @@ for line in sys.stdin:
         }}), flush=True)
     elif t == "user":
         content = (m.get("message") or {}).get("content", "")
-        print(json.dumps({"type": "system", "subtype": "init", "session_id": "cl-sess-99"}), flush=True)
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "cl-sess-99", "model": "claude-haiku-5-5"}), flush=True)
         if content == "quota":
             print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "session_id": "cl-sess-99", "result": "You've hit your 5-hour limit"}), flush=True)
             continue
@@ -837,6 +858,7 @@ for line in sys.stdin:
         }
         assert_eq!(text, "mcp=True deny=True");
         assert_eq!(usage, Some((2550, 50, 0.12, false)));
+        assert_eq!(h.active_model().as_deref(), Some("claude-haiku-5-5"));
         // Quota error with subtype="success" and is_error=true must return Err!
         let err = h.prompt("quota".into()).await.unwrap_err().to_string();
         assert!(err.contains("5-hour limit"), "unexpected error: {err}");

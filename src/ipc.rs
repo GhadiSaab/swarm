@@ -309,6 +309,7 @@ pub enum Event {
     FileEdit { path: PathBuf, added: u32, removed: u32 },
     Permission { id: String, title: String },
     Usage { total_tokens: u64, output_tokens: u64, cost_usd: f64 },
+    ModelResolved { model: String },
     TurnEnded { stop_reason: String },
     Exited { error: Option<String> },
     Error { message: String },
@@ -366,6 +367,7 @@ impl From<crate::agent::AgentEvent> for Event {
             A::Usage { total_tokens, output_tokens, cost_usd, .. } => {
                 Event::Usage { total_tokens, output_tokens, cost_usd }
             }
+            A::ModelResolved(model) => Event::ModelResolved { model },
             A::Error(message) => Event::Error { message },
             A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason },
             A::Exited { error } => Event::Exited { error },
