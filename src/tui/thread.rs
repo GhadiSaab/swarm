@@ -4,15 +4,17 @@
 //! edits, tool lines, a spinner on the running tool).
 use super::theme;
 use super::widgets::{
-    self, barred, fit, key_hints, put, width, Btn, ChatLine, ChatLog, ModelHit, ModelMenu, ModelMenuAction, Spans,
-    TextInput,
+    self, fit, key_hints, put, width, Btn, ChatLine, ChatLog, ModelHit, ModelMenu, ModelMenuAction, Spans, TextInput,
 };
 use crate::ipc::{Event, MessageView, ThreadView};
 use crate::store::{Role, Thread, ThreadStatus};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
-use ratatui::widgets::{Block, BorderType, Widget};
+use ratatui::style::Style;
 use ratatui::Frame;
+
+/// Comfortable maximum prose reading measure inside the thread view.
+const MAX_MEASURE: u16 = 98;
 
 pub enum Action {
     None,
@@ -202,27 +204,28 @@ impl ThreadScreen {
     fn chat_lines(&self, w: u16, tick: u64) -> Vec<ChatLine> {
         let mut out = Vec::new();
         let text_w = w.saturating_sub(3).max(10);
-        let harness_bar = theme::fg(theme::hex(&self.harness_color, theme::GREEN));
+        let harness_color = theme::hex(&self.harness_color, theme::GREEN);
         let mut prev: Option<Role> = None;
         for m in &self.messages {
             match m.role {
-                Role::Coordinator | Role::User => {
+                Role::User => {
                     if !out.is_empty() {
                         out.push(ChatLine::blank());
                     }
-                    let (label, bar, color) = if m.role == Role::Coordinator && m.body.starts_with("From thread #") {
-                        ("◆ Peer thread", theme::fg(theme::BLUE), theme::BLUE)
-                    } else if m.role == Role::Coordinator {
-                        ("◉ Coordinator asked", theme::fg(theme::GOLD_DIM), theme::GOLD)
-                    } else {
-                        ("You", theme::fg(theme::BORDER), theme::FG)
-                    };
-                    out.push(ChatLine::new(vec![("▎ ".into(), bar), (label.into(), theme::bold(color))]));
-                    if m.role == Role::User {
-                        barred(&mut out, m.body.trim_end(), text_w, bar, theme::fg(theme::FG));
-                    } else {
-                        widgets::barred_md(&mut out, m.body.trim_end(), text_w, bar, theme::fg(theme::FG));
+                    out.push(ChatLine::new(vec![("  You".into(), theme::mute())]).with_bg(theme::SURFACE));
+                    widgets::surface_lines(&mut out, m.body.trim_end(), w, theme::SURFACE, theme::fg(theme::FG));
+                }
+                Role::Coordinator => {
+                    if !out.is_empty() {
+                        out.push(ChatLine::blank());
                     }
+                    let (label, bar, color) = if m.body.starts_with("From thread #") {
+                        ("◆ Peer thread", theme::fg(theme::BLUE), theme::BLUE)
+                    } else {
+                        ("◉ Coordinator asked", theme::fg(theme::GOLD_DIM), theme::GOLD)
+                    };
+                    out.push(ChatLine::new(vec![("▎ ".into(), bar), (label.into(), theme::bold(color))]).with_bg(theme::SURFACE));
+                    widgets::card_md(&mut out, m.body.trim_end(), text_w, bar, theme::SURFACE, theme::fg(theme::FG));
                 }
                 Role::Thread => {
                     // one label per answer, even when tool lines split the text
@@ -231,11 +234,10 @@ impl ThreadScreen {
                             out.push(ChatLine::blank());
                         }
                         out.push(ChatLine::new(vec![
-                            ("▎ ".into(), harness_bar),
-                            (format!("◆ {}", self.harness_name), theme::bold(theme::hex(&self.harness_color, theme::GREEN))),
+                            (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
                         ]));
                     }
-                    widgets::barred_md(&mut out, m.body.trim_end(), text_w, harness_bar, theme::fg(theme::FG));
+                    widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
                 Role::System => {
                     if !matches!(prev, Some(Role::Thread | Role::System)) {
@@ -243,11 +245,10 @@ impl ThreadScreen {
                             out.push(ChatLine::blank());
                         }
                         out.push(ChatLine::new(vec![
-                            ("▎ ".into(), harness_bar),
-                            (format!("◆ {}", self.harness_name), theme::bold(theme::hex(&self.harness_color, theme::GREEN))),
+                            (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
                         ]));
                     }
-                    activity_lines(&mut out, &m.body, text_w, harness_bar);
+                    activity_lines(&mut out, &m.body, w);
                 }
             }
             prev = Some(m.role);
@@ -258,16 +259,14 @@ impl ThreadScreen {
                     out.push(ChatLine::blank());
                 }
                 out.push(ChatLine::new(vec![
-                    ("▎ ".into(), harness_bar),
-                    (format!("◆ {}", self.harness_name), theme::bold(theme::hex(&self.harness_color, theme::GREEN))),
+                    (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
                 ]));
             }
             let what = self.activity.as_deref().map(|a| format!(" {a}…")).unwrap_or_else(|| " Working…".into());
             out.push(ChatLine::new(vec![
-                ("▎ ".into(), harness_bar),
-                ("  ".into(), theme::base()),
+                ("  ".into(), Style::default()),
                 (widgets::spinner(tick).into(), theme::fg(theme::GREEN)),
-                (fit(&what, text_w.saturating_sub(4)), theme::mute()),
+                (fit(&what, w.saturating_sub(4)), theme::mute()),
             ]));
         }
         // "ask" policy: the request waiting for the user, with its two answers
@@ -279,8 +278,13 @@ impl ThreadScreen {
         if let Some(what) = asking {
             let bar = theme::fg(theme::PINK);
             out.push(ChatLine::blank());
-            barred(&mut out, &format!("● {} wants to: {what}", self.harness_name), text_w, bar, theme::fg(theme::PINK));
-            out.push(ChatLine::new(vec![("▎ ".into(), bar)]).with_button("Allow", Btn::Answer(true)).with_button("Deny", Btn::Answer(false)));
+            widgets::card_lines(&mut out, &format!("● {} wants to: {what}", self.harness_name), w, bar, theme::SURFACE, theme::fg(theme::PINK));
+            out.push(
+                ChatLine::new(vec![("▎ ".into(), bar)])
+                    .with_bg(theme::SURFACE)
+                    .with_button("Allow", Btn::Answer(true))
+                    .with_button("Deny", Btn::Answer(false)),
+            );
         }
         out
     }
@@ -299,7 +303,7 @@ impl ThreadScreen {
         // header: ← project   ◆ title            ⠋ Working…  on Codex [· model] ▾
         let back = format!("← {}", if self.project_name.is_empty() { "Back" } else { self.project_name.as_str() });
         let back = fit(&back, area.width / 3);
-        let x = put(buf, 2, 1, right, &vec![(back.as_str(), theme::fg(theme::GOLD))]);
+        let x = put(buf, 2, 1, right, &vec![(back.as_str(), theme::mute())]);
         self.hits.push((Rect::new(1, 1, x.saturating_sub(1), 1), Hit::Back));
         let on = match self.thread.as_ref().and_then(|t| t.model.as_deref()) {
             Some(m) => format!("on {} · {} ▾", self.harness_name, fit(m, 20)),
@@ -307,7 +311,7 @@ impl ThreadScreen {
         };
         let mut status: Vec<(String, ratatui::style::Style)> =
             self.thread.as_ref().map(|t| widgets::status_spans(t.status, tick)).unwrap_or_default();
-        status.push(("  ".into(), theme::base()));
+        status.push(("  ".into(), Style::default()));
         let sw: u16 = status.iter().map(|(s, _)| width(s)).sum::<u16>() + width(&on);
         let sx = right.saturating_sub(sw);
         let ex = {
@@ -323,21 +327,20 @@ impl ThreadScreen {
         self.hits.push((Rect::new(ex, 1, width(&on), 1), Hit::Harness));
         let title = self.thread.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "…".into());
         let title = fit(&title, sx.saturating_sub(x + 6));
-        put(buf, x + 3, 1, sx.saturating_sub(2), &vec![("◆ ", theme::fg(theme::GREEN)), (title.as_str(), theme::bold(theme::GREEN))]);
-        buf.set_string(1, 2, "─".repeat(area.width.saturating_sub(2) as usize), theme::fg(theme::BORDER));
+        put(buf, x + 3, 1, sx.saturating_sub(2), &vec![("◆ ", theme::fg(theme::GREEN)), (title.as_str(), theme::bold(theme::FG))]);
+        buf.set_string(0, 2, "─".repeat(area.width as usize), theme::fg(theme::BORDER));
 
         let y_keys = widgets::keys_row(area);
         let box_y = y_keys.saturating_sub(4);
-        let chat = Rect::new(2, 4, area.width.saturating_sub(4), box_y.saturating_sub(5));
-        let boxr = Rect::new(1, box_y, area.width.saturating_sub(2), 3);
+        let margin = if area.width >= 80 { 4 } else { 2 };
+        let content_w = area.width.saturating_sub(margin * 2).clamp(1, MAX_MEASURE);
+        let content_x = (area.width.saturating_sub(content_w)) / 2;
+
+        let chat = Rect::new(content_x, 4, content_w, box_y.saturating_sub(5));
+        let boxr = Rect::new(content_x, box_y, content_w, 3);
         let focus = !self.model_menu.open;
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(if focus { theme::GREEN } else { theme::BORDER }))
-            .render(boxr, buf);
-        buf.set_string(boxr.x + 2, boxr.y + 1, "›", theme::fg(theme::GREEN));
         let placeholder = format!("Message {} in this thread…", self.harness_name);
-        self.input.draw(buf, boxr.x + 4, boxr.y + 1, boxr.width.saturating_sub(6), focus, &placeholder);
+        widgets::draw_composer(buf, boxr, &self.input, focus, theme::GREEN, &placeholder);
         if let Some(n) = &self.notice {
             let msg = fit(n, area.width.saturating_sub(4));
             widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
@@ -379,7 +382,7 @@ impl ThreadScreen {
 
 /// A stored activity line: `✎ path +a −r`, `• tool`, `✗ tool`, or a note
 /// ("Needs you: …", "Stopped with a problem: …").
-fn activity_lines(out: &mut Vec<ChatLine>, body: &str, w: u16, bar: ratatui::style::Style) {
+fn activity_lines(out: &mut Vec<ChatLine>, body: &str, w: u16) {
     let room = w.saturating_sub(2);
     if let Some(rest) = body.strip_prefix("✎ ") {
         // path, then "+a −r"
@@ -389,21 +392,20 @@ fn activity_lines(out: &mut Vec<ChatLine>, body: &str, w: u16, bar: ratatui::sty
         };
         let path = widgets::fit_left(&path, room.saturating_sub(width(&delta) + 5));
         out.push(ChatLine::new(vec![
-            ("▎ ".into(), bar),
             ("  ✎ ".into(), theme::fg(theme::GREEN)),
             (path, theme::fg(theme::GREEN)),
-            ("  ".into(), theme::base()),
-            (delta, theme::mute()),
+            ("  ".into(), Style::default()),
+            (delta, theme::faint()),
         ]));
         return;
     }
     if body.starts_with("• ") || body.starts_with("✗ ") {
-        out.push(ChatLine::new(vec![("▎ ".into(), bar), (fit(&format!("  {body}"), room), theme::mute())]));
+        out.push(ChatLine::new(vec![(fit(&format!("  {body}"), room), theme::mute())]));
         return;
     }
     let text = match body.strip_prefix("Needs you: ") {
         Some(q) => format!("● Waiting for your answer: {q}"),
         None => body.to_string(),
     };
-    barred(out, &text, w, bar, theme::fg(theme::PINK));
+    widgets::card_lines(out, &text, w, theme::fg(theme::PINK), theme::SURFACE, theme::fg(theme::PINK));
 }

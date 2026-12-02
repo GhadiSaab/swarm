@@ -415,20 +415,20 @@ impl Home {
                 1,
                 right + 1,
                 &vec![
-                    ("coordinator: ", theme::mute()),
-                    (&coord_text["coordinator: ".len()..], theme::fg(theme::GOLD)),
+                    ("coordinator: ", theme::faint()),
+                    (&coord_text["coordinator: ".len()..], theme::fg(theme::FG)),
                 ],
             );
             self.hits.push((Rect::new(start_x, 1, cw, 1), Hit::CoordPicker));
             if show_model {
                 model_px = start_x + cw + 2;
-                let m_style = if self.model.is_some() { theme::fg(theme::GOLD) } else { theme::fg(theme::FG) };
+                let m_style = if self.model.is_some() { theme::fg(theme::GOLD) } else { theme::mute() };
                 put(
                     buf,
                     model_px,
                     1,
                     right + 1,
-                    &vec![("model: ", theme::mute()), (&model_text["model: ".len()..], m_style)],
+                    &vec![("model: ", theme::faint()), (&model_text["model: ".len()..], m_style)],
                 );
                 self.hits.push((Rect::new(model_px, 1, mw, 1), Hit::ModelPicker));
             }
@@ -441,14 +441,15 @@ impl Home {
         let q = put_centered(buf, area, y_question, &vec![("What are you working on?", theme::mute())]);
         clear.push(widgets::pad(q, 2, 0));
 
-        // prompt box
+        // Spotlight-style elevated prompt bar
         let focused = self.focus == Focus::Prompt && !self.help && !self.coord_menu && !self.model_menu.open;
         let boxr = Rect::new(col.x, y_box, col.width, 3).intersection(area);
         self.prompt = boxr;
         clear.push(widgets::pad(boxr, 2, 0));
+        buf.set_style(boxr, theme::surface());
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::fg(if focused { theme::GOLD } else { theme::GOLD_DIM }))
+            .border_style(Style::new().fg(if focused { theme::GOLD } else { theme::BORDER }).bg(theme::SURFACE))
             .render(boxr, buf);
         if boxr.height == 3 {
             self.draw_input(buf, boxr, focused, tick);
@@ -461,7 +462,7 @@ impl Home {
                 spin = widgets::spinner(tick);
                 vec![(spin, theme::fg(theme::GOLD)), (" starting your project…", theme::mute())]
             } else {
-                vec![("⏎ starts a new project in the current folder · the coordinator names it", theme::mute())]
+                vec![("⏎ starts a new project in the current folder · the coordinator names it", theme::faint())]
             };
             let r = put_centered(buf, area, y_hint, &hint);
             clear.push(widgets::pad(r, 2, 0));
@@ -584,11 +585,11 @@ impl Home {
         let x = px.min(area.right().saturating_sub(w + 1));
         let r = Rect::new(x, 2, w, h);
         Clear.render(r, buf);
-        buf.set_style(r, theme::base());
+        buf.set_style(r, theme::surface());
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::GOLD))
-            .title(ratatui::text::Span::styled(" coordinator ", theme::bold(theme::GOLD)))
+            .border_style(theme::fg(theme::BORDER))
+            .title(ratatui::text::Span::styled(" coordinator ", theme::bold(theme::FG)))
             .render(r, buf);
         for (i, c) in self.coordinators.iter().enumerate() {
             let y = r.y + 1 + i as u16;
@@ -714,11 +715,11 @@ fn draw_help(buf: &mut ratatui::buffer::Buffer, area: Rect) {
     let h = (lines.len() as u16 + 4).min(area.height);
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     Clear.render(r, buf);
-    buf.set_style(r, theme::base());
+    buf.set_style(r, theme::surface());
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::fg(theme::BORDER))
-        .title(ratatui::text::Line::styled(" help ", theme::bold(theme::GOLD)))
+        .title(ratatui::text::Line::styled(" help ", theme::bold(theme::FG)))
         .render(r, buf);
     for (i, (k, what)) in lines.iter().enumerate() {
         let y = r.y + 2 + i as u16;

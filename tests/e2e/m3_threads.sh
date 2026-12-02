@@ -126,7 +126,7 @@ wait_cmd 15 '[ "$(finished $pid)" = 4 ]' || fail "no report for the queued messa
 wait_cmd 5 '[ "$(status_of $pid 1)" = done ]' || fail "thread not done after its inbox emptied"
 [ "$(nthreads $pid)" = 2 ] || fail "forwarding created a thread"
 wait_for 'fake-w1 heard: also count lines' 10 || fail "forwarded report not on screen"
-chat "$pid" | grep -q 'list_threads -> \[{"id":1,"title":"Count words","harness":"fake-w1","status":"working"},{"id":2,.*"status":"done"}\]' \
+chat "$pid" | grep -q 'list_threads -> \[{"id":1,"title":"Count words","harness":"fake-w1",.*"status":"working"},{"id":2,.*"status":"done"}\]' \
   || fail "list_threads output wrong: $(chat $pid | grep list_threads)"
 
 # A4. read_thread, mark_needs_you, stop_thread, memory

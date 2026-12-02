@@ -1,35 +1,45 @@
-//! "Constellation" palette: deep navy sky, gold for swarm/the coordinator,
-//! one color per thread state.
+//! Apple-inspired neutral graphite dark palette:
+//! depth through layered tonal surfaces (BG → SURFACE → SELECT_BG),
+//! calm off-white typography, faint hairlines, and calibrated semantic accents.
 use ratatui::style::{Color, Modifier, Style};
 
-pub const BG: Color = Color::Rgb(0x07, 0x09, 0x0f);
-pub const FG: Color = Color::Rgb(0xd8, 0xe0, 0xf0);
-/// FG at half strength over BG (the mockup's `.mute`).
-pub const MUTE: Color = Color::Rgb(0x70, 0x75, 0x80);
-pub const BORDER: Color = Color::Rgb(0x2b, 0x35, 0x50);
-pub const GOLD: Color = Color::Rgb(0xff, 0xc6, 0x6b);
-/// Gold border when the prompt doesn't have focus.
-pub const GOLD_DIM: Color = Color::Rgb(0x6e, 0x58, 0x36);
-/// working
-pub const GREEN: Color = Color::Rgb(0x6b, 0xff, 0xb0);
-/// done
-pub const BLUE: Color = Color::Rgb(0x7a, 0xa8, 0xff);
-/// needs you
-pub const PINK: Color = Color::Rgb(0xff, 0x6b, 0x9d);
-/// highlighted list row
-pub const SELECT_BG: Color = Color::Rgb(0x12, 0x19, 0x2b);
+/// Base canvas (deep obsidian graphite).
+pub const BG: Color = Color::Rgb(0x0d, 0x0f, 0x14);
+/// Elevated surface (sidebar, composer, inline cards, menus).
+pub const SURFACE: Color = Color::Rgb(0x14, 0x17, 0x20);
+/// Raised / selected surface (highlighted row, active pill).
+pub const SELECT_BG: Color = Color::Rgb(0x1e, 0x23, 0x30);
+/// Subtle button fill.
+pub const BUTTON_BG: Color = Color::Rgb(0x21, 0x28, 0x38);
 
-/// Star brightness levels, faintest first.
+/// Primary text (calibrated off-white, zero halation).
+pub const FG: Color = Color::Rgb(0xe8, 0xec, 0xf2);
+/// Secondary text (metadata, subtitles, muted labels).
+pub const MUTE: Color = Color::Rgb(0x7c, 0x83, 0x92);
+/// Quiet chrome (placeholders, key hints, micro-labels).
+pub const FAINT: Color = Color::Rgb(0x5c, 0x63, 0x73);
+/// Hairline dividers and quiet borders.
+pub const BORDER: Color = Color::Rgb(0x23, 0x28, 0x36);
+
+/// Warm champagne accent (swarm brand, active focus, coordinator).
+pub const GOLD: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
+/// Subdued accent when unfocused.
+pub const GOLD_DIM: Color = Color::Rgb(0x6e, 0x5f, 0x43);
+/// Working / applied (calibrated sage-mint).
+pub const GREEN: Color = Color::Rgb(0x6b, 0xd1, 0x9c);
+/// Done / interactive links (calibrated sky blue).
+pub const BLUE: Color = Color::Rgb(0x6f, 0xa8, 0xff);
+/// Attention / needs you (calibrated coral-rose).
+pub const PINK: Color = Color::Rgb(0xf0, 0x71, 0x8a);
+
+/// Star brightness levels for Home's quiet night sky.
 pub const STARS: [Color; 3] = [
-    Color::Rgb(0x26, 0x2d, 0x44),
-    Color::Rgb(0x42, 0x4c, 0x6c),
-    Color::Rgb(0x7c, 0x88, 0xaa),
+    Color::Rgb(0x24, 0x29, 0x36),
+    Color::Rgb(0x3c, 0x44, 0x57),
+    Color::Rgb(0x73, 0x7c, 0x92),
 ];
-/// Peak color of a twinkling star (warm white).
-pub const STAR_PEAK: Color = Color::Rgb(0xff, 0xf1, 0xd0);
-
-/// Background of inline buttons ("Open thread").
-pub const BUTTON_BG: Color = Color::Rgb(0x1a, 0x24, 0x3d);
+/// Peak color of a twinkling star (warm silver-ivory).
+pub const STAR_PEAK: Color = Color::Rgb(0xf3, 0xea, 0xd8);
 
 pub fn button() -> Style {
     Style::new().fg(BLUE).bg(BUTTON_BG).add_modifier(Modifier::BOLD)
@@ -39,12 +49,20 @@ pub fn base() -> Style {
     Style::new().fg(FG).bg(BG)
 }
 
+pub fn surface() -> Style {
+    Style::new().fg(FG).bg(SURFACE)
+}
+
 pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
 }
 
 pub fn mute() -> Style {
     fg(MUTE)
+}
+
+pub fn faint() -> Style {
+    fg(FAINT)
 }
 
 pub fn bold(c: Color) -> Style {
@@ -63,9 +81,9 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-/// Inline code and code blocks: a darker band.
+/// Inline code and code blocks: a subtle raised band.
 pub fn code() -> Style {
-    Style::default().fg(Color::Rgb(0xc8, 0xd6, 0xff)).bg(Color::Rgb(0x13, 0x1a, 0x2c))
+    Style::default().fg(Color::Rgb(0xcf, 0xd8, 0xea)).bg(Color::Rgb(0x18, 0x1d, 0x29))
 }
 
 /// "#rrggbb" → a color; `fallback` when it doesn't parse.

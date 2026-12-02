@@ -104,9 +104,9 @@ pub fn key_hints(buf: &mut Buffer, area: Rect, y: u16, hints: &[(&str, &str)]) -
         if i > 0 {
             spans.push((gap, Style::new()));
         }
-        spans.push((k, theme::bold(theme::GOLD)));
+        spans.push((k, theme::bold(theme::MUTE)));
         spans.push((" ", Style::new()));
-        spans.push((label, theme::mute()));
+        spans.push((label, theme::faint()));
     }
     put_centered(buf, area, y, &spans)
 }
@@ -339,6 +339,20 @@ impl TextInput {
     /// Draw on row `y` from `x`, `room` columns wide, scrolled so the cursor shows.
     /// Shows `placeholder` (muted) when empty.
     pub fn draw(&self, buf: &mut Buffer, x: u16, y: u16, room: u16, cursor_on: bool, placeholder: &str) {
+        self.draw_accent(buf, x, y, room, cursor_on, theme::GOLD, placeholder);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_accent(
+        &self,
+        buf: &mut Buffer,
+        x: u16,
+        y: u16,
+        room: u16,
+        cursor_on: bool,
+        accent: ratatui::style::Color,
+        placeholder: &str,
+    ) {
         let room = room as usize;
         if room < 2 {
             return;
@@ -346,9 +360,9 @@ impl TextInput {
         let cw = |c: &char| c.width().unwrap_or(0);
         if self.chars.is_empty() {
             if cursor_on {
-                buf.set_string(x, y, "▌", theme::fg(theme::GOLD));
+                buf.set_string(x, y, "▌", theme::fg(accent));
             }
-            buf.set_stringn(x + 2, y, placeholder, room.saturating_sub(2), theme::mute());
+            buf.set_stringn(x + 2, y, placeholder, room.saturating_sub(2), theme::faint());
             return;
         }
         let room = room - 1; // a column for the cursor
@@ -370,9 +384,33 @@ impl TextInput {
             cx += w;
         }
         if cursor_on && self.cursor == self.chars.len() {
-            buf.set_string(cx, y, "▌", theme::fg(theme::GOLD));
+            buf.set_string(cx, y, "▌", theme::fg(accent));
         }
     }
+}
+
+/// Borderless elevated surface composer bar (3 rows tall, subtle left focus edge).
+pub fn draw_composer(
+    buf: &mut Buffer,
+    area: Rect,
+    input: &TextInput,
+    focused: bool,
+    accent: ratatui::style::Color,
+    placeholder: &str,
+) {
+    if area.width < 6 || area.height == 0 {
+        return;
+    }
+    buf.set_style(area, theme::surface());
+    let edge_color = if focused { accent } else { theme::BORDER };
+    let edge_style = Style::new().fg(edge_color).bg(theme::SURFACE);
+    for y in area.y..area.bottom() {
+        buf.set_string(area.x, y, "▎", edge_style);
+    }
+    let mid = area.y + area.height / 2;
+    let prompt_style = Style::new().fg(if focused { accent } else { theme::FAINT }).bg(theme::SURFACE);
+    buf.set_string(area.x + 2, mid, "›", prompt_style);
+    input.draw_accent(buf, area.x + 4, mid, area.width.saturating_sub(6), focused, accent, placeholder);
 }
 
 // ---------------------------------------------------------------- thread status
@@ -405,21 +443,28 @@ pub enum Btn {
     Answer(bool),
 }
 
-/// One chat row: styled text, plus clickable buttons on it.
+/// One chat row: styled text, optional elevated surface fill, plus clickable buttons on it.
 #[derive(Default)]
 pub struct ChatLine {
     pub spans: Vec<(String, Style)>,
     /// (column offset in the row, width, what it does)
     pub buttons: Vec<(u16, u16, Btn)>,
+    /// Optional row background fill (e.g., `Some(theme::SURFACE)` for tinted user strips/cards).
+    pub bg: Option<ratatui::style::Color>,
 }
 
 impl ChatLine {
     pub fn new(spans: Vec<(String, Style)>) -> ChatLine {
-        ChatLine { spans, buttons: Vec::new() }
+        ChatLine { spans, buttons: Vec::new(), bg: None }
     }
 
     pub fn blank() -> ChatLine {
         ChatLine::default()
+    }
+
+    pub fn with_bg(mut self, bg: ratatui::style::Color) -> ChatLine {
+        self.bg = Some(bg);
+        self
     }
 
     /// Append a button (`label` padded, button colors), after a space if one came before.
@@ -487,6 +532,9 @@ impl ChatLog {
         let mut buttons = Vec::new();
         for (i, line) in lines.iter().skip(first).take(h).enumerate() {
             let y = r.y + i as u16;
+            if let Some(bg) = line.bg {
+                buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(bg));
+            }
             let spans: Spans = line.spans.iter().map(|(t, s)| (t.as_str(), *s)).collect();
             put(buf, r.x, y, r.right(), &spans);
             for &(x, w, action) in &line.buttons {
@@ -497,18 +545,33 @@ impl ChatLog {
             }
         }
         if self.scroll_up > 0 {
-            let more = format!("↓ {} more lines", self.scroll_up);
+            let more = format!(" ↓ {} more lines ", self.scroll_up);
             let w = width(&more);
-            put(buf, r.right().saturating_sub(w), r.bottom().saturating_sub(1), r.right(), &vec![(more.as_str(), theme::bold(theme::GOLD))]);
+            put(
+                buf,
+                r.right().saturating_sub(w),
+                r.bottom().saturating_sub(1),
+                r.right(),
+                &vec![(more.as_str(), Style::new().fg(theme::GOLD).bg(theme::SELECT_BG))],
+            );
         }
         buttons
     }
 }
 
-/// Wrapped body lines behind a colored bar.
-pub fn barred(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style: Style) {
-    for l in wrap(text, w) {
-        out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, style)]));
+/// Wrapped plain text lines on an elevated surface band (`bg: SURFACE`), inset by 2 cols.
+pub fn surface_lines(out: &mut Vec<ChatLine>, text: &str, w: u16, bg: ratatui::style::Color, style: Style) {
+    let inner = w.saturating_sub(4).max(1);
+    for l in wrap(text, inner) {
+        out.push(ChatLine::new(vec![("  ".into(), Style::default()), (l, style)]).with_bg(bg));
+    }
+}
+
+/// Wrapped plain text lines on an elevated surface band with a thin colored left bar.
+pub fn card_lines(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, bg: ratatui::style::Color, style: Style) {
+    let inner = w.saturating_sub(4).max(1);
+    for l in wrap(text, inner) {
+        out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, style)]).with_bg(bg));
     }
 }
 
@@ -648,7 +711,23 @@ fn is_hr(line: &str) -> bool {
 
 /// Render a Markdown table: uses aligned Unicode box borders when columns fit legibly,
 /// or structured per-row cards when the table has too many wide columns for `w`.
-fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>], w: u16, bar: Style, style: Style) {
+fn render_table(
+    out: &mut Vec<ChatLine>,
+    headers: &[String],
+    rows: &[Vec<String>],
+    w: u16,
+    bar: Option<Style>,
+    bg: Option<ratatui::style::Color>,
+    style: Style,
+) {
+    let make_line = |mut spans: Vec<(String, Style)>| {
+        if let Some(b) = bar {
+            spans.insert(0, ("▎ ".into(), b));
+        }
+        let mut cl = ChatLine::new(spans);
+        cl.bg = bg;
+        cl
+    };
     let ncols = headers.len();
     if ncols == 0 {
         return;
@@ -714,7 +793,7 @@ fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>
                 s.push_str(&"─".repeat(cw as usize + 2));
             }
             s.push_str(r);
-            ChatLine::new(vec![("▎ ".into(), bar), (s, border_st)])
+            make_line(vec![(s, border_st)])
         };
         let render_row = |out: &mut Vec<ChatLine>, cells: &[String], cell_style: Style| -> usize {
             let wrapped: Vec<Vec<Vec<(String, Style)>>> = (0..ncols)
@@ -737,7 +816,7 @@ fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>
                 .collect();
             let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
             for li in 0..height {
-                let mut row_spans = vec![("▎ ".into(), bar), ("│".into(), border_st)];
+                let mut row_spans = vec![("│".into(), border_st)];
                 for c in 0..ncols {
                     row_spans.push((" ".into(), cell_style));
                     let mut used = 0u16;
@@ -753,7 +832,7 @@ fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>
                     }
                     row_spans.push((" │".into(), border_st));
                 }
-                out.push(ChatLine::new(row_spans));
+                out.push(make_line(row_spans));
             }
             height
         };
@@ -774,14 +853,14 @@ fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>
         let title_style = style.add_modifier(ratatui::style::Modifier::BOLD);
         for (ri, r) in rows.iter().enumerate() {
             if ri > 0 {
-                out.push(ChatLine::new(vec![("▎ ".into(), bar)]));
+                out.push(make_line(Vec::new()));
             }
             let first = r.first().map(String::as_str).unwrap_or("").trim();
             let head_text = if first.is_empty() { format!("Row {}", ri + 1) } else { replace_html_breaks(first).replace('\n', " ") };
             for (i, mut spans) in wrap_spans(&md_inline(&head_text, title_style), w.saturating_sub(2).max(1)).into_iter().enumerate() {
-                let mut line = vec![("▎ ".into(), bar), (if i == 0 { "▸ ".into() } else { "  ".into() }, theme::fg(theme::GOLD))];
+                let mut line = vec![(if i == 0 { "▸ ".into() } else { "  ".into() }, theme::fg(theme::GOLD))];
                 line.append(&mut spans);
-                out.push(ChatLine::new(line));
+                out.push(make_line(line));
             }
             for c in 1..ncols {
                 let val_raw = r.get(c).map(String::as_str).unwrap_or("").trim();
@@ -796,26 +875,26 @@ fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>
                 if sublines.len() == 1 && kw + 12 < w {
                     let wrapped = wrap_spans(&md_inline(sublines[0], style), w.saturating_sub(kw).max(1));
                     for (i, mut spans) in wrapped.into_iter().enumerate() {
-                        let mut line = vec![("▎ ".into(), bar)];
+                        let mut line = Vec::new();
                         if i == 0 {
                             line.push((key_label.clone(), theme::mute()));
                         } else {
                             line.push((" ".repeat(kw as usize), style));
                         }
                         line.append(&mut spans);
-                        out.push(ChatLine::new(line));
+                        out.push(make_line(line));
                     }
                 } else {
                     for mut kspans in wrap_spans(&[(format!("{key}:"), theme::mute())], w.saturating_sub(2).max(1)) {
-                        let mut line = vec![("▎ ".into(), bar), ("  ".into(), style)];
+                        let mut line = vec![("  ".into(), style)];
                         line.append(&mut kspans);
-                        out.push(ChatLine::new(line));
+                        out.push(make_line(line));
                     }
                     for sub in sublines {
                         for mut spans in wrap_spans(&md_inline(sub, style), w.saturating_sub(4).max(1)) {
-                            let mut line = vec![("▎ ".into(), bar), ("    ".into(), style)];
+                            let mut line = vec![("    ".into(), style)];
                             line.append(&mut spans);
-                            out.push(ChatLine::new(line));
+                            out.push(make_line(line));
                         }
                     }
                 }
@@ -863,9 +942,39 @@ pub fn wrap_spans(spans: &[(String, Style)], w: u16) -> Vec<Vec<(String, Style)>
     lines
 }
 
-/// Like `barred`, with markdown-lite: **bold**, *italic*, `code`, "- " bullets, "# " headings,
-/// `---` dividers, `<br>` breaks, adaptive pipe tables, and ``` code blocks.
+/// Borderless markdown prose (coordinator and thread replies).
+pub fn prose_md(out: &mut Vec<ChatLine>, text: &str, w: u16, style: Style) {
+    md_lines(out, text, w, None, None, style);
+}
+
+/// Markdown inside a subtle tinted surface block with an accent left bar (inline thread cards).
+pub fn card_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, bg: ratatui::style::Color, style: Style) {
+    md_lines(out, text, w, Some(bar), Some(bg), style);
+}
+
+#[cfg(test)]
 pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style: Style) {
+    md_lines(out, text, w, Some(bar), None, style);
+}
+
+/// Markdown-lite renderer: **bold**, *italic*, `code`, "- " bullets, "# " headings,
+/// `---` dividers, `<br>` breaks, adaptive pipe tables, and ``` code blocks.
+fn md_lines(
+    out: &mut Vec<ChatLine>,
+    text: &str,
+    w: u16,
+    bar: Option<Style>,
+    bg: Option<ratatui::style::Color>,
+    style: Style,
+) {
+    let make_line = |mut spans: Vec<(String, Style)>| {
+        if let Some(b) = bar {
+            spans.insert(0, ("▎ ".into(), b));
+        }
+        let mut cl = ChatLine::new(spans);
+        cl.bg = bg;
+        cl
+    };
     let lines: Vec<&str> = text.lines().collect();
     let mut in_code = false;
     let mut i = 0;
@@ -878,7 +987,7 @@ pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style:
         }
         if in_code {
             let shown = fit(&format!(" {line} "), w);
-            out.push(ChatLine::new(vec![("▎ ".into(), bar), (shown, theme::code())]));
+            out.push(make_line(vec![(shown, theme::code())]));
             i += 1;
             continue;
         }
@@ -901,7 +1010,7 @@ pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style:
                             break;
                         }
                     }
-                    render_table(out, &headers, &rows, w, bar, style);
+                    render_table(out, &headers, &rows, w, bar, bg, style);
                     i = j;
                     continue;
                 }
@@ -909,7 +1018,7 @@ pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style:
         }
         if is_hr(line) {
             let rule = "─".repeat(w.clamp(8, 48) as usize);
-            out.push(ChatLine::new(vec![("▎ ".into(), bar), (rule, theme::fg(theme::BORDER))]));
+            out.push(make_line(vec![(rule, theme::fg(theme::BORDER))]));
             i += 1;
             continue;
         }
@@ -925,18 +1034,18 @@ pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style:
                 (String::new(), sub, style)
             };
             if rest.is_empty() && prefix.is_empty() {
-                out.push(ChatLine::new(vec![("▎ ".into(), bar)]));
+                out.push(make_line(Vec::new()));
                 continue;
             }
             let pw = width(&prefix);
             for (li, mut spans) in wrap_spans(&md_inline(rest, st), w.saturating_sub(pw).max(1)).into_iter().enumerate() {
                 let lead = if li == 0 { prefix.clone() } else { " ".repeat(pw as usize) };
-                let mut row = vec![("▎ ".into(), bar)];
+                let mut row = Vec::new();
                 if !lead.is_empty() {
-                    row.push((lead, st));
+                    row.push((lead, if li == 0 && prefix.ends_with("• ") { theme::mute() } else { st }));
                 }
                 row.append(&mut spans);
-                out.push(ChatLine::new(row));
+                out.push(make_line(row));
             }
         }
         i += 1;
@@ -1080,11 +1189,11 @@ impl ModelMenu {
         let x = anchor_x.min(area.right().saturating_sub(w + 1));
         let r = Rect::new(x, anchor_y, w, h);
         Clear.render(r, buf);
-        buf.set_style(r, theme::base());
+        buf.set_style(r, theme::surface());
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::GOLD))
-            .title(ratatui::text::Span::styled(format!(" {title} "), theme::bold(theme::GOLD)))
+            .border_style(theme::fg(theme::BORDER))
+            .title(ratatui::text::Span::styled(format!(" {title} "), theme::bold(theme::FG)))
             .render(r, buf);
 
         let mut hits = Vec::new();
