@@ -106,6 +106,226 @@ pub fn coordinator_allows(kind: Option<&str>, title: &str) -> bool {
     }
 }
 
+/// Permission policy for read-only (`Kind::Direct`) research threads: strictly rejects
+/// edits, deletes, moves, and mutating commands, while allowing read-only tools, swarm
+/// peer tools, and strictly verified read-only shell commands (e.g. `gh issue view`,
+/// `git log`, `find ... | sort`).
+pub fn readonly_allows(kind: Option<&str>, title: &str) -> bool {
+    match kind {
+        Some("edit" | "delete" | "move") => false,
+        Some("execute") => swarm_tool_title(title) == Some(true) || is_safe_readonly_command(title),
+        Some("read" | "search" | "think" | "fetch") => true,
+        _ => swarm_tool_title(title).is_some(),
+    }
+}
+
+/// Split a shell command into pipeline segments (`|`), rejecting dangerous syntax:
+/// newlines, redirections (`<`, `>`), chaining (`;`, `&&`, `||`, `&`), subshells (`(...)`,
+/// `$(...)`, backticks), and unclosed quotes.
+fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() || cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
+        return None;
+    }
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '`' => return None,
+                '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
+                '\\' => {
+                    let next = chars.next()?;
+                    cur.push(next);
+                }
+                _ => cur.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                cur.push(next);
+                in_word = true;
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    return None; // `||` chaining
+                }
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                if words.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut words));
+            }
+            ';' | '&' | '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
+            '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            _ => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if in_word {
+        words.push(cur);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    segments.push(words);
+    Some(segments)
+}
+
+fn is_safe_readonly_segment(words: &[String]) -> bool {
+    let Some((prog, args)) = words.split_first() else { return false };
+    // Never allow path-qualified executables like `./script` or `/tmp/x`.
+    if prog.contains('/') {
+        return false;
+    }
+    match prog.as_str() {
+        "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat"
+        | "file" | "basename" | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du"
+        | "df" | "rev" | "column" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "jq" => true,
+        "sort" => !args.iter().any(|a| a == "-o" || a.starts_with("-o") || a == "--output" || a.starts_with("--output=")),
+        "uniq" => {
+            // `uniq INPUT OUTPUT` writes OUTPUT; allow at most 1 positional argument.
+            let positional = args.iter().filter(|a| !a.starts_with('-')).count();
+            positional <= 1
+        }
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls"
+            )
+        }),
+        "sed" => {
+            // Only allow `sed -n '<range>p' [files...]` (no `-i`, no `-f`, no write/exec commands).
+            let mut has_n = false;
+            let mut rest = Vec::new();
+            for a in args {
+                match a.as_str() {
+                    "-n" | "--quiet" | "--silent" => has_n = true,
+                    s if s.starts_with('-') => return false,
+                    _ => rest.push(a.as_str()),
+                }
+            }
+            if !has_n || rest.is_empty() {
+                return false;
+            }
+            let script = rest[0];
+            !script.is_empty()
+                && script.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | ';' | 'p' | 'q' | '=' | ' '))
+        }
+        "git" => {
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-C" => i += 2,
+                    "--no-pager" | "-P" => i += 1,
+                    s if s.starts_with('-') => return false, // blocks `-c core.pager=...` etc.
+                    _ => break,
+                }
+            }
+            let Some(sub) = args.get(i).map(String::as_str) else { return false };
+            let sub_args = &args[i + 1..];
+            match sub {
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+                | "cat-file" | "describe" | "shortlog" | "blame" | "grep" | "merge-base"
+                | "rev-list" | "name-rev" | "check-ignore" | "ls-remote" | "for-each-ref"
+                | "show-ref" => true,
+                "branch" => sub_args.iter().all(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-a" | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-l"
+                            | "--list"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                            | "--show-current"
+                            | "--merged"
+                            | "--no-merged"
+                    ) || a.starts_with("--format=")
+                        || a.starts_with("--sort=")
+                }),
+                "tag" => sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("-l" | "--list")),
+                "remote" => {
+                    sub_args.is_empty()
+                        || matches!(sub_args.first().map(String::as_str), Some("-v" | "--verbose" | "show" | "get-url"))
+                }
+                _ => false,
+            }
+        }
+        "gh" => match args.first().map(String::as_str) {
+            Some("status" | "search") => true,
+            Some("issue") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "status")),
+            Some("pr") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "status" | "diff" | "checks")),
+            Some("repo" | "release" | "run" | "workflow") => {
+                matches!(args.get(1).map(String::as_str), Some("view" | "list"))
+            }
+            _ => false,
+        },
+        "cargo" => matches!(args.first().map(String::as_str), Some("metadata" | "tree" | "pkgid")),
+        _ => false,
+    }
+}
+
+/// Strictly check whether a shell command string consists solely of safe read-only inspection
+/// commands (optionally piped together) with no redirections, mutations, or command chaining.
+/// Also unwraps a single outer shell invocation like `/bin/zsh -lc 'git log -n 5'`.
+pub fn is_safe_readonly_command(cmd: &str) -> bool {
+    let Some(segments) = split_safe_pipeline(cmd) else {
+        return false;
+    };
+    if segments.len() == 1 && segments[0].len() == 3 {
+        let shell = segments[0][0].rsplit('/').next().unwrap_or("");
+        if matches!(shell, "sh" | "bash" | "zsh" | "dash") && matches!(segments[0][1].as_str(), "-c" | "-lc") {
+            let Some(inner) = split_safe_pipeline(&segments[0][2]) else {
+                return false;
+            };
+            return inner.iter().all(|seg| is_safe_readonly_segment(seg));
+        }
+    }
+    segments.iter().all(|seg| is_safe_readonly_segment(seg))
+}
+
 /// How permission requests from the agent are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permissions {
@@ -116,6 +336,9 @@ pub enum Permissions {
     /// The coordinator: allow swarm's own MCP tools and read-only tools, reject
     /// everything else (edits, commands); see `coordinator_allows`.
     Coordinator,
+    /// Read-only research thread (`Kind::Direct`): allow read-only tools, swarm peer
+    /// tools, and strictly verified read-only shell commands; see `readonly_allows`.
+    ReadOnly,
     /// keep the request pending until `respond_permission`.
     Ask,
 }
@@ -150,6 +373,42 @@ impl AgentOptions {
         self.read_only = true;
         self
     }
+}
+
+/// Resolve a requested model name against known model IDs:
+/// 1. Exact match (case-sensitive, then case-insensitive)
+/// 2. Unique sorted alphanumeric token match (e.g. `gemini-neon-4` -> `gemini-4-neon`)
+pub fn resolve_model(requested: &str, available: &[String]) -> Option<String> {
+    let q = requested.trim();
+    if q.is_empty() || available.is_empty() {
+        return None;
+    }
+    if let Some(m) = available.iter().find(|m| m.as_str() == q) {
+        return Some(m.clone());
+    }
+    let ql = q.to_lowercase();
+    if let Some(m) = available.iter().find(|m| m.to_lowercase() == ql) {
+        return Some(m.clone());
+    }
+    let tokens = |s: &str| {
+        let mut t: Vec<String> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        t.sort();
+        t
+    };
+    let qt = tokens(q);
+    if qt.is_empty() {
+        return None;
+    }
+    let mut matches = available.iter().filter(|m| tokens(m) == qt);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first.clone())
 }
 
 /// Lines added / removed between two texts after trimming the common prefix and suffix.
@@ -466,6 +725,77 @@ mod tests {
         assert!(!coordinator_allows(Some("execute"), "Run rm -rf mcp_swarm_start_thread"));
         assert!(!coordinator_allows(Some("execute"), "Run mcp_swarm_start_threads.sh"));
         assert!(!coordinator_allows(Some("edit"), "Run mcp_swarm_update_memory"));
+    }
+
+    #[test]
+    fn resolve_model_exact_case_and_transposed_tokens() {
+        let avail = vec![
+            "gemini-4-neon".to_string(),
+            "gemini-4-hydrogen".to_string(),
+            "claude-opus-5-5".to_string(),
+        ];
+        assert_eq!(resolve_model("gemini-4-neon", &avail).as_deref(), Some("gemini-4-neon"));
+        assert_eq!(resolve_model("GEMINI-4-NEON", &avail).as_deref(), Some("gemini-4-neon"));
+        assert_eq!(resolve_model("gemini-neon-4", &avail).as_deref(), Some("gemini-4-neon"));
+        assert_eq!(resolve_model("claude-5-5-opus", &avail).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(resolve_model("unknown-model", &avail), None);
+        // Ambiguous token matches return None
+        let amb = vec!["foo-1-2".to_string(), "foo-2-1".to_string()];
+        assert_eq!(resolve_model("1-foo-2", &amb), None);
+    }
+
+    #[test]
+    fn readonly_policy_allows_safe_inspection_and_blocks_mutations() {
+        // Safe research commands (including the real commands from tvOS research)
+        assert!(readonly_allows(Some("execute"), "gh issue view 6 -R RichardDorian/tvos --comments"));
+        assert!(readonly_allows(Some("execute"), "gh pr diff 42"));
+        assert!(readonly_allows(
+            Some("execute"),
+            "find docs/decisions src/lib/input policy src/bin/cecd src/bin/shell -maxdepth 4 -type f | sort"
+        ));
+        assert!(readonly_allows(Some("execute"), "git log --oneline -n 20 | head -n 5"));
+        assert!(readonly_allows(Some("execute"), "git -C /tmp/repo status --short"));
+        assert!(readonly_allows(Some("execute"), "git branch --show-current"));
+        assert!(readonly_allows(Some("execute"), "rg -n \"KEY_OK\" src/ | wc -l"));
+        assert!(readonly_allows(Some("execute"), "sed -n '1,80p' README.md"));
+        assert!(readonly_allows(Some("execute"), "/run/current-system/sw/bin/zsh -lc 'git log -n 5'"));
+        assert!(readonly_allows(Some("execute"), "Run mcp_swarm_list_threads"));
+        assert!(readonly_allows(Some("read"), "Read README.md"));
+
+        // Edits/deletes/moves always rejected
+        assert!(!readonly_allows(Some("edit"), "Write z.txt"));
+        assert!(!readonly_allows(Some("delete"), "Delete z.txt"));
+        assert!(!readonly_allows(Some("move"), "Move a b"));
+
+        // Mutating commands, redirections, chaining, and dangerous flags strictly rejected
+        assert!(!readonly_allows(Some("execute"), "touch x.txt"));
+        assert!(!readonly_allows(Some("execute"), "rm -rf ."));
+        assert!(!readonly_allows(Some("execute"), "cat README.md > out.txt"));
+        assert!(!readonly_allows(Some("execute"), "cat README.md >> out.txt"));
+        assert!(!readonly_allows(Some("execute"), "git status && rm -rf ."));
+        assert!(!readonly_allows(Some("execute"), "git status; touch pwned"));
+        assert!(!readonly_allows(Some("execute"), "git status || touch pwned"));
+        assert!(!readonly_allows(Some("execute"), "ls $(touch pwned)"));
+        assert!(!readonly_allows(Some("execute"), "ls \"$(touch pwned)\""));
+        assert!(!readonly_allows(Some("execute"), "ls `touch pwned`"));
+        assert!(!readonly_allows(Some("execute"), "find . -delete"));
+        assert!(!readonly_allows(Some("execute"), "find . -exec rm {} +"));
+        assert!(!readonly_allows(Some("execute"), "sort -o out.txt README.md"));
+        assert!(!readonly_allows(Some("execute"), "uniq in.txt out.txt"));
+        assert!(!readonly_allows(Some("execute"), "sed -i 's/a/b/' README.md"));
+        assert!(!readonly_allows(Some("execute"), "sed -n 'w pwned.txt' README.md"));
+        assert!(!readonly_allows(Some("execute"), "git commit -m hi"));
+        assert!(!readonly_allows(Some("execute"), "git checkout main"));
+        assert!(!readonly_allows(Some("execute"), "git branch -D feat"));
+        assert!(!readonly_allows(Some("execute"), "git -c core.pager='touch pwned' log"));
+        assert!(!readonly_allows(Some("execute"), "gh issue close 6"));
+        assert!(!readonly_allows(Some("execute"), "gh pr merge 6"));
+        assert!(!readonly_allows(Some("execute"), "./evil.sh"));
+        assert!(!readonly_allows(Some("execute"), "/bin/zsh -lc 'git log && rm -rf /'"));
+
+        // Coordinator remains strict: does not allow shell commands even when read-only
+        assert!(!coordinator_allows(Some("execute"), "gh issue view 6"));
+        assert!(!coordinator_allows(Some("execute"), "find . -type f | sort"));
     }
 
     #[test]

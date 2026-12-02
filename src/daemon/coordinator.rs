@@ -37,11 +37,39 @@ pub struct PromptContext<'a> {
     pub memory: Option<&'a str>,
     /// the name is still the provisional slug: ask for `rename_project`
     pub provisional_name: bool,
+    /// discovered + configured models per harness id (optional; falls back to config defaults)
+    pub harness_models: Option<&'a HashMap<String, Vec<String>>>,
 }
 
 /// The instructions a new coordinator session starts with.
 pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> String {
-    let harnesses: Vec<String> = cfg.harnesses.iter().map(|h| format!("{} ({})", h.id, h.name)).collect();
+    let harnesses: Vec<String> = cfg
+        .harnesses
+        .iter()
+        .map(|h| {
+            let mut ms: Vec<String> = ctx
+                .harness_models
+                .and_then(|map| map.get(&h.id))
+                .cloned()
+                .unwrap_or_default();
+            if ms.is_empty() {
+                if let Some(m) = &h.model {
+                    ms.push(m.clone());
+                }
+                for m in &h.models {
+                    if !ms.iter().any(|x| x == m) {
+                        ms.push(m.clone());
+                    }
+                }
+            }
+            match (&h.model, ms.is_empty()) {
+                (Some(def), false) => format!("{} ({}; default: {}; models: {})", h.id, h.name, def, ms.join(", ")),
+                (Some(def), true) => format!("{} ({}; default: {})", h.id, h.name, def),
+                (None, false) => format!("{} ({}; models: {})", h.id, h.name, ms.join(", ")),
+                (None, true) => format!("{} ({})", h.id, h.name),
+            }
+        })
+        .collect();
     let thread_list = if ctx.threads.is_empty() {
         "none yet".to_string()
     } else {
@@ -80,7 +108,8 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          Your tools (swarm MCP server):\n\
          - start_thread(title, harness, task, model?, readonly?): new thread. title = 2-5 words naming the \
            subject; harness = one of the agent ids below; task = complete, self-contained instructions (the \
-           thread sees nothing else). readonly = true for threads that only read and report (research, \
+           thread sees nothing else); model = exact model id from that agent's listed models (never invent one; \
+           omit to use its default). readonly = true for threads that only read and report (research, \
            questions); anything that may change files gets its own copy of the project, and the user \
            applies its changes with the Apply button.\n\
          - message_thread(thread_id, text): send more work or a question to an existing thread.\n\
@@ -800,7 +829,16 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     let prompt = if fresh {
         let history = transcript(&st.db(), project_id, message_id)?;
         let memory = read_memory(project_id);
-        let ctx = PromptContext { threads: &threads, memory: memory.as_deref(), provisional_name: provisional };
+        let harness_models: HashMap<String, Vec<String>> = {
+            let cfg = st.cfg();
+            cfg.harnesses.iter().map(|h| (h.id.clone(), st.models_for(&h.id))).collect()
+        };
+        let ctx = PromptContext {
+            threads: &threads,
+            memory: memory.as_deref(),
+            provisional_name: provisional,
+            harness_models: Some(&harness_models),
+        };
         let mut p = {
             let cfg = st.cfg();
             system_prompt(&project, &cfg, &ctx)
@@ -884,7 +922,12 @@ mod tests {
             coordinator_model: None,
             acp_session_id: None,
         };
-        let ctx = PromptContext { threads: &[], memory: Some("this repo is a demo"), provisional_name: true };
+        let ctx = PromptContext {
+            threads: &[],
+            memory: Some("this repo is a demo"),
+            provisional_name: true,
+            harness_models: None,
+        };
         let s = system_prompt(&p, &cfg, &ctx);
         assert!(s.contains("never do the real work yourself"));
         assert!(s.contains("forward it to the thread already working on that subject"));
@@ -898,8 +941,10 @@ mod tests {
         assert!(s.contains("never edit"));
         assert!(s.contains(&cfg.routing_rules));
         assert!(s.contains("Explicit mentions"));
+        assert!(s.contains("default: gemini-4-neon"));
+        assert!(s.contains("default: gpt-6.2-sol"));
         assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
-        let ctx = PromptContext { threads: &[], memory: None, provisional_name: false };
+        let ctx = PromptContext { threads: &[], memory: None, provisional_name: false, harness_models: None };
         assert!(!system_prompt(&p, &cfg, &ctx).contains("rename_project with"));
     }
 

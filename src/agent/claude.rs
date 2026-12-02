@@ -10,8 +10,8 @@
 //! - Checks `result.is_error == true` (not only `subtype != "success"`) for quota/error detection
 
 use super::{
-    build_spawn_command, is_auth_text, is_swarm_tool_name, line_delta, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
-    AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, is_auth_text, is_safe_readonly_command, is_swarm_tool_name, line_delta, prepare_mcp,
+    tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -137,12 +137,19 @@ impl ClaudeDriver {
             }
         }
 
-        if opts.read_only || matches!(opts.permissions, Permissions::Coordinator | Permissions::Deny) {
+        if matches!(opts.permissions, Permissions::Coordinator | Permissions::Deny) {
             args.extend([
                 "--permission-mode".into(),
                 "default".into(),
                 "--disallowedTools".into(),
                 "Bash,Edit,Write,NotebookEdit".into(),
+            ]);
+        } else if opts.read_only || opts.permissions == Permissions::ReadOnly {
+            args.extend([
+                "--permission-mode".into(),
+                "default".into(),
+                "--disallowedTools".into(),
+                "Edit,Write,NotebookEdit".into(),
             ]);
         } else if opts.permissions == Permissions::Allow {
             args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
@@ -545,6 +552,9 @@ fn handle_control_request(
     let tool_use_id = req["tool_use_id"].as_str().unwrap_or("").to_string();
     let title = claude_tool_title(tool_name, &input);
     let coord_ok = is_swarm_tool_name(tool_name) || is_claude_readonly_tool(tool_name);
+    let readonly_ok = coord_ok
+        || (tool_name == "Bash"
+            && input["command"].as_str().is_some_and(is_safe_readonly_command));
 
     let stdin2 = stdin.clone();
     let reply = move |allow: bool| {
@@ -571,6 +581,10 @@ fn handle_control_request(
         Permissions::Coordinator => {
             eprintln!("swarm: claude coordinator can_use_tool {tool_name} → {}", if coord_ok { "allow" } else { "reject" });
             reply(coord_ok);
+        }
+        Permissions::ReadOnly => {
+            eprintln!("swarm: claude readonly can_use_tool {tool_name} ({title}) → {}", if readonly_ok { "allow" } else { "reject" });
+            reply(readonly_ok);
         }
         Permissions::Ask => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);

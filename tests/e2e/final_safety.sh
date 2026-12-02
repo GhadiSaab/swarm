@@ -57,7 +57,7 @@ CFG
 work="$E2E_TMP/repo"; mkrepo "$work"
 printf '# demo\n' > "$work/README.md"; printf 'a\n' > "$work/other.txt"; git -C "$work" add -A; git -C "$work" commit -qm init
 newproj "$work" 'APPEND x.txt hi ;; SAY ok'
-wait_for 'ok' 15 || fail "C2: no reply"
+wait_for 'fake-cx done' 15 || fail "C2: no reply"
 [ -e "$work/x.txt" ] && fail "C2: the coordinator wrote into the project folder"
 grep -q "cwd=$XDG_DATA_HOME/swarm/projects/" "$flog" || fail "C2: coordinator not in its own folder: $(grep cwd= "$flog")"
 grep -q "never change anything in it" "$flog" || fail "C2: prompt lacks the project-folder rule"

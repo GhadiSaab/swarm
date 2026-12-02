@@ -10,8 +10,8 @@
 //!   (`{"decision":"accept"|"decline"}`)
 
 use super::{
-    build_spawn_command, is_auth_text, is_swarm_tool_name, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
-    AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, is_auth_text, is_safe_readonly_command, is_swarm_tool_name, prepare_mcp, tail_suffix,
+    wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -288,7 +288,7 @@ impl CodexDriver {
     }
 
     fn sandbox_and_approval(&self) -> (&'static str, &'static str) {
-        if self.opts.read_only || matches!(self.opts.permissions, Permissions::Coordinator | Permissions::Deny) {
+        if self.opts.read_only || matches!(self.opts.permissions, Permissions::Coordinator | Permissions::ReadOnly | Permissions::Deny) {
             ("read-only", "untrusted")
         } else if self.opts.permissions == Permissions::Ask {
             ("workspace-write", "untrusted")
@@ -538,6 +538,12 @@ fn format_mcp_toml_override(m: &McpServerSpec) -> Option<String> {
         let env_pairs: Vec<String> = m.env.iter().map(|(k, v)| format!("{}={}", q(k), q(v))).collect();
         parts.push(format!("env={{{}}}", env_pairs.join(",")));
     }
+    if m.name == "swarm" {
+        // Swarm's own MCP shim enforces coordinator vs worker-thread permissions server-side.
+        // Without this, Codex worker threads running under `approvalPolicy="never"` reject
+        // peer tools like `read_thread` as "blocked by the tool's approval policy".
+        parts.push("default_tools_approval_mode=\"approve\"".to_string());
+    }
     Some(format!("mcp_servers.{}={{{}}}", m.name, parts.join(",")))
 }
 
@@ -550,21 +556,23 @@ fn handle_server_request(
 ) {
     sh.touch();
     let is_elicitation = method == "mcpServer/elicitation/request";
-    let (title, coord_ok) = if is_elicitation {
+    let (title, coord_ok, readonly_ok) = if is_elicitation {
         let tool = params["_meta"]["tool_name"].as_str().unwrap_or("");
         let title = if tool.is_empty() { "MCP tool".to_string() } else { format!("MCP {tool}") };
-        (title, is_swarm_tool_name(tool))
+        let ok = is_swarm_tool_name(tool);
+        (title, ok, ok)
     } else if matches!(method, "item/commandExecution/requestApproval" | "execCommandApproval") {
         let cmd = params["command"]
             .as_str()
             .or_else(|| params["parsedCmd"].as_str())
             .unwrap_or("run command");
-        (cmd.to_string(), false)
+        let ro_ok = is_safe_readonly_command(cmd);
+        (cmd.to_string(), false, ro_ok)
     } else if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         let title = params["reason"].as_str().unwrap_or("edit files").to_string();
-        (title, false)
+        (title, false, false)
     } else {
-        (method.to_string(), false)
+        (method.to_string(), false, false)
     };
 
     let stdin2 = stdin.clone();
@@ -585,6 +593,10 @@ fn handle_server_request(
         Permissions::Coordinator => {
             eprintln!("swarm: codex coordinator {method} ({title}) → {}", if coord_ok { "allow" } else { "reject" });
             reply(coord_ok);
+        }
+        Permissions::ReadOnly => {
+            eprintln!("swarm: codex readonly {method} ({title}) → {}", if readonly_ok { "allow" } else { "reject" });
+            reply(readonly_ok);
         }
         Permissions::Ask => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
@@ -733,6 +745,25 @@ fn emit_file_changes(sh: &Shared, item: &Value) {
 mod tests {
     use super::super::*;
     use crate::config::{HarnessDef, Protocol};
+
+    #[test]
+    fn swarm_mcp_override_auto_approves_tools() {
+        let swarm = McpServerSpec {
+            name: "swarm".into(),
+            command: vec!["swarm".into(), "mcp-shim".into()],
+            env: vec![],
+        };
+        let toml = super::format_mcp_toml_override(&swarm).unwrap();
+        assert!(toml.contains("default_tools_approval_mode=\"approve\""), "got {toml}");
+
+        let other = McpServerSpec {
+            name: "external".into(),
+            command: vec!["ext".into()],
+            env: vec![],
+        };
+        let other_toml = super::format_mcp_toml_override(&other).unwrap();
+        assert!(!other_toml.contains("default_tools_approval_mode"), "got {other_toml}");
+    }
 
     /// Deterministic fake `codex app-server` contract test: verifies initialize, model/list,
     /// thread/start, coordinator MCP elicitation accept + commandExecution decline, and streaming.

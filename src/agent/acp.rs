@@ -9,8 +9,8 @@
 //! - agy, opencode and anything else: `session/set_config_option` with id `model`
 
 use super::{
-    build_spawn_command, coordinator_allows, is_auth_text, line_delta, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
-    AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, coordinator_allows, is_auth_text, line_delta, prepare_mcp, readonly_allows, tail_suffix,
+    wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use agent_client_protocol::schema::ProtocolVersion;
@@ -347,6 +347,16 @@ impl AcpDriver {
                                 );
                                 reply(ok)
                             }
+                            Permissions::ReadOnly => {
+                                let ok = readonly_allows(kind.as_deref(), &title);
+                                eprintln!(
+                                    "swarm: readonly permission {} (kind {}) → {}",
+                                    title,
+                                    kind.as_deref().unwrap_or("none"),
+                                    if ok { "allow" } else { "reject" }
+                                );
+                                reply(ok)
+                            }
                             Permissions::Ask => {
                                 sh_p.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
                                 sh_p.emit(AgentEvent::Permission { id, title: title.clone() });
@@ -558,23 +568,31 @@ impl AcpDriver {
                 Ok(())
             }
             Kind::Agy | Kind::OpenCode | Kind::Other => {
+                let avail = extract_models(resp);
+                let pick = crate::agent::resolve_model(model, &avail).unwrap_or_else(|| model.to_string());
                 let current = resp["configOptions"]
                     .as_array()
                     .and_then(|o| o.iter().find(|o| o["id"] == "model"))
                     .and_then(|o| o["currentValue"].as_str());
-                if current == Some(model) {
-                    eprintln!("swarm: {} model `{model}` already current", self.def.id);
+                if current == Some(pick.as_str()) {
+                    eprintln!("swarm: {} model `{pick}` already current", self.def.id);
                     return Ok(());
                 }
-                eprintln!("swarm: {} model -> `{model}` via session/set_config_option", self.def.id);
+                eprintln!("swarm: {} model -> `{pick}` via session/set_config_option", self.def.id);
                 let req = UntypedMessage::new(
                     "session/set_config_option",
-                    json!({ "sessionId": sid, "configId": "model", "value": model }),
+                    json!({ "sessionId": sid, "configId": "model", "value": pick }),
                 )
                 .map_err(|e| anyhow!("{e:?}"))?;
                 self.call_typed(req, Some(self.opts.startup_timeout), "session/set_config_option")
                     .await
-                    .with_context(|| format!("setting model `{model}` on {}", self.def.id))?;
+                    .with_context(|| {
+                        if avail.is_empty() {
+                            format!("setting model `{pick}` on {}", self.def.id)
+                        } else {
+                            format!("setting model `{pick}` on {} (available: {})", self.def.id, avail.join(", "))
+                        }
+                    })?;
                 Ok(())
             }
         }

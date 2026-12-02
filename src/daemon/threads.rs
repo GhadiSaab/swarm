@@ -20,8 +20,8 @@ use tokio::sync::broadcast;
 
 /// A thread agent nobody used for this long is stopped (resumed on the next message).
 const IDLE_STOP: Duration = coordinator::IDLE_STOP;
-/// Reports handed to the coordinator are cut to this many characters (the chat keeps all).
-const REPORT_TO_COORDINATOR: usize = 4000;
+/// Reports handed to the coordinator are kept up to this many characters (the chat keeps all).
+const REPORT_TO_COORDINATOR: usize = 32_000;
 
 #[derive(Default)]
 struct Inbox {
@@ -216,7 +216,10 @@ pub fn start(
         };
         (missing, name)
     };
-    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let model = model.map(str::trim).filter(|m| !m.is_empty()).map(|m| {
+        let avail = st.models_for(&harness);
+        crate::agent::resolve_model(m, &avail).unwrap_or_else(|| m.to_string())
+    });
     let (id, number) = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
@@ -335,6 +338,22 @@ pub fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<bool> {
         coordinator::store_thread_message(st, t.project_id, id, Role::System, &queued_note(&t.title));
     }
     Ok(queued)
+}
+
+/// Keep the coordinator's copy of a report within `max_chars`. When a huge report exceeds the
+/// budget, keep both the head and tail (so final conclusions aren't lost) and point to `read_thread`.
+fn clip_report_for_coordinator(body: &str, thread_number: i64, max_chars: usize) -> String {
+    let total = body.chars().count();
+    if total <= max_chars {
+        return body.to_string();
+    }
+    let half = max_chars / 2;
+    let head: String = body.chars().take(half).collect();
+    let tail: String = body.chars().skip(total.saturating_sub(half)).collect();
+    let omitted = total.saturating_sub(half * 2);
+    format!(
+        "{head}\n\n[... {omitted} chars omitted; call read_thread({thread_number}) for the full report ...]\n\n{tail}"
+    )
 }
 
 /// One-line summary of a direct user message to a thread, attached to the coordinator report.
@@ -507,10 +526,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     t.number, t.title
                 ));
             }
-            for_coordinator.extend(body.chars().take(REPORT_TO_COORDINATOR));
-            if body.chars().count() > REPORT_TO_COORDINATOR {
-                for_coordinator.push_str("\n[report cut; read_thread or the chat has the rest]");
-            }
+            for_coordinator.push_str(&clip_report_for_coordinator(&body, t.number, REPORT_TO_COORDINATOR));
             coordinator::deliver_report(st, t.project_id, m.id, for_coordinator);
         }
         let empty = slot.inbox.lock().unwrap().queue.is_empty();
@@ -811,21 +827,25 @@ fn thread_shim_spec(project: i64, thread: i64) -> Result<McpServerSpec> {
 
 /// Change the model of thread `id` (`None` = harness default). Takes effect on its next turn.
 pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
-    let model = model.map(str::trim).filter(|m| !m.is_empty());
-    let project_id = {
+    let requested = model.map(str::trim).filter(|m| !m.is_empty());
+    let (project_id, resolved) = {
         let db = st.db();
         let t = db.thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-        if t.model.as_deref() == model {
+        let resolved = requested.map(|m| {
+            let avail = st.models_for(&t.harness);
+            crate::agent::resolve_model(m, &avail).unwrap_or_else(|| m.to_string())
+        });
+        if t.model.as_deref() == resolved.as_deref() {
             return Ok(());
         }
         db.conn.execute(
             "UPDATE threads SET model = ?1, updated_at = ?2 WHERE id = ?3",
-            params![model, now(), id],
+            params![resolved, now(), id],
         )?;
-        t.project_id
+        (t.project_id, resolved)
     };
     changed(st, id);
-    let note = match model {
+    let note = match resolved.as_deref() {
         Some(m) => format!("Model is now {m}. It takes over from the next message."),
         None => "Model reset to default. It takes over from the next message.".to_string(),
     };
@@ -868,11 +888,12 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         t.workdir.clone().map(std::path::PathBuf::from).ok_or_else(|| anyhow!("thread #{} has no folder", t.id))?
     };
     let ask = projects::permission_policy(&st.db(), t.project_id) == crate::config::PermissionPolicy::Ask;
-    // a read-only thread works in the user's real folder: read-only mode + the coordinator's
-    // permission rules (reads and swarm tools only), whatever the project's policy
+    // a read-only thread works in the user's real folder: read-only mode + strict read-only
+    // permission rules (reads, swarm peer tools, and verified read-only inspection commands),
+    // whatever the project's policy
     let direct = worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct;
     let opts = if direct {
-        AgentOptions::from_settings(&acp_settings, Permissions::Coordinator).read_only()
+        AgentOptions::from_settings(&acp_settings, Permissions::ReadOnly).read_only()
     } else {
         AgentOptions::from_settings(&acp_settings, if ask { Permissions::Ask } else { Permissions::Allow })
     };
@@ -994,6 +1015,9 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
 
     let mut rx = agent.events();
     let mut all = String::new();
+    // Text emitted after the last tool call / file edit: the thread's actual final report
+    // without intermediate step-by-step tool narration ("Reading X... Now checking Y...").
+    let mut final_text = String::new();
     let mut seg = Segment { project: t.project_id, thread: id, id: None, body: String::new(), flushed: None, dirty: false };
     let mut edits: Vec<(std::path::PathBuf, u32, u32)> = Vec::new();
     let mut last_tool: Option<String> = None;
@@ -1006,6 +1030,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
         }
     };
     let mut problems: Vec<String> = Vec::new();
+    let mut failed_tools: Vec<String> = Vec::new();
     let mut exited = false;
     let turn = agent.prompt(prompt);
     tokio::pin!(turn);
@@ -1016,6 +1041,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                 Ok(AgentEvent::Text(x)) => {
                     flush_tool(&mut pending_tool);
                     all.push_str(&x);
+                    final_text.push_str(&x);
                     seg.push(st, &x);
                 }
                 Ok(AgentEvent::ToolCall { title, status }) => {
@@ -1023,12 +1049,16 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                     if !all.is_empty() && !all.ends_with('\n') {
                         all.push('\n');
                     }
+                    final_text.clear();
                     seg.end(st);
                     flush_tool(&mut pending_tool);
                     let title = title.trim().to_string();
                     match status.as_str() {
                         "completed" | "failed" => {
                             set_activity(st, slot, t.project_id, id, None);
+                            if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
+                                failed_tools.push(title.clone());
+                            }
                             if !title.is_empty() && last_tool.as_deref() != Some(title.as_str()) {
                                 let mark = if status == "failed" { "✗" } else { "•" };
                                 pending_tool = Some(format!("{mark} {title}"));
@@ -1042,6 +1072,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                 Ok(AgentEvent::FileEdit { path, added, removed }) => {
                     let e = (path, added, removed);
                     pending_tool = None;
+                    final_text.clear();
                     if !edits.contains(&e) {
                         seg.end(st);
                         let shown = e.0.strip_prefix(t.workdir.as_deref().unwrap_or("/nonexistent")).unwrap_or(&e.0);
@@ -1100,7 +1131,15 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
     }
-    let report = all.trim();
+    let report = if !final_text.trim().is_empty() { final_text.trim() } else { all.trim() };
+    if report.is_empty() && !failed_tools.is_empty() {
+        let detail = if failed_tools.len() == 1 {
+            format!("tool call failed: {}", failed_tools[0])
+        } else {
+            format!("{} tool calls failed (e.g. {})", failed_tools.len(), failed_tools[0])
+        };
+        bail!("ended without a reply after {detail}");
+    }
     Ok(if report.is_empty() { "(no text reply)".to_string() } else { report.to_string() })
 }
 
@@ -1205,5 +1244,17 @@ mod tests {
         let s = super::user_steering_summary(&long);
         assert!(s.ends_with('…'));
         assert_eq!(s.chars().count(), 161);
+    }
+
+    #[test]
+    fn clip_report_keeps_full_under_limit_and_head_tail_over_limit() {
+        let normal = "A".repeat(8000);
+        assert_eq!(super::clip_report_for_coordinator(&normal, 4, super::REPORT_TO_COORDINATOR), normal);
+
+        let huge = format!("HEAD-MARKER{}TAIL-MARKER", "x".repeat(400));
+        let clipped = super::clip_report_for_coordinator(&huge, 4, 100);
+        assert!(clipped.starts_with("HEAD-MARKER"));
+        assert!(clipped.ends_with("TAIL-MARKER"));
+        assert!(clipped.contains("call read_thread(4) for the full report"));
     }
 }

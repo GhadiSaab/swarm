@@ -123,12 +123,18 @@ impl Shim {
         self.call("message_thread", to_value(&a)).await
     }
 
-    #[tool(description = "List this project's threads: [{id, title, harness, status}].")]
+    #[tool(
+        description = "List this project's threads: [{id, title, harness, status}].",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
     async fn list_threads(&self) -> Result<String, String> {
         self.call("list_threads", Value::Object(Default::default())).await
     }
 
-    #[tool(description = "A thread's status and last report: {status, last_report, ...}.")]
+    #[tool(
+        description = "A thread's status and last report: {status, last_report, ...}.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
     async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
         self.call("read_thread", to_value(&a)).await
     }
@@ -157,17 +163,26 @@ impl Shim {
 
 #[tool_router(server_handler)]
 impl ThreadShim {
-    #[tool(description = "List all threads in this swarm project: [{id, title, harness, status}].")]
+    #[tool(
+        description = "List all threads in this swarm project: [{id, title, harness, status}].",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
     async fn list_threads(&self) -> Result<String, String> {
         self.0.call("list_threads", Value::Object(Default::default())).await
     }
 
-    #[tool(description = "Read another thread's status, changed files, and full last report: {id, title, harness, status, changes, last_report, error}.")]
+    #[tool(
+        description = "Read another thread's status, changed files, and full last report: {id, title, harness, status, changes, last_report, error}.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
     async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
         self.0.call("read_thread", to_value(&a)).await
     }
 
-    #[tool(description = "Send a question or message directly to another thread (#N) in this project. Returns {queued}. Use read_thread first if you only need its existing report.")]
+    #[tool(
+        description = "Send a question or message directly to another thread (#N) in this project. Returns {queued}. Use read_thread first if you only need its existing report.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
     async fn message_thread(&self, Parameters(a): Parameters<MessageThread>) -> Result<String, String> {
         self.0.call("message_thread", to_value(&a)).await
     }
