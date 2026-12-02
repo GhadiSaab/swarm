@@ -137,25 +137,19 @@ impl ClaudeDriver {
             }
         }
 
-        // Strip user plugin/skill startup bloat (~25-30k tokens per session) while keeping OAuth intact.
-        args.extend([
-            "--disable-slash-commands".into(),
-            "--settings".into(),
-            r#"{"enabledPlugins":{}}"#.into(),
-        ]);
-
         if opts.permissions == Permissions::Coordinator {
+            // Coordinators only route and summarize — strip unused coding tools/plugins/skills
+            // without touching reasoning effort or context compaction.
             args.extend([
                 "--permission-mode".into(),
                 "default".into(),
+                "--disable-slash-commands".into(),
+                "--settings".into(),
+                r#"{"enabledPlugins":{}}"#.into(),
                 "--tools".into(),
                 "Read,Glob,Grep".into(),
                 "--disallowedTools".into(),
                 "Bash,Edit,Write,NotebookEdit,Agent".into(),
-                "--effort".into(),
-                "low".into(),
-                "--autocompact".into(),
-                "100000".into(),
             ]);
         } else if opts.permissions == Permissions::Deny {
             args.extend([
@@ -170,8 +164,6 @@ impl ClaudeDriver {
                 "default".into(),
                 "--disallowedTools".into(),
                 "Edit,Write,NotebookEdit,Agent".into(),
-                "--autocompact".into(),
-                "120000".into(),
             ]);
         } else if opts.permissions == Permissions::Allow {
             args.extend([
@@ -179,8 +171,6 @@ impl ClaudeDriver {
                 "bypassPermissions".into(),
                 "--disallowedTools".into(),
                 "Agent".into(),
-                "--autocompact".into(),
-                "120000".into(),
             ]);
         } else {
             args.extend([
@@ -188,8 +178,6 @@ impl ClaudeDriver {
                 "default".into(),
                 "--disallowedTools".into(),
                 "Agent".into(),
-                "--autocompact".into(),
-                "120000".into(),
             ]);
         }
 

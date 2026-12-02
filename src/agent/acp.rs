@@ -232,8 +232,8 @@ impl AcpDriver {
                 _ => {}
             }
         }
-        // Coordinator lean mode: strip heavy built-in MCPs/customizations and lower reasoning
-        // effort across ACP harnesses so coordinators don't burn startup tokens on routing.
+        // Coordinator lean mode: strip unused built-in MCPs/customizations without lowering
+        // reasoning effort or forcing context compaction.
         if opts.permissions == Permissions::Coordinator {
             match kind {
                 Kind::Copilot => {
@@ -242,27 +242,14 @@ impl AcpDriver {
                             args.push(flag.into());
                         }
                     }
-                    if !args.iter().any(|a| a == "--reasoning-effort") {
-                        args.extend(["--reasoning-effort".into(), "low".into()]);
-                    }
                 }
                 Kind::Agy => {
                     if !args.iter().any(|a| a.starts_with("--include-default-customizations")) {
                         args.push("--include-default-customizations=false".into());
                     }
                 }
-                Kind::Codex => {
-                    args.extend([
-                        "-c".into(),
-                        "model_reasoning_effort=\"low\"".into(),
-                        "-c".into(),
-                        "model_auto_compact_token_limit=100000".into(),
-                    ]);
-                }
                 _ => {}
             }
-        } else if kind == Kind::Codex {
-            args.extend(["-c".into(), "model_auto_compact_token_limit=120000".into()]);
         }
 
         // Normal worker threads in `auto` mode run in their own git worktree: lift per-harness
@@ -520,36 +507,8 @@ impl AcpDriver {
             }
         }
         self.apply_read_only(&sid, &resp).await?;
-        self.apply_coordinator_effort(&sid, &resp).await;
         *self.session.lock().unwrap() = Some(sid.clone());
         Ok(sid)
-    }
-
-    async fn apply_coordinator_effort(&self, sid: &str, resp: &Value) {
-        if self.opts.permissions != Permissions::Coordinator {
-            return;
-        }
-        // Best-effort: lower thought_level to "low" for coordinators when offered (e.g. agy).
-        let Some(opt) = resp["configOptions"].as_array().and_then(|arr| {
-            arr.iter().find(|o| o["id"].as_str() == Some("thought_level"))
-        }) else {
-            return;
-        };
-        if opt["currentValue"].as_str() == Some("low") {
-            return;
-        }
-        let has_low = opt["options"]
-            .as_array()
-            .is_some_and(|vals| vals.iter().any(|v| v["value"].as_str().or_else(|| v["id"].as_str()) == Some("low")));
-        if !has_low {
-            return;
-        }
-        if let Ok(req) = UntypedMessage::new(
-            "session/set_config_option",
-            json!({ "sessionId": sid, "configId": "thought_level", "value": "low" }),
-        ) {
-            let _ = self.call_typed(req, Some(Duration::from_secs(10)), "session/set_config_option").await;
-        }
     }
 
     async fn apply_read_only(&self, sid: &str, resp: &Value) -> Result<()> {

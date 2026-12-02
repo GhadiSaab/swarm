@@ -98,21 +98,6 @@ impl CodexDriver {
             def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
         let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         let mut args: Vec<String> = base_args.to_vec();
-        // Token-efficiency guardrails for real Codex binaries: low reasoning effort for
-        // coordinators and bounded auto-compaction so long build/review loops don't snowball.
-        let is_codex_bin = Path::new(prog).file_name().and_then(|s| s.to_str()) == Some("codex");
-        if is_codex_bin {
-            if opts.permissions == Permissions::Coordinator {
-                args.extend([
-                    "-c".into(),
-                    "model_reasoning_effort=\"low\"".into(),
-                    "-c".into(),
-                    "model_auto_compact_token_limit=100000".into(),
-                ]);
-            } else {
-                args.extend(["-c".into(), "model_auto_compact_token_limit=120000".into()]);
-            }
-        }
         // Attach stdio MCP servers via Codex's `-c mcp_servers.<name>=...` config overrides.
         for m in &mcp {
             if let Some(cfg_arg) = format_mcp_toml_override(m) {
