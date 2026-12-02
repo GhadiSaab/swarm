@@ -20,8 +20,17 @@ fn id_arg(args: &Value, key: &str) -> Result<i64> {
     }
 }
 
-pub async fn call(st: &Arc<State>, project: i64, name: &str, args: &Value) -> Result<Value> {
+pub async fn call(
+    st: &Arc<State>,
+    project: i64,
+    from_thread: Option<i64>,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
     st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
+    if from_thread.is_some() && !matches!(name, "list_threads" | "read_thread" | "message_thread") {
+        bail!("threads may only call list_threads, read_thread, or message_thread");
+    }
     match name {
         "start_thread" => {
             let model = args.get("model").and_then(Value::as_str);
@@ -43,7 +52,12 @@ pub async fn call(st: &Arc<State>, project: i64, name: &str, args: &Value) -> Re
             Ok(out)
         }
         "message_thread" => {
-            let queued = threads::message(st, project, id_arg(args, "thread_id")?, str_arg(args, "text")?)?;
+            let target = id_arg(args, "thread_id")?;
+            let text = str_arg(args, "text")?;
+            let queued = match from_thread {
+                Some(src_id) => threads::message_from_thread(st, project, src_id, target, text)?,
+                None => threads::message(st, project, target, text)?,
+            };
             Ok(json!({ "queued": queued }))
         }
         "list_threads" => {
@@ -51,14 +65,15 @@ pub async fn call(st: &Arc<State>, project: i64, name: &str, args: &Value) -> Re
                 .db()
                 .threads(project)?
                 .into_iter()
-                .map(|t| json!({ "id": t.number, "title": t.title, "harness": t.harness, "status": t.status }))
+                .map(|t| json!({ "id": t.number, "title": t.title, "harness": t.harness, "model": t.model, "status": t.status }))
                 .collect();
             Ok(Value::Array(list))
         }
         "read_thread" => {
             let t = threads::get(st, project, id_arg(args, "thread_id")?)?;
             Ok(json!({
-                "id": t.number, "title": t.title, "harness": t.harness, "status": t.status,
+                "id": t.number, "title": t.title, "harness": t.harness, "model": t.model, "status": t.status,
+                "changes": t.changes,
                 "last_report": threads::last_report(st, t.id), "error": t.error,
                 "waiting_messages": st.threads.queued(t.id),
             }))

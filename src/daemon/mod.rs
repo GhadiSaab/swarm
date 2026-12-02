@@ -219,8 +219,8 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::set_model(&st, thread, model.as_deref()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
-            Request::Tool { project, name, args } => {
-                let r = tools::call(&st, project, &name, &args).await.map(Response::ToolResult);
+            Request::Tool { project, from_thread, name, args } => {
+                let r = tools::call(&st, project, from_thread, &name, &args).await.map(Response::ToolResult);
                 if let Err(e) = &r {
                     eprintln!("swarm: project {project}: tool {name} failed: {e:#}");
                 }

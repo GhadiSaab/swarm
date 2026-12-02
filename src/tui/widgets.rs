@@ -512,36 +512,316 @@ pub fn barred(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style: St
     }
 }
 
-/// Inline markdown-lite: `**bold**` and `` `code` `` become styles; the markers go.
+/// Inline markdown-lite: `**bold**`, `*italic*`, and `` `code` `` become styles; markers go.
 pub fn md_inline(text: &str, base: Style) -> Vec<(String, Style)> {
     let mut out: Vec<(String, Style)> = Vec::new();
-    let (mut bold, mut code) = (false, false);
+    let (mut bold, mut italic, mut code) = (false, false, false);
     let mut cur = String::new();
-    let style = |bold: bool, code: bool| {
+    let style = |bold: bool, italic: bool, code: bool| {
         if code {
             theme::code()
-        } else if bold {
-            base.add_modifier(ratatui::style::Modifier::BOLD)
         } else {
-            base
+            let mut s = base;
+            if bold {
+                s = s.add_modifier(ratatui::style::Modifier::BOLD);
+            }
+            if italic {
+                s = s.add_modifier(ratatui::style::Modifier::ITALIC);
+            }
+            s
         }
     };
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         if c == '`' {
-            out.push((std::mem::take(&mut cur), style(bold, code)));
+            out.push((std::mem::take(&mut cur), style(bold, italic, code)));
             code = !code;
-        } else if c == '*' && !code && chars.peek() == Some(&'*') {
-            chars.next();
-            out.push((std::mem::take(&mut cur), style(bold, code)));
+            i += 1;
+        } else if c == '*' && !code && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push((std::mem::take(&mut cur), style(bold, italic, code)));
             bold = !bold;
+            i += 2;
+        } else if c == '*' && !code {
+            // Open italic only when followed by a non-space char and a matching closing `*` exists.
+            // Close italic only when preceded by a non-space char.
+            let toggle = if italic {
+                i > 0 && !chars[i - 1].is_whitespace()
+            } else {
+                let next_ok = i + 1 < chars.len() && !chars[i + 1].is_whitespace() && chars[i + 1] != '*';
+                next_ok && has_closing_italic(&chars[i + 1..])
+            };
+            if toggle {
+                out.push((std::mem::take(&mut cur), style(bold, italic, code)));
+                italic = !italic;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
         } else {
             cur.push(c);
+            i += 1;
         }
     }
-    out.push((cur, style(bold, code)));
+    out.push((cur, style(bold, italic, code)));
     out.retain(|(t, _)| !t.is_empty());
     out
+}
+
+fn has_closing_italic(rest: &[char]) -> bool {
+    let mut in_code = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let c = rest[i];
+        if c == '`' {
+            in_code = !in_code;
+        } else if !in_code && c == '*' {
+            if i + 1 < rest.len() && rest[i + 1] == '*' {
+                i += 2;
+                continue;
+            }
+            if i > 0 && !rest[i - 1].is_whitespace() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Replace HTML `<br>`, `<br/>`, `<br />` tags (case-insensitive) with `\n`.
+fn replace_html_breaks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rem = &s[i..];
+            if let Some(end) = rem.find('>') {
+                let tag = rem[1..end].trim();
+                if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") || tag.trim_end_matches('/').trim().eq_ignore_ascii_case("br") {
+                    out.push('\n');
+                    i += end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn spans_plain_width(spans: &[(String, Style)]) -> u16 {
+    spans.iter().map(|(t, _)| width(t)).sum()
+}
+
+fn parse_table_row(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !t.contains('|') {
+        return None;
+    }
+    let inner = t.strip_prefix('|').unwrap_or(t);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    (cells.len() >= 2).then_some(cells)
+}
+
+fn is_table_sep(line: &str, expected_cols: usize) -> bool {
+    let Some(cells) = parse_table_row(line) else { return false };
+    if cells.len() != expected_cols {
+        return false;
+    }
+    cells.iter().all(|c| {
+        let s = c.trim();
+        !s.is_empty() && s.contains('-') && s.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+    })
+}
+
+fn is_hr(line: &str) -> bool {
+    let t = line.trim();
+    let non_space: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
+    non_space.len() >= 3 && matches!(non_space[0], '-' | '*' | '_') && non_space.iter().all(|&c| c == non_space[0])
+}
+
+/// Render a Markdown table: uses aligned Unicode box borders when columns fit legibly,
+/// or structured per-row cards when the table has too many wide columns for `w`.
+fn render_table(out: &mut Vec<ChatLine>, headers: &[String], rows: &[Vec<String>], w: u16, bar: Style, style: Style) {
+    let ncols = headers.len();
+    if ncols == 0 {
+        return;
+    }
+    let natural: Vec<u16> = (0..ncols)
+        .map(|c| {
+            let hw = spans_plain_width(&md_inline(&headers[c], style));
+            let rw = rows
+                .iter()
+                .filter_map(|r| r.get(c))
+                .flat_map(|cell| replace_html_breaks(cell).split('\n').map(|s| spans_plain_width(&md_inline(s.trim(), style))).collect::<Vec<_>>())
+                .max()
+                .unwrap_or(0);
+            hw.max(rw).max(3)
+        })
+        .collect();
+
+    let overhead = (ncols as u16) * 3 + 1;
+    let natural_total: u16 = overhead.saturating_add(natural.iter().copied().sum());
+    let min_cols: Vec<u16> = natural.iter().map(|&n| n.min(14).max(3)).collect();
+    let min_total: u16 = overhead.saturating_add(min_cols.iter().copied().sum());
+
+    if natural_total <= w || (ncols <= 5 && min_total <= w) {
+        // Mode A: aligned Unicode box table
+        let mut widths = if natural_total <= w {
+            natural
+        } else {
+            let mut ws = min_cols;
+            let mut rem = w.saturating_sub(min_total);
+            // Greedily expand columns toward their natural width, narrowest deficits first
+            while rem > 0 {
+                let needy: Vec<usize> = (0..ncols).filter(|&c| ws[c] < natural[c]).collect();
+                if needy.is_empty() {
+                    break;
+                }
+                let share = (rem / needy.len() as u16).max(1);
+                let mut used = 0u16;
+                for c in needy {
+                    let add = (natural[c] - ws[c]).min(share).min(rem - used);
+                    ws[c] += add;
+                    used += add;
+                    if used >= rem {
+                        break;
+                    }
+                }
+                if used == 0 {
+                    break;
+                }
+                rem -= used;
+            }
+            ws
+        };
+        for cw in &mut widths {
+            *cw = (*cw).max(1);
+        }
+        let border_st = theme::fg(theme::BORDER);
+        let hline = |l: &str, mid: &str, r: &str| {
+            let mut s = String::from(l);
+            for (i, &cw) in widths.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(mid);
+                }
+                s.push_str(&"─".repeat(cw as usize + 2));
+            }
+            s.push_str(r);
+            ChatLine::new(vec![("▎ ".into(), bar), (s, border_st)])
+        };
+        let render_row = |out: &mut Vec<ChatLine>, cells: &[String], cell_style: Style| -> usize {
+            let wrapped: Vec<Vec<Vec<(String, Style)>>> = (0..ncols)
+                .map(|c| {
+                    let raw = cells.get(c).map(String::as_str).unwrap_or("");
+                    let mut lines_out = Vec::new();
+                    for sub in replace_html_breaks(raw).split('\n') {
+                        let sub = sub.trim();
+                        if sub.is_empty() {
+                            lines_out.push(Vec::new());
+                        } else {
+                            lines_out.extend(wrap_spans(&md_inline(sub, cell_style), widths[c]));
+                        }
+                    }
+                    if lines_out.is_empty() {
+                        lines_out.push(Vec::new());
+                    }
+                    lines_out
+                })
+                .collect();
+            let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+            for li in 0..height {
+                let mut row_spans = vec![("▎ ".into(), bar), ("│".into(), border_st)];
+                for c in 0..ncols {
+                    row_spans.push((" ".into(), cell_style));
+                    let mut used = 0u16;
+                    if let Some(line_spans) = wrapped[c].get(li) {
+                        for (t, st) in line_spans {
+                            used += width(t);
+                            row_spans.push((t.clone(), *st));
+                        }
+                    }
+                    let pad = widths[c].saturating_sub(used);
+                    if pad > 0 {
+                        row_spans.push((" ".repeat(pad as usize), cell_style));
+                    }
+                    row_spans.push((" │".into(), border_st));
+                }
+                out.push(ChatLine::new(row_spans));
+            }
+            height
+        };
+
+        out.push(hline("┌", "┬", "┐"));
+        render_row(out, headers, theme::bold(theme::GOLD));
+        out.push(hline("├", "┼", "┤"));
+        let multi = rows.iter().any(|r| r.iter().any(|c| replace_html_breaks(c).contains('\n')));
+        for (ri, r) in rows.iter().enumerate() {
+            let h = render_row(out, r, style);
+            if ri + 1 < rows.len() && (multi || h > 1) {
+                out.push(hline("├", "┼", "┤"));
+            }
+        }
+        out.push(hline("└", "┴", "┘"));
+    } else {
+        // Mode B: wide table → structured card list (scannable, zero horizontal crush)
+        let title_style = style.add_modifier(ratatui::style::Modifier::BOLD);
+        for (ri, r) in rows.iter().enumerate() {
+            if ri > 0 {
+                out.push(ChatLine::new(vec![("▎ ".into(), bar)]));
+            }
+            let first = r.first().map(String::as_str).unwrap_or("").trim();
+            let head_text = if first.is_empty() { format!("Row {}", ri + 1) } else { replace_html_breaks(first).replace('\n', " ") };
+            for (i, mut spans) in wrap_spans(&md_inline(&head_text, title_style), w.saturating_sub(2).max(1)).into_iter().enumerate() {
+                let mut line = vec![("▎ ".into(), bar), (if i == 0 { "▸ ".into() } else { "  ".into() }, theme::fg(theme::GOLD))];
+                line.append(&mut spans);
+                out.push(ChatLine::new(line));
+            }
+            for c in 1..ncols {
+                let val_raw = r.get(c).map(String::as_str).unwrap_or("").trim();
+                if val_raw.is_empty() || val_raw == "-" || val_raw == "—" {
+                    continue;
+                }
+                let key = headers[c].trim();
+                let val = replace_html_breaks(val_raw);
+                let sublines: Vec<&str> = val.split('\n').map(str::trim).filter(|s| !s.is_empty()).collect();
+                let key_label = format!("  {key}: ");
+                let kw = width(&key_label);
+                if sublines.len() == 1 && kw + 12 < w {
+                    let wrapped = wrap_spans(&md_inline(sublines[0], style), w.saturating_sub(kw).max(1));
+                    for (i, mut spans) in wrapped.into_iter().enumerate() {
+                        let mut line = vec![("▎ ".into(), bar)];
+                        if i == 0 {
+                            line.push((key_label.clone(), theme::mute()));
+                        } else {
+                            line.push((" ".repeat(kw as usize), style));
+                        }
+                        line.append(&mut spans);
+                        out.push(ChatLine::new(line));
+                    }
+                } else {
+                    for mut kspans in wrap_spans(&[(format!("{key}:"), theme::mute())], w.saturating_sub(2).max(1)) {
+                        let mut line = vec![("▎ ".into(), bar), ("  ".into(), style)];
+                        line.append(&mut kspans);
+                        out.push(ChatLine::new(line));
+                    }
+                    for sub in sublines {
+                        for mut spans in wrap_spans(&md_inline(sub, style), w.saturating_sub(4).max(1)) {
+                            let mut line = vec![("▎ ".into(), bar), ("    ".into(), style)];
+                            line.append(&mut spans);
+                            out.push(ChatLine::new(line));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Word-wrap styled spans to `w` columns, keeping each word's style.
@@ -583,44 +863,83 @@ pub fn wrap_spans(spans: &[(String, Style)], w: u16) -> Vec<Vec<(String, Style)>
     lines
 }
 
-/// Like `barred`, with markdown-lite: **bold**, `code`, "- " bullets, "# " headings,
-/// and ``` code blocks (shown on a darker band, not wrapped).
+/// Like `barred`, with markdown-lite: **bold**, *italic*, `code`, "- " bullets, "# " headings,
+/// `---` dividers, `<br>` breaks, adaptive pipe tables, and ``` code blocks.
 pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style: Style) {
+    let lines: Vec<&str> = text.lines().collect();
     let mut in_code = false;
-    for raw in text.lines() {
-        let line = raw.trim_end();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_end();
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
+            i += 1;
             continue;
         }
         if in_code {
             let shown = fit(&format!(" {line} "), w);
             out.push(ChatLine::new(vec![("▎ ".into(), bar), (shown, theme::code())]));
+            i += 1;
             continue;
         }
-        let trimmed = line.trim_start();
-        let indent = width(line) - width(trimmed);
-        let (prefix, rest, st) = if let Some(r) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            (format!("{}• ", " ".repeat(indent as usize)), r, style)
-        } else if let Some(r) = trimmed.trim_start_matches('#').strip_prefix(' ').filter(|_| trimmed.starts_with('#')) {
-            (String::new(), r, style.add_modifier(ratatui::style::Modifier::BOLD))
-        } else {
-            (String::new(), line, style)
-        };
-        if rest.is_empty() && prefix.is_empty() {
-            out.push(ChatLine::new(vec![("▎ ".into(), bar)]));
-            continue;
-        }
-        let pw = width(&prefix);
-        for (i, mut spans) in wrap_spans(&md_inline(rest, st), w.saturating_sub(pw).max(1)).into_iter().enumerate() {
-            let lead = if i == 0 { prefix.clone() } else { " ".repeat(pw as usize) };
-            let mut row = vec![("▎ ".into(), bar)];
-            if !lead.is_empty() {
-                row.push((lead, st));
+        // Markdown pipe table: header row + separator row + 0..N body rows
+        if i + 1 < lines.len() {
+            if let Some(headers) = parse_table_row(line) {
+                if is_table_sep(lines[i + 1], headers.len()) {
+                    let mut rows = Vec::new();
+                    let mut j = i + 2;
+                    while j < lines.len() {
+                        let rline = lines[j].trim_end();
+                        if rline.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(mut cells) = parse_table_row(rline) {
+                            cells.resize(headers.len(), String::new());
+                            rows.push(cells);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    render_table(out, &headers, &rows, w, bar, style);
+                    i = j;
+                    continue;
+                }
             }
-            row.append(&mut spans);
-            out.push(ChatLine::new(row));
         }
+        if is_hr(line) {
+            let rule = "─".repeat(w.clamp(8, 48) as usize);
+            out.push(ChatLine::new(vec![("▎ ".into(), bar), (rule, theme::fg(theme::BORDER))]));
+            i += 1;
+            continue;
+        }
+        let cleaned = replace_html_breaks(line);
+        for sub in cleaned.split('\n') {
+            let trimmed = sub.trim_start();
+            let indent = width(sub) - width(trimmed);
+            let (prefix, rest, st) = if let Some(r) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                (format!("{}• ", " ".repeat(indent as usize)), r, style)
+            } else if let Some(r) = trimmed.trim_start_matches('#').strip_prefix(' ').filter(|_| trimmed.starts_with('#')) {
+                (String::new(), r, style.add_modifier(ratatui::style::Modifier::BOLD))
+            } else {
+                (String::new(), sub, style)
+            };
+            if rest.is_empty() && prefix.is_empty() {
+                out.push(ChatLine::new(vec![("▎ ".into(), bar)]));
+                continue;
+            }
+            let pw = width(&prefix);
+            for (li, mut spans) in wrap_spans(&md_inline(rest, st), w.saturating_sub(pw).max(1)).into_iter().enumerate() {
+                let lead = if li == 0 { prefix.clone() } else { " ".repeat(pw as usize) };
+                let mut row = vec![("▎ ".into(), bar)];
+                if !lead.is_empty() {
+                    row.push((lead, st));
+                }
+                row.append(&mut spans);
+                out.push(ChatLine::new(row));
+            }
+        }
+        i += 1;
     }
 }
 
@@ -842,10 +1161,37 @@ mod tests {
     #[test]
     fn markdown_inline() {
         let b = ratatui::style::Style::default();
-        let spans = super::md_inline("Here is **bold** and `code`", b);
+        let spans = super::md_inline("Here is **bold**, *(italic)*, `code`, and 2 * 3", b);
         let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(text, "Here is bold and code");
+        assert_eq!(text, "Here is bold, (italic), code, and 2 * 3");
         assert!(spans.iter().any(|(t, s)| t == "bold" && s.add_modifier.contains(ratatui::style::Modifier::BOLD)));
+        assert!(spans.iter().any(|(t, s)| t == "(italic)" && s.add_modifier.contains(ratatui::style::Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn markdown_tables_box_and_cards() {
+        let b = ratatui::style::Style::default();
+        // Compact 3-col table renders as a Unicode box table with zero raw separator pipes
+        let compact = "| Tier | Mult | Notes |\n| :--- | :--- | :--- |\n| Standard | 1.0x | Normal |\n| Batch | 0.5x | Async<br>24h |";
+        let mut out = Vec::new();
+        super::barred_md(&mut out, compact, 80, b, b);
+        let rendered: Vec<String> = out.iter().map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect()).collect();
+        let joined = rendered.join("\n");
+        assert!(joined.contains('┌') && joined.contains('└') && joined.contains('│'), "expected box table:\n{joined}");
+        assert!(!joined.contains(":---"), "raw separator leaked:\n{joined}");
+        assert!(!joined.contains("<br>"), "raw <br> leaked:\n{joined}");
+        assert!(joined.contains("24h"), "second line after <br> missing:\n{joined}");
+
+        // Wide 7-col table whose natural width exceeds `w` adapts to structured cards
+        let wide = "| Model | Input (Text/Image) per 1M Tokens | Input Image Token Weight | Cache Read per 1M Tokens | Text / Thinking Output per 1M Tokens | Image Output per 1M Tokens | Effective Standard Cost per Generated Image |\n\
+                    | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n\
+                    | Gemini 3 Pro (`g3`) | $2.00 | 560 tokens (~$0.0011) | $0.20 | $12.00 *(thinking)* | $120.00 | • 1K: $0.134<br>• 4K: $0.240 |";
+        let mut out2 = Vec::new();
+        super::barred_md(&mut out2, wide, 100, b, b);
+        let joined2: String = out2.iter().map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(joined2.contains("▸ Gemini 3 Pro (g3)"), "expected card title:\n{joined2}");
+        assert!(joined2.contains("Text / Thinking Output per 1M Tokens: $12.00 (thinking)"), "expected italic stripped:\n{joined2}");
+        assert!(!joined2.contains("<br>") && !joined2.contains(":---") && !joined2.contains("*(thinking)*"), "raw markdown leaked:\n{joined2}");
     }
 
     #[test]

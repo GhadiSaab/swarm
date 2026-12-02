@@ -31,10 +31,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CtlCmd,
     },
-    /// MCP shim for a project's coordinator
+    /// MCP shim for a project's coordinator (or a thread when `--thread` is set)
     McpShim {
         #[arg(long)]
         project: i64,
+        /// thread internal id (when set, serves only peer thread tools)
+        #[arg(long)]
+        thread: Option<i64>,
         /// daemon socket (default: the one under $XDG_RUNTIME_DIR)
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
@@ -93,7 +96,7 @@ fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Tui => tui::run(),
-        Cmd::McpShim { project, socket } => shim::run(project, socket),
+        Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
     };

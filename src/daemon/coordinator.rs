@@ -72,7 +72,9 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            a thread on your own: if a thread finished while nobody is watching, summarize and stop; follow-up \
            work waits until the user asks for it.\n\
          - To answer a question about something a thread already did, use its report (read_thread) instead of \
-           starting a new thread.\n\
+           starting a new thread. Threads can also inspect and talk to each other directly with their own swarm \
+           tools (`list_threads`, `read_thread`, `message_thread`) — when asking one thread to review or build on \
+           another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
          \n\
          Your tools (swarm MCP server):\n\
          - start_thread(title, harness, task, model?, readonly?): new thread. title = 2-5 words naming the \

@@ -49,9 +49,11 @@ pub enum Request {
     SetCoordinatorModel { project: i64, model: Option<String> },
     /// Switch a thread's model (`None` = harness default); preserves session.
     SetThreadModel { thread: i64, model: Option<String> },
-    /// A coordinator tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
+    /// A coordinator or thread tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
     Tool {
         project: i64,
+        #[serde(default)]
+        from_thread: Option<i64>,
         name: String,
         #[serde(default)]
         args: Value,

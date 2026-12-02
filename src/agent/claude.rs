@@ -130,11 +130,10 @@ impl ClaudeDriver {
                     servers.insert(m.name.clone(), entry);
                 }
             }
-            args.extend([
-                "--mcp-config".into(),
-                json!({ "mcpServers": servers }).to_string(),
-                "--strict-mcp-config".into(),
-            ]);
+            args.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
+            if opts.permissions == Permissions::Coordinator {
+                args.push("--strict-mcp-config".into());
+            }
         }
 
         if opts.read_only || matches!(opts.permissions, Permissions::Coordinator | Permissions::Deny) {

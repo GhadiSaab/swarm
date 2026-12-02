@@ -7,7 +7,7 @@
 //! (`coordinator::deliver_report`). Status is Working while a turn runs or waits,
 //! Done when the inbox is empty, NeedsYou on a failure or `mark_needs_you`.
 use super::{coordinator, finish, projects, worktree, State};
-use crate::agent::{AgentEvent, AgentHandle, AgentOptions, Permissions};
+use crate::agent::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
 use crate::ipc::Event;
 use crate::store::{Role, Thread, ThreadStatus};
 use anyhow::{anyhow, bail, Result};
@@ -31,6 +31,10 @@ struct Inbox {
     running: bool,
 }
 
+/// Maximum consecutive peer-to-peer messages a thread can send before a user or
+/// coordinator message resets the counter (prevents infinite ping-pong loops).
+const MAX_PEER_HOPS: u32 = 4;
+
 #[derive(Default)]
 struct Slot {
     agent: Mutex<Option<Arc<AgentHandle>>>,
@@ -42,6 +46,8 @@ struct Slot {
     activity: Mutex<Option<String>>,
     /// fix requests sent since the last success (local-check / merge-request)
     fixes: std::sync::atomic::AtomicU32,
+    /// consecutive peer-to-peer messages sent from this thread (reset on user/coordinator input)
+    peer_hops: std::sync::atomic::AtomicU32,
     /// the permission request waiting for the user ("ask" policy): (request id, title)
     perm: Mutex<Option<(String, String)>>,
 }
@@ -232,10 +238,46 @@ pub fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> Result
         bail!("the message is empty");
     }
     let t = get(st, project, number)?;
+    st.threads.slot(t.id).peer_hops.store(0, Ordering::SeqCst);
     let queued = enqueue(st, t.id, text.to_string(), Role::Coordinator);
     if queued {
         coordinator::post(st, project, Some(t.id), Role::System, &queued_note(&t.title));
     }
+    Ok(queued)
+}
+
+/// Another thread (`from_thread_id`) sends `text` directly to thread `#number` in `project`.
+pub fn message_from_thread(st: &Arc<State>, project: i64, from_thread_id: i64, number: i64, text: &str) -> Result<bool> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the message is empty");
+    }
+    let src = st.db().thread(from_thread_id).map_err(|_| anyhow!("no thread {from_thread_id}"))?;
+    if src.project_id != project {
+        bail!("cannot message threads in another project");
+    }
+    let dst = get(st, project, number)?;
+    if dst.id == src.id {
+        bail!("a thread cannot message itself");
+    }
+    let src_slot = st.threads.slot(src.id);
+    let hops = src_slot.peer_hops.fetch_add(1, Ordering::SeqCst) + 1;
+    if hops > MAX_PEER_HOPS {
+        src_slot.peer_hops.fetch_sub(1, Ordering::SeqCst);
+        bail!("peer message limit ({MAX_PEER_HOPS}) reached; report back to the coordinator or user");
+    }
+    let body = format!(
+        "From thread #{} \"{}\":\n{text}\n\n(Reply to them with message_thread({}, ...) if they asked a question.)",
+        src.number, src.title, src.number
+    );
+    let queued = enqueue(st, dst.id, body, Role::Coordinator);
+    coordinator::post(
+        st,
+        project,
+        Some(dst.id),
+        Role::System,
+        &format!("Thread #{} \"{}\" messaged #{} \"{}\".", src.number, src.title, dst.number, dst.title),
+    );
     Ok(queued)
 }
 
@@ -251,6 +293,7 @@ pub fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<bool> {
         bail!("the message is empty");
     }
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    st.threads.slot(id).peer_hops.store(0, Ordering::SeqCst);
     let queued = enqueue(st, id, text.to_string(), Role::User);
     if queued {
         coordinator::store_thread_message(st, t.project_id, id, Role::System, &queued_note(&t.title));
@@ -588,11 +631,15 @@ fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
 /// The instructions a new thread session starts with.
 fn preamble(t: &Thread, project_name: &str) -> String {
     format!(
-        "You are a worker thread named \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
-         A coordinator hands you tasks; do the work yourself in this folder.{own} If you commit, write plain \
-         commit messages: no Co-authored-by trailers and no mention of AI tools or assistants. When you are done, end your \
-         reply with a short plain summary of what you did or found: that summary is what the coordinator and the \
-         user read.",
+        "You are worker thread #{number} named \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
+         A coordinator hands you tasks; do the work yourself in this folder.{own} \
+         You have swarm peer tools on the `swarm` MCP server (`list_threads`, `read_thread`, `message_thread`) to see \
+         other threads in this project, read their reports and changed files, or message another thread directly \
+         (always use these swarm tools for peer threads, never harness-internal agent lists). \
+         If you commit, write plain commit messages: no Co-authored-by trailers and no mention of AI tools or \
+         assistants. When you are done, end your reply with a short plain summary of what you did or found: that \
+         summary is what the coordinator and the user read.",
+        number = t.number,
         title = t.title,
         dir = t.workdir.as_deref().unwrap_or("."),
         own = match worktree::Kind::parse(t.kind.as_deref()) {
@@ -608,6 +655,25 @@ fn preamble(t: &Thread, project_name: &str) -> String {
                 .to_string(),
         },
     )
+}
+
+/// `swarm mcp-shim --project <pid> --thread <tid> --socket <path>`: peer thread tools.
+fn thread_shim_spec(project: i64, thread: i64) -> Result<McpServerSpec> {
+    let exe = std::env::current_exe()?;
+    Ok(McpServerSpec {
+        name: "swarm".into(),
+        command: vec![
+            exe.to_string_lossy().into_owned(),
+            "mcp-shim".into(),
+            "--project".into(),
+            project.to_string(),
+            "--thread".into(),
+            thread.to_string(),
+            "--socket".into(),
+            crate::paths::socket().to_string_lossy().into_owned(),
+        ],
+        env: vec![],
+    })
 }
 
 /// Change the model of thread `id` (`None` = harness default). Takes effect on its next turn.
@@ -658,7 +724,14 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     } else {
         AgentOptions::from_settings(&st.config.acp, if ask { Permissions::Ask } else { Permissions::Allow })
     };
-    let (agent, fresh) = AgentHandle::open(&def, &dir, vec![], opts, t.acp_session_id.clone()).await?;
+    let (agent, fresh) = AgentHandle::open(
+        &def,
+        &dir,
+        vec![thread_shim_spec(t.project_id, t.id)?],
+        opts,
+        t.acp_session_id.clone(),
+    )
+    .await?;
     if fresh {
         if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
             st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;

@@ -1,6 +1,10 @@
-//! `swarm mcp-shim --project <id>`: a stdio MCP server the coordinator's harness
-//! spawns (ACP `session/new` mcpServers). Every tool call is relayed to the daemon
-//! over its Unix socket as `Request::Tool` and the daemon's JSON answer is returned.
+//! `swarm mcp-shim --project <id> [--thread <tid>]`: a stdio MCP server spawned by a
+//! coordinator or worker thread. Every tool call is relayed to the daemon over its Unix
+//! socket as `Request::Tool` and the daemon's JSON answer is returned.
+//!
+//! Coordinators receive all 8 orchestration tools (`Shim`).
+//! Worker threads receive the 3 peer tools (`ThreadShim`: `list_threads`, `read_thread`,
+//! `message_thread`) so threads can inspect and talk to each other directly.
 use crate::ipc::Request;
 use anyhow::{bail, Context, Result};
 use rmcp::handler::server::wrapper::Parameters;
@@ -14,8 +18,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[derive(Clone)]
 struct Shim {
     project: i64,
+    from_thread: Option<i64>,
     socket: PathBuf,
 }
+
+#[derive(Clone)]
+struct ThreadShim(Shim);
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct StartThread {
@@ -75,7 +83,12 @@ impl Shim {
     }
 
     async fn relay(&self, name: &str, args: Value) -> Result<String> {
-        let req = Request::Tool { project: self.project, name: name.to_string(), args };
+        let req = Request::Tool {
+            project: self.project,
+            from_thread: self.from_thread,
+            name: name.to_string(),
+            args,
+        };
         let mut s = tokio::net::UnixStream::connect(&self.socket)
             .await
             .with_context(|| format!("connecting to swarm at {}", self.socket.display()))?;
@@ -142,12 +155,35 @@ impl Shim {
     }
 }
 
-pub fn run(project: i64, socket: Option<PathBuf>) -> Result<()> {
-    let shim = Shim { project, socket: socket.unwrap_or_else(crate::paths::socket) };
+#[tool_router(server_handler)]
+impl ThreadShim {
+    #[tool(description = "List all threads in this swarm project: [{id, title, harness, status}].")]
+    async fn list_threads(&self) -> Result<String, String> {
+        self.0.call("list_threads", Value::Object(Default::default())).await
+    }
+
+    #[tool(description = "Read another thread's status, changed files, and full last report: {id, title, harness, status, changes, last_report, error}.")]
+    async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.0.call("read_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Send a question or message directly to another thread (#N) in this project. Returns {queued}. Use read_thread first if you only need its existing report.")]
+    async fn message_thread(&self, Parameters(a): Parameters<MessageThread>) -> Result<String, String> {
+        self.0.call("message_thread", to_value(&a)).await
+    }
+}
+
+pub fn run(project: i64, thread: Option<i64>, socket: Option<PathBuf>) -> Result<()> {
+    let shim = Shim { project, from_thread: thread, socket: socket.unwrap_or_else(crate::paths::socket) };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let svc = shim.serve(rmcp::transport::stdio()).await?;
-        svc.waiting().await?;
+        if thread.is_some() {
+            let svc = ThreadShim(shim).serve(rmcp::transport::stdio()).await?;
+            svc.waiting().await?;
+        } else {
+            let svc = shim.serve(rmcp::transport::stdio()).await?;
+            svc.waiting().await?;
+        }
         Ok(())
     })
 }

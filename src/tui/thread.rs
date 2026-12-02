@@ -210,7 +210,9 @@ impl ThreadScreen {
                     if !out.is_empty() {
                         out.push(ChatLine::blank());
                     }
-                    let (label, bar, color) = if m.role == Role::Coordinator {
+                    let (label, bar, color) = if m.role == Role::Coordinator && m.body.starts_with("From thread #") {
+                        ("◆ Peer thread", theme::fg(theme::BLUE), theme::BLUE)
+                    } else if m.role == Role::Coordinator {
                         ("◉ Coordinator asked", theme::fg(theme::GOLD_DIM), theme::GOLD)
                     } else {
                         ("You", theme::fg(theme::BORDER), theme::FG)
