@@ -3,6 +3,7 @@ mod agent;
 mod config;
 mod daemon;
 mod ipc;
+mod mods;
 mod paths;
 mod remote;
 mod shim;
@@ -49,6 +50,18 @@ enum Cmd {
         json: bool,
         #[command(subcommand)]
         cmd: RemoteCmd,
+    },
+    /// Manage opt-in token-saver mods (default: Normal mode = all off)
+    Mod {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: ModCmd,
+    },
+    /// Run a noisy command and print compacted, ANSI-stripped output (full raw log saved to /tmp)
+    CompactRun {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
     },
     /// MCP shim for a project's coordinator (or a thread when `--thread` is set)
     McpShim {
@@ -105,6 +118,8 @@ enum CtlCmd {
     Model { project: String, model: String },
     /// Change thread #<number>'s model (pass `default` to reset)
     ThreadModel { project: String, number: i64, model: String },
+    /// Distill thread #<number>'s context into a crisp handoff summary and reset its session cleanly
+    Handoff { project: String, number: i64 },
     /// Send one prompt to a harness (fresh temp dir, auto-approve) and stream the reply
     Chat {
         #[arg(long)]
@@ -206,6 +221,39 @@ enum RemoteCmd {
     Bootstrap { host: String },
 }
 
+#[derive(Subcommand)]
+enum ModCmd {
+    /// List available token-saver mods and whether they are enabled / installed
+    List {
+        /// Optional project id or name to inspect per-project override
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Enable one or more token-saver mods (e.g. `swarm mod enable rtk serena`)
+    Enable {
+        /// Optional project id or name (omit to update global default)
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Disable one or more token-saver mods
+    Disable {
+        /// Optional project id or name (omit to update global default)
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Reset back to Normal mode (all mods off; or inherit global when --project is set)
+    Reset {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Install a mod that requires a local binary (e.g. `swarm mod install rtk`)
+    Install { id: String },
+}
+
 fn main() {
     let cli = Cli::parse();
     let _tunnel = match cli.remote.as_deref() {
@@ -232,6 +280,11 @@ fn main() {
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
         Cmd::Account { json, cmd } => run_account(json, cmd),
         Cmd::Remote { json, cmd } => run_remote(json, cmd),
+        Cmd::Mod { json, cmd } => run_mod(json, cmd),
+        Cmd::CompactRun { command } => match mods::compact_run(&command) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
     };
     if let Err(e) = res {
         eprintln!("swarm: {e:#}");
@@ -331,6 +384,9 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             let model = (!model.eq_ignore_ascii_case("default") && !model.trim().is_empty()).then_some(model);
             ipc::Request::SetThreadModel { thread: thread_id(project_id(&project)?, number)?, model }
         }
+        CtlCmd::Handoff { project, number } => {
+            ipc::Request::HandoffThread { thread: thread_id(project_id(&project)?, number)? }
+        }
         CtlCmd::Send { project, text } => ipc::Request::SendToCoordinator { project: project_id(&project)?, text },
         CtlCmd::ThreadSend { project, number, text } => {
             ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text }
@@ -402,6 +458,11 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
                         .unwrap_or_default();
                     println!("[{}{thread}] {}", m.role.as_str(), m.body);
                 }
+            }
+        }
+        ipc::Request::HandoffThread { .. } => {
+            if let ipc::Response::Note(msg) = typed(resp)? {
+                println!("{msg}");
             }
         }
         ipc::Request::SendToCoordinator { .. }
@@ -756,6 +817,115 @@ fn run_remote(json: bool, cmd: RemoteCmd) -> Result<()> {
                 println!("{}", serde_json::json!({ "removed": id }));
             } else {
                 println!("Removed remote harness {id}.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_mods(st: &ipc::ModsState, project: Option<&str>) {
+    let active_n = st.mods.iter().filter(|m| m.enabled).count();
+    let scope = match (project, st.project_override) {
+        (Some(p), true) => format!("project {p} (override)"),
+        (Some(p), false) => format!("project {p} (inheriting global)"),
+        (None, _) => "global".to_string(),
+    };
+    let mode = if active_n == 0 {
+        "Normal mode (no mods active)".to_string()
+    } else {
+        format!("{active_n} mod{} active", if active_n == 1 { "" } else { "s" })
+    };
+    println!("Token-saver mods [{scope}] — {mode}");
+    for m in &st.mods {
+        let mark = if m.enabled { "✓" } else { " " };
+        let avail = match &m.status {
+            mods::ModStatus::Ready { via } => format!("ready ({via})"),
+            mods::ModStatus::Missing { .. } => "missing".to_string(),
+        };
+        println!("  [{mark}] {:<14} {:<18} {:<16} {}", m.id, m.savings, avail, m.summary);
+        if let mods::ModStatus::Missing { hint } = &m.status {
+            println!("      install: {hint}");
+        }
+    }
+}
+
+fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
+    ensure_daemon()?;
+    match cmd {
+        ModCmd::List { project } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let ipc::Response::Mods(st) = ipc::call(&ipc::Request::ListMods { project: pid })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
+        ModCmd::Enable { project, ids } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let to_add = mods::parse_ids(&ids)?;
+            let ipc::Response::Mods(cur) = ipc::call(&ipc::Request::ListMods { project: pid })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            let mut next: Vec<String> = cur.mods.iter().filter(|m| m.enabled).map(|m| m.id.clone()).collect();
+            for m in to_add {
+                let s = m.as_str().to_string();
+                if !next.contains(&s) {
+                    next.push(s);
+                }
+            }
+            let ipc::Response::Mods(st) = ipc::call(&ipc::Request::SetMods { project: pid, mods: Some(next) })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
+        ModCmd::Disable { project, ids } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let to_rm = mods::parse_ids(&ids)?;
+            let ipc::Response::Mods(cur) = ipc::call(&ipc::Request::ListMods { project: pid })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            let next: Vec<String> = cur
+                .mods
+                .iter()
+                .filter(|m| m.enabled && !to_rm.iter().any(|r| r.as_str() == m.id))
+                .map(|m| m.id.clone())
+                .collect();
+            let ipc::Response::Mods(st) = ipc::call(&ipc::Request::SetMods { project: pid, mods: Some(next) })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
+        ModCmd::Reset { project } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let mods_arg = if pid.is_some() { None } else { Some(Vec::new()) };
+            let ipc::Response::Mods(st) = ipc::call(&ipc::Request::SetMods { project: pid, mods: mods_arg })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
+        ModCmd::Install { id } => {
+            let ipc::Response::Note(msg) = ipc::call(&ipc::Request::InstallMod { id })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::json!({ "installed": msg }));
+            } else {
+                println!("{msg}");
             }
         }
     }

@@ -28,6 +28,9 @@ struct QueuedTurn {
     from: Role,
     /// Already stored in the thread's transcript when delivered/queued so `turn()` won't duplicate it.
     recorded: bool,
+    /// Special handoff turn: after finishing, shut down the heavy session and clear `acp_session_id`
+    /// so the next turn boots a clean fresh session seeded with this handoff summary.
+    handoff: bool,
 }
 
 /// How an incoming message to a thread was handled.
@@ -453,7 +456,7 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
     // Store the message immediately before enqueueing so it always precedes the turn's output
     // and is visible right away in the thread view even while queued behind an active turn.
     coordinator::store_thread_message(st, project_id, id, from, &text);
-    let queued = enqueue_item(st, id, QueuedTurn { text, from, recorded: true });
+    let queued = enqueue_item(st, id, QueuedTurn { text, from, recorded: true, handoff: false });
     if queued {
         coordinator::store_thread_message(st, project_id, id, Role::System, &queued_note(title));
         Delivery::Queued
@@ -463,7 +466,46 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
 }
 
 fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> bool {
-    enqueue_item(st, id, QueuedTurn { text, from, recorded: false })
+    enqueue_item(st, id, QueuedTurn { text, from, recorded: false, handoff: false })
+}
+
+const HANDOFF_PROMPT: &str = "Prepare a crisp, complete handoff summary so a fresh session can continue this \
+    thread seamlessly without losing any details. Cover:\n\
+    1. Goal & current status\n\
+    2. Exact files modified/created and current git branch/commits\n\
+    3. Key findings, architectural decisions, and test results so far\n\
+    4. Exact next steps and any remaining blockers\n\
+    Do not run new builds or edits — just write the handoff summary.";
+
+/// Distill a heavy thread's session into a crisp handoff summary, then reset its agent session
+/// cleanly while preserving its worktree, branch, `#number`, and Apply button.
+pub fn handoff(st: &Arc<State>, id: i64) -> Result<String> {
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let slot = st.threads.slot(id);
+    {
+        let inbox = slot.inbox.lock().unwrap();
+        if inbox.running || !inbox.queue.is_empty() {
+            bail!("\"{}\" is busy — wait for the current step to finish before handing off", t.title);
+        }
+    }
+    coordinator::store_thread_message(
+        st,
+        t.project_id,
+        id,
+        Role::System,
+        "↺ Preparing handoff summary for a fresh session…",
+    );
+    enqueue_item(
+        st,
+        id,
+        QueuedTurn {
+            text: HANDOFF_PROMPT.to_string(),
+            from: Role::System,
+            recorded: true,
+            handoff: true,
+        },
+    );
+    Ok(format!("Preparing handoff for thread #{} \"{}\"…", t.number, t.title))
 }
 
 fn enqueue_item(st: &Arc<State>, id: i64, item: QueuedTurn) -> bool {
@@ -484,7 +526,7 @@ fn enqueue_item(st: &Arc<State>, id: i64, item: QueuedTurn) -> bool {
 /// Drain the inbox one turn at a time.
 async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
     loop {
-        let QueuedTurn { text, from, recorded } = {
+        let QueuedTurn { text, from, recorded, handoff } = {
             let mut inbox = slot.inbox.lock().unwrap();
             match inbox.queue.pop_front() {
                 Some(t) => {
@@ -589,6 +631,47 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             record_changes(st, id);
         }
         let Ok(t) = st.db().thread(id) else { return };
+        if handoff {
+            match result {
+                Ok(_) => {
+                    // Tear down the heavy session and clear acp_session_id so the next turn
+                    // boots a clean fresh session seeded from the handoff summary just written.
+                    let old_agent = slot.agent.lock().unwrap().take();
+                    if let Some(a) = old_agent {
+                        a.shutdown().await;
+                    }
+                    *slot.last_cum_usage.lock().unwrap() = (0, 0);
+                    let _ = st.db().conn.execute(
+                        "UPDATE threads SET acp_session_id = NULL, updated_at = ?1 WHERE id = ?2",
+                        params![now(), id],
+                    );
+                    coordinator::store_thread_message(
+                        st,
+                        t.project_id,
+                        id,
+                        Role::System,
+                        "↺ Handed off to a fresh session — next message starts clean from the summary above.",
+                    );
+                    coordinator::post(
+                        st,
+                        t.project_id,
+                        Some(id),
+                        Role::System,
+                        &format!("↺ Thread #{} \"{}\" handed off to a fresh session.", t.number, t.title),
+                    );
+                    let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+                    if inbox_empty {
+                        set_status(st, id, ThreadStatus::Done, None);
+                    }
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    coordinator::store_thread_message(st, t.project_id, id, Role::System, &format!("Handoff failed: {e}"));
+                    set_status(st, id, ThreadStatus::NeedsYou, Some(&e));
+                }
+            }
+            continue;
+        }
         // a real report is a `Role::Thread` message (what `last_report` returns);
         // a failure is a system note
         let (body, role, error) = match result {
@@ -872,8 +955,20 @@ fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
     }
 }
 
+/// Resolve active token-saver mods for `project` (per-project override if set, else global config).
+pub fn active_mods(st: &State, project: i64) -> Vec<crate::mods::ModId> {
+    let raw = st
+        .db()
+        .project(project)
+        .ok()
+        .and_then(|p| p.mods)
+        .unwrap_or_else(|| st.cfg().mods.clone());
+    raw.iter().filter_map(|s| crate::mods::ModId::parse(s)).collect()
+}
+
 /// The instructions a new thread session starts with.
-fn preamble(t: &Thread, project_name: &str) -> String {
+fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModId]) -> String {
+    let mod_notes = crate::mods::preamble_notes(mods);
     format!(
         "You are worker thread #{number} named \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
          A coordinator hands you tasks; do the work yourself in this folder.{own} \
@@ -881,7 +976,7 @@ fn preamble(t: &Thread, project_name: &str) -> String {
          other threads in this project, read their reports and changed files, or message another thread directly \
          (always use these swarm tools for peer threads, never harness-internal agent lists or subagents). \
          For long-running builds or tests, wait in a single command (with a timeout) instead of polling in repeated \
-         short sleep/check tool loops. \
+         short sleep/check tool loops.{mod_notes} \
          If you commit, write plain commit messages: no Co-authored-by trailers and no mention of AI tools or \
          assistants. When you are done, end your reply with a short plain summary of what you did or found: that \
          summary is what the coordinator and the user read.",
@@ -995,10 +1090,13 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     } else {
         AgentOptions::from_settings(&acp_settings, if ask { Permissions::Ask } else { Permissions::Allow })
     };
+    let mut mcps = vec![thread_shim_spec(t.project_id, t.id)?];
+    let mods = active_mods(st, t.project_id);
+    mcps.extend(crate::mods::mcp_servers_for(&mods, &dir, def.is_remote()));
     let (agent, fresh) = AgentHandle::open(
         &def,
         &dir,
-        vec![thread_shim_spec(t.project_id, t.id)?],
+        mcps,
         opts,
         t.acp_session_id.clone(),
     )
@@ -1047,6 +1145,18 @@ fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, out: u64, cost: f6
         eprintln!("swarm: saving thread {id} usage: {e:#}");
     }
     changed(st, id);
+}
+
+/// The latest handoff summary or report for seeding a fresh session of thread `id`.
+fn last_seed_summary(st: &State, id: i64) -> Option<String> {
+    st.db()
+        .conn
+        .query_row(
+            "SELECT body FROM messages WHERE thread_id = ?1 AND role = 'thread' ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .ok()
 }
 
 /// The last report (a `finished` message) in the chat for thread `id` (internal id).
@@ -1133,10 +1243,11 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
         );
     }
     let prompt = if fresh {
-        let mut p = preamble(&t, &project_name);
-        if let Some(r) = last_report(st, id) {
-            // a new session for a thread that already worked (agent restarted)
-            p.push_str("\n\nYour previous report:\n");
+        let mods = active_mods(st, t.project_id);
+        let mut p = preamble(&t, &project_name, &mods);
+        if let Some(r) = last_seed_summary(st, id) {
+            // a new session for a thread that already worked (agent restarted or handed off)
+            p.push_str("\n\nYour previous report / handoff summary:\n");
             p.push_str(&r);
         }
         p.push_str(if from == Role::User { "\n\nThe user says:\n" } else { "\n\nTask:\n" });
@@ -1382,7 +1493,7 @@ mod tests {
             error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
             finish: None, changes: None, tokens_total: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,
         };
-        let p = super::preamble(&t, "p");
+        let p = super::preamble(&t, "p", &[]);
         assert!(p.contains("no Co-authored-by"));
     }
     #[test]

@@ -596,10 +596,9 @@ fn format_mcp_toml_override(m: &McpServerSpec) -> Option<String> {
         let env_pairs: Vec<String> = m.env.iter().map(|(k, v)| format!("{}={}", q(k), q(v))).collect();
         parts.push(format!("env={{{}}}", env_pairs.join(",")));
     }
-    if m.name == "swarm" {
-        // Swarm's own MCP shim enforces coordinator vs worker-thread permissions server-side.
-        // Without this, Codex worker threads running under `approvalPolicy="never"` reject
-        // peer tools like `read_thread` as "blocked by the tool's approval policy".
+    if m.name == "swarm" || crate::mods::is_mod_mcp_name(&m.name) {
+        // Swarm's own MCP shim and user-enabled token-saver mod MCPs (serena, context-mode,
+        // context7) must not be blocked by Codex's `approvalPolicy="never"` on worker threads.
         parts.push("default_tools_approval_mode=\"approve\"".to_string());
     }
     Some(format!("mcp_servers.{}={{{}}}", m.name, parts.join(",")))

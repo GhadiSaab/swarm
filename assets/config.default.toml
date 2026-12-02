@@ -3,6 +3,10 @@
 
 routing_rules = "heavy coding → codex; cheap lookups and log reading → copilot; planning and writing → claude; docs and research → agy"
 
+# Opt-in token-saver mods (empty = Normal mode, default). Toggle via Ctrl+K → Mods or `swarm mod`.
+# Available: "rtk", "serena", "context-mode", "context7", "output-filter"
+mods = []
+
 [defaults]
 coordinator = "claude"
 finish_policy = "manual"        # manual | merge-request | { kind = "local-check", command = "..." }

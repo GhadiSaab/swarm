@@ -923,6 +923,7 @@ mod tests {
             coordinator: "claude".into(),
             coordinator_model: None,
             acp_session_id: None,
+            mods: None,
         };
         let ctx = PromptContext {
             threads: &[],

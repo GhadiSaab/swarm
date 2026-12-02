@@ -216,6 +216,12 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
 }
 
 fn is_safe_readonly_segment(words: &[String]) -> bool {
+    // Allow transparent `rtk <readonly-cmd>` prefix when the RTK mod is used on read-only threads.
+    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 {
+        &words[1..]
+    } else {
+        words
+    };
     let Some((prog, args)) = words.split_first() else { return false };
     // Never allow path-qualified executables like `./script` or `/tmp/x`.
     if prog.contains('/') {

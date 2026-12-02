@@ -2,6 +2,7 @@
 //! Talks to the daemon only over its socket (started on demand).
 mod accounts_modal;
 mod home;
+mod mods_modal;
 mod palette;
 mod project;
 mod remotes_modal;
@@ -58,6 +59,11 @@ enum Msg {
     RemoteAdded(Result<crate::remote::RemoteInfo, String>),
     RemoteProbed(Result<crate::remote::RemoteInfo, String>),
     RemoteRemoved(Result<String, String>),
+    /// Token-saver mods replies
+    ModsLoaded(Result<ipc::ModsState, String>),
+    ModInstalled(Result<String, String>),
+    /// Thread handoff reply
+    ThreadNote(i64, Result<String, String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -85,6 +91,8 @@ struct App {
     accounts: accounts_modal::AccountsModal,
     /// Remote SSH / cloud / homelab harnesses modal (`Ctrl+K` → Manage remotes)
     remotes: remotes_modal::RemotesModal,
+    /// Opt-in token-saver mods modal (`Ctrl+K` → Token-saver mods)
+    mods: mods_modal::ModsModal,
     /// Base harnesses from `HomeInfo` (for "Add account" / "Add remote")
     base_harnesses: Vec<ipc::HarnessChoice>,
     /// Account id queued for interactive terminal-handoff vendor login on the main loop
@@ -155,6 +163,7 @@ impl App {
             palette: palette::CommandPalette::default(),
             accounts: accounts_modal::AccountsModal::default(),
             remotes: remotes_modal::RemotesModal::default(),
+            mods: mods_modal::ModsModal::default(),
             base_harnesses: Vec::new(),
             pending_login: None,
             quit: false,
@@ -482,6 +491,25 @@ impl App {
                 }
                 Err(e) => self.remotes.set_notice(e, true),
             },
+            Msg::ModsLoaded(r) => match r {
+                Ok(st) => self.mods.set_state(st),
+                Err(e) => self.mods.set_notice(format!("couldn't load mods: {e}"), true),
+            },
+            Msg::ModInstalled(r) => match r {
+                Ok(msg) => {
+                    self.mods.set_notice(msg, false);
+                    self.fetch_mods(self.mods.scope_project());
+                }
+                Err(e) => self.mods.set_notice(e, true),
+            },
+            Msg::ThreadNote(id, r) => {
+                if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
+                    match r {
+                        Ok(msg) => t.notice = Some(msg),
+                        Err(e) => t.notice = Some(e),
+                    }
+                }
+            }
             Msg::Daemon(ev) => {
                 if let ipc::Event::ProjectRenamed { project, name } = &ev {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
@@ -767,6 +795,48 @@ impl App {
         }
     }
 
+    fn fetch_mods(&self, project: Option<i64>) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ListMods { project }) {
+                Ok(Response::Mods(st)) => Ok(st),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::ModsLoaded(r));
+        });
+    }
+
+    fn mods_act(&mut self, a: mods_modal::ModsAction) {
+        use mods_modal::ModsAction as A;
+        match a {
+            A::None | A::Close => {}
+            A::SwitchScope(project) => self.fetch_mods(project),
+            A::Save { project, mods } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::SetMods { project, mods }) {
+                        Ok(Response::Mods(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::ModsLoaded(r));
+                });
+            }
+            A::Install(id) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::InstallMod { id }) {
+                        Ok(Response::Note(msg)) => Ok(msg),
+                        Ok(_) => Ok("Installed".into()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::ModInstalled(r));
+                });
+            }
+        }
+    }
+
     fn open_palette(&mut self) {
         if self.palette.open {
             self.palette.close();
@@ -826,6 +896,12 @@ impl App {
             }
             Screen::Thread(_) => {
                 items.push(PaletteItem {
+                    label: "Handoff to fresh session".into(),
+                    detail: "Distill summary & drop bloated history".into(),
+                    category: "Tokens",
+                    action: A::HandoffThread,
+                });
+                items.push(PaletteItem {
                     label: "Switch thread model".into(),
                     detail: "Pick or type model ID".into(),
                     category: "Settings",
@@ -857,6 +933,12 @@ impl App {
                 action: A::OpenProject(p.id),
             });
         }
+        items.push(PaletteItem {
+            label: "Token-saver mods".into(),
+            detail: "Normal mode / RTK / Serena / Context-Mode / Context7".into(),
+            category: "Tokens",
+            action: A::ManageMods,
+        });
         items.push(PaletteItem {
             label: "Manage accounts".into(),
             detail: "Isolated logins & quota fallback".into(),
@@ -948,6 +1030,25 @@ impl App {
                 self.remotes.open_add(self.base_harnesses.clone());
                 self.fetch_remotes();
             }
+            A::ManageMods => {
+                let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
+                let pid = ctx.as_ref().map(|(id, _)| *id);
+                self.mods.open_for(ctx);
+                self.fetch_mods(pid);
+            }
+            A::HandoffThread => {
+                if let Some(tid) = self.thread.as_ref().map(|t| t.id) {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let r = match ipc::call(&Request::HandoffThread { thread: tid }) {
+                            Ok(Response::Note(msg)) => Ok(msg),
+                            Ok(_) => Ok("Handoff started".into()),
+                            Err(e) => Err(format!("{e:#}")),
+                        };
+                        let _ = tx.send(Msg::ThreadNote(tid, r));
+                    });
+                }
+            }
             A::BackToProject => self.back(),
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);
@@ -992,6 +1093,11 @@ impl App {
                     self.remotes_act(act);
                     return;
                 }
+                if self.mods.open {
+                    let act = self.mods.on_key(k);
+                    self.mods_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_key(k, &self.projects, tick);
@@ -1026,6 +1132,11 @@ impl App {
                 if self.remotes.open {
                     let act = self.remotes.on_mouse(m);
                     self.remotes_act(act);
+                    return;
+                }
+                if self.mods.open {
+                    let act = self.mods.on_mouse(m);
+                    self.mods_act(act);
                     return;
                 }
                 match self.screen() {
@@ -1167,6 +1278,10 @@ impl App {
         if self.remotes.open {
             let area = f.area();
             self.remotes.draw(f.buffer_mut(), area);
+        }
+        if self.mods.open {
+            let area = f.area();
+            self.mods.draw(f.buffer_mut(), area);
         }
         if self.palette.open {
             let area = f.area();

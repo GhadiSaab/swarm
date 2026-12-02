@@ -686,6 +686,34 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = probe_remote(&st, &id).await.map(Response::Remote);
                 send(&mut w, &reply(r)).await
             }
+            Request::ListMods { project } => {
+                let r = mods_state_for(&st, project).map(Response::Mods);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetMods { project, mods } => {
+                let r = set_mods(&st, project, mods).map(Response::Mods);
+                send(&mut w, &reply(r)).await
+            }
+            Request::InstallMod { id } => {
+                let r = match crate::mods::ModId::parse(&id) {
+                    Some(m) => {
+                        let res = tokio::task::spawn_blocking(move || crate::mods::install_mod(m))
+                            .await
+                            .map_err(|e| anyhow!("{e}"))
+                            .and_then(|r| r);
+                        if res.is_ok() {
+                            let _ = st.bus.send(Event::ModsChanged);
+                        }
+                        res.map(Response::Note)
+                    }
+                    None => Err(anyhow!("unknown mod `{id}`")),
+                };
+                send(&mut w, &reply(r)).await
+            }
+            Request::HandoffThread { thread } => {
+                let r = threads::handoff(&st, thread).map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection
@@ -878,6 +906,48 @@ async fn run_chat_turn(st: &State, agent: &AgentHandle, text: String, w: &mut Ow
         _ => Some("turn ended without a result".to_string()),
     };
     send(w, &forward(Event::Exited { error })).await;
+}
+
+fn mods_state_for(st: &State, project: Option<i64>) -> Result<crate::ipc::ModsState> {
+    let (active, project_override) = match project {
+        Some(pid) => {
+            let p = st.db().project(pid)?;
+            match p.mods {
+                Some(list) => (crate::mods::parse_ids(&list).unwrap_or_default(), true),
+                None => (crate::mods::parse_ids(&st.cfg().mods).unwrap_or_default(), false),
+            }
+        }
+        None => (crate::mods::parse_ids(&st.cfg().mods).unwrap_or_default(), false),
+    };
+    Ok(crate::ipc::ModsState { mods: crate::mods::describe(&active), project_override })
+}
+
+fn set_mods(st: &State, project: Option<i64>, mods: Option<Vec<String>>) -> Result<crate::ipc::ModsState> {
+    match project {
+        Some(pid) => {
+            st.db().project(pid)?;
+            let serialized = match mods {
+                Some(list) => {
+                    let parsed = crate::mods::parse_ids(&list)?;
+                    let clean: Vec<String> = parsed.into_iter().map(|m| m.as_str().to_string()).collect();
+                    Some(serde_json::to_string(&clean)?)
+                }
+                None => None,
+            };
+            st.db()
+                .conn
+                .execute("UPDATE projects SET mods = ?1 WHERE id = ?2", rusqlite::params![serialized, pid])?;
+        }
+        None => {
+            let list = mods.unwrap_or_default();
+            let parsed = crate::mods::parse_ids(&list)?;
+            let clean: Vec<String> = parsed.into_iter().map(|m| m.as_str().to_string()).collect();
+            crate::mods::save_managed(&clean)?;
+            st.reload_config()?;
+        }
+    }
+    let _ = st.bus.send(Event::ModsChanged);
+    mods_state_for(st, project)
 }
 
 pub fn run() -> Result<()> {

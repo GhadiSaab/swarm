@@ -149,6 +149,21 @@ pub enum Request {
     RemoveRemote { id: String },
     /// Live-probe a remote harness over SSH (connectivity + remote CLI + session test) → `Response::Remote`.
     ProbeRemote { id: String },
+    /// List available token-saver mods and their status (global, or per-project when `project` is set) → `Response::Mods`.
+    ListMods {
+        #[serde(default)]
+        project: Option<i64>,
+    },
+    /// Update enabled token-saver mods (`project = None` = global; `project = Some(pid)` with `mods = None` clears override) → `Response::Mods`.
+    SetMods {
+        #[serde(default)]
+        project: Option<i64>,
+        mods: Option<Vec<String>>,
+    },
+    /// Install an installable token-saver mod (e.g. `rtk`) → `Response::Note`.
+    InstallMod { id: String },
+    /// Ask a thread to distill a crisp handoff summary, then reset its session cleanly → `Response::Note`.
+    HandoffThread { thread: i64 },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -170,6 +185,15 @@ pub enum Response {
     Account(crate::accounts::AccountInfo),
     Remotes(Vec<crate::remote::RemoteInfo>),
     Remote(crate::remote::RemoteInfo),
+    Mods(ModsState),
+}
+
+/// Token-saver mods list plus whether the queried project overrides global defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModsState {
+    pub mods: Vec<crate::mods::ModInfo>,
+    #[serde(default)]
+    pub project_override: bool,
 }
 
 /// Home screen coordinator defaults and choices.
@@ -327,6 +351,8 @@ pub enum Event {
     ModelsDiscovered { harness: String, models: Vec<String> },
     /// Configured accounts or their status changed (broadcast so open TUIs refresh pickers).
     AccountsChanged,
+    /// Active token-saver mods changed (broadcast so open TUIs refresh indicators).
+    ModsChanged,
     /// A line of a thread's own transcript was added or grew (streaming text, file
     /// edits, finished tool calls). Same `id` = same message, body so far.
     ThreadMessage(MessageView),

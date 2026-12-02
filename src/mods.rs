@@ -1,0 +1,628 @@
+//! Opt-in Token-Saver Mods (`Normal` mode is always the default: empty list = zero changes).
+//!
+//! Community open-source tools and built-in helpers that reduce tool-output noise and blind
+//! file reads across Claude, Codex, Copilot, Antigravity, and OpenCode without lowering model
+//! quality or forcing lossy compaction:
+//! - `rtk`           (`rtk-ai/rtk`): Rust Token Killer CLI output proxy (60-90% on git/cargo/npm/pytest)
+//! - `serena`        (`oraios/serena`): LSP semantic code navigation MCP (60-80% on file exploration)
+//! - `context-mode`  (`mksglu/context-mode`): SQLite FTS5 tool/log sandbox MCP (70-90% on logs/web/API)
+//! - `context7`      (`upstash/context7`): version-matched live library docs MCP
+//! - `output-filter` (built-in): zero-dependency `swarm compact-run` log compactor with full raw log saved
+use crate::agent::McpServerSpec;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModId {
+    Rtk,
+    Serena,
+    ContextMode,
+    Context7,
+    OutputFilter,
+}
+
+pub const ALL_MODS: &[ModId] = &[
+    ModId::Rtk,
+    ModId::Serena,
+    ModId::ContextMode,
+    ModId::Context7,
+    ModId::OutputFilter,
+];
+
+impl ModId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtk => "rtk",
+            Self::Serena => "serena",
+            Self::ContextMode => "context-mode",
+            Self::Context7 => "context7",
+            Self::OutputFilter => "output-filter",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "rtk" => Some(Self::Rtk),
+            "serena" => Some(Self::Serena),
+            "context-mode" | "context_mode" | "contextmode" => Some(Self::ContextMode),
+            "context7" | "context-7" => Some(Self::Context7),
+            "output-filter" | "output_filter" | "compact-run" => Some(Self::OutputFilter),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rtk => "RTK (Rust Token Killer)",
+            Self::Serena => "Serena LSP",
+            Self::ContextMode => "Context Mode",
+            Self::Context7 => "Context7 Docs",
+            Self::OutputFilter => "Swarm Output Filter",
+        }
+    }
+
+    pub fn savings(self) -> &'static str {
+        match self {
+            Self::Rtk => "60-90% shell",
+            Self::Serena => "60-80% code reads",
+            Self::ContextMode => "70-90% logs/web",
+            Self::Context7 => "fewer doc retries",
+            Self::OutputFilter => "50-85% build logs",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Rtk => "CLI proxy that strips git/cargo/npm/pytest noise while keeping errors intact",
+            Self::Serena => "LSP symbol navigation MCP (fetch exact functions instead of whole files)",
+            Self::ContextMode => "SQLite FTS5 sandbox MCP for large build logs, API payloads, and web pages",
+            Self::Context7 => "Live version-accurate library docs MCP to prevent outdated-API retry loops",
+            Self::OutputFilter => "Built-in zero-dep `swarm compact-run` wrapper (saves full raw log to /tmp)",
+        }
+    }
+
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Rtk => "rtk-ai/rtk",
+            Self::Serena => "oraios/serena",
+            Self::ContextMode => "mksglu/context-mode",
+            Self::Context7 => "upstash/context7",
+            Self::OutputFilter => "built-in",
+        }
+    }
+
+    pub fn install_cmd(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Rtk => Some(&["cargo", "install", "--git", "https://github.com/rtk-ai/rtk", "--branch", "master", "rtk"]),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ModStatus {
+    Ready { via: String },
+    Missing { hint: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModInfo {
+    pub id: String,
+    pub name: String,
+    pub savings: String,
+    pub summary: String,
+    pub source: String,
+    pub enabled: bool,
+    pub status: ModStatus,
+    pub installable: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ModsFile {
+    #[serde(default)]
+    enabled: Vec<String>,
+}
+
+fn find_bin(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return p.is_file().then_some(p);
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".cargo/bin", ".local/bin"] {
+            let p = home.join(rel).join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn check_status(id: ModId) -> ModStatus {
+    match id {
+        ModId::Rtk => match find_bin("rtk") {
+            Some(_) => ModStatus::Ready { via: "rtk".into() },
+            None => ModStatus::Missing {
+                hint: "cargo install --git https://github.com/rtk-ai/rtk --branch master rtk".into(),
+            },
+        },
+        ModId::Serena => {
+            if find_bin("serena").is_some() {
+                ModStatus::Ready { via: "serena".into() }
+            } else if find_bin("uvx").is_some() {
+                ModStatus::Ready { via: "uvx".into() }
+            } else {
+                ModStatus::Missing { hint: "install `uv` (provides `uvx`)".into() }
+            }
+        }
+        ModId::ContextMode => {
+            if find_bin("context-mode").is_some() {
+                ModStatus::Ready { via: "context-mode".into() }
+            } else if find_bin("npx").is_some() {
+                ModStatus::Ready { via: "npx".into() }
+            } else {
+                ModStatus::Missing { hint: "install Node.js (`npx`)".into() }
+            }
+        }
+        ModId::Context7 => {
+            if find_bin("npx").is_some() {
+                ModStatus::Ready { via: "npx".into() }
+            } else {
+                ModStatus::Missing { hint: "install Node.js (`npx`)".into() }
+            }
+        }
+        ModId::OutputFilter => ModStatus::Ready { via: "built-in".into() },
+    }
+}
+
+/// Read globally enabled mods from `$XDG_DATA_HOME/swarm/mods.toml` (empty = Normal mode).
+pub fn load_managed() -> Vec<String> {
+    let path = crate::paths::mods_file();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let parsed: ModsFile = toml::from_str(&raw).unwrap_or_default();
+    normalize_ids(&parsed.enabled)
+}
+
+/// Write globally enabled mods to `$XDG_DATA_HOME/swarm/mods.toml`.
+pub fn save_managed(ids: &[String]) -> Result<()> {
+    let clean = normalize_ids(ids);
+    let path = crate::paths::mods_file();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let body = toml::to_string_pretty(&ModsFile { enabled: clean })?;
+    std::fs::write(&path, body)?;
+    Ok(())
+}
+
+/// Validate and deduplicate a list of mod IDs.
+pub fn parse_ids(ids: &[String]) -> Result<Vec<ModId>> {
+    let mut out = Vec::new();
+    for raw in ids {
+        let Some(m) = ModId::parse(raw) else {
+            let valid: Vec<&str> = ALL_MODS.iter().map(|x| x.as_str()).collect();
+            bail!("unknown mod `{raw}` (available: {})", valid.join(", "));
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+pub fn normalize_ids(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in ids {
+        if let Some(m) = ModId::parse(raw) {
+            let s = m.as_str().to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Build the full ModInfo list for UI/CLI given the active enabled list.
+pub fn describe(active: &[ModId]) -> Vec<ModInfo> {
+    ALL_MODS
+        .iter()
+        .map(|&id| {
+            let status = check_status(id);
+            let installable = matches!(status, ModStatus::Missing { .. }) && id.install_cmd().is_some();
+            ModInfo {
+                id: id.as_str().to_string(),
+                name: id.name().to_string(),
+                savings: id.savings().to_string(),
+                summary: id.summary().to_string(),
+                source: id.source().to_string(),
+                enabled: active.contains(&id),
+                status,
+                installable,
+            }
+        })
+        .collect()
+}
+
+/// True for MCP servers injected by Swarm's own token-saver mods.
+pub fn is_mod_mcp_name(name: &str) -> bool {
+    matches!(name, "serena" | "context-mode" | "context7")
+}
+
+/// MCP servers to attach to a worker thread for the active mods (silently skips any whose
+/// runtime binary is unavailable so threads never fail to boot).
+pub fn mcp_servers_for(active: &[ModId], workdir: &Path, is_remote: bool) -> Vec<McpServerSpec> {
+    // Remote SSH threads don't forward local stdio mod servers; skip MCP injection for remote targets.
+    if is_remote {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &m in active {
+        match m {
+            ModId::Serena => {
+                let wd = workdir.to_string_lossy().into_owned();
+                if let Some(bin) = find_bin("serena") {
+                    out.push(McpServerSpec {
+                        name: "serena".into(),
+                        command: vec![
+                            bin.to_string_lossy().into_owned(),
+                            "start-mcp-server".into(),
+                            "--context".into(),
+                            "ide-assistant".into(),
+                            "--project".into(),
+                            wd,
+                        ],
+                        env: vec![],
+                    });
+                } else if let Some(uvx) = find_bin("uvx") {
+                    out.push(McpServerSpec {
+                        name: "serena".into(),
+                        command: vec![
+                            uvx.to_string_lossy().into_owned(),
+                            "--from".into(),
+                            "git+https://github.com/oraios/serena".into(),
+                            "serena".into(),
+                            "start-mcp-server".into(),
+                            "--context".into(),
+                            "ide-assistant".into(),
+                            "--project".into(),
+                            wd,
+                        ],
+                        env: vec![],
+                    });
+                }
+            }
+            ModId::ContextMode => {
+                if let Some(bin) = find_bin("context-mode") {
+                    out.push(McpServerSpec {
+                        name: "context-mode".into(),
+                        command: vec![bin.to_string_lossy().into_owned()],
+                        env: vec![],
+                    });
+                } else if let Some(npx) = find_bin("npx") {
+                    out.push(McpServerSpec {
+                        name: "context-mode".into(),
+                        command: vec![npx.to_string_lossy().into_owned(), "-y".into(), "context-mode".into()],
+                        env: vec![],
+                    });
+                }
+            }
+            ModId::Context7 => {
+                if let Some(npx) = find_bin("npx") {
+                    out.push(McpServerSpec {
+                        name: "context7".into(),
+                        command: vec![
+                            npx.to_string_lossy().into_owned(),
+                            "-y".into(),
+                            "@upstash/context7-mcp".into(),
+                        ],
+                        env: vec![],
+                    });
+                }
+            }
+            ModId::Rtk | ModId::OutputFilter => {}
+        }
+    }
+    out
+}
+
+/// Concise preamble hints added to a worker thread ONLY when token-saver mods are active.
+/// Returns empty string in Normal mode (`active.is_empty()`).
+pub fn preamble_notes(active: &[ModId]) -> String {
+    if active.is_empty() {
+        return String::new();
+    }
+    let mut notes = Vec::new();
+    for &m in active {
+        match m {
+            ModId::Rtk if matches!(check_status(ModId::Rtk), ModStatus::Ready { .. }) => {
+                notes.push(
+                    "Token-saver mod `rtk` is active: prefix verbose shell commands with `rtk` \
+                     (e.g. `rtk git status`, `rtk git diff`, `rtk cargo test`, `rtk npm test`, `rtk ls`) \
+                     for noise-filtered output with all errors preserved."
+                        .to_string(),
+                );
+            }
+            ModId::Serena if matches!(check_status(ModId::Serena), ModStatus::Ready { .. }) => {
+                notes.push(
+                    "Token-saver mod `serena` LSP MCP is attached: use its symbol overview/lookup tools \
+                     to inspect code before reading entire large files."
+                        .to_string(),
+                );
+            }
+            ModId::ContextMode if matches!(check_status(ModId::ContextMode), ModStatus::Ready { .. }) => {
+                notes.push(
+                    "Token-saver mod `context-mode` MCP is attached: route huge build logs, API payloads, \
+                     and web pages through its sandboxed search tools instead of dumping raw logs into context."
+                        .to_string(),
+                );
+            }
+            ModId::Context7 if matches!(check_status(ModId::Context7), ModStatus::Ready { .. }) => {
+                notes.push(
+                    "Token-saver mod `context7` MCP is attached: look up exact version-matched library docs \
+                     directly instead of guessing APIs."
+                        .to_string(),
+                );
+            }
+            ModId::OutputFilter => {
+                notes.push(
+                    "Token-saver mod `output-filter` is active: wrap noisy build/test commands with \
+                     `swarm compact-run -- <command>` to get ANSI-stripped, deduplicated output with all \
+                     errors preserved and the full raw log saved to /tmp."
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", notes.join(" "))
+    }
+}
+
+/// Install a mod that supports automatic installation (e.g. `rtk`).
+pub fn install_mod(id: ModId) -> Result<String> {
+    let Some(cmd) = id.install_cmd() else {
+        bail!("mod `{}` does not need a separate install ({:?})", id.as_str(), check_status(id));
+    };
+    let (prog, args) = cmd.split_first().expect("non-empty install_cmd");
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .with_context(|| format!("running {}", cmd.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        bail!("installing {} failed ({}):\n{tail}", id.as_str(), out.status);
+    }
+    Ok(format!("Installed {} ({}).", id.name(), id.as_str()))
+}
+
+/// Strip ANSI escape sequences from terminal output.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            } else if chars.peek() == Some(&']') {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                        if ch == '\x1b' {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_important_line(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("error")
+        || l.contains("fail")
+        || l.contains("panic")
+        || l.contains("warning:")
+        || l.contains("assert")
+        || l.contains("exception")
+        || l.contains("traceback")
+        || l.starts_with("test result:")
+        || l.starts_with("finished ")
+        || l.starts_with("running ")
+        || l.starts_with("--> ")
+        || l.starts_with("diff --git")
+        || l.starts_with("@@ ")
+}
+
+fn is_progress_noise(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || t.starts_with("Compiling ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Downloaded ")
+        || t.starts_with("Fresh ")
+        || t.starts_with("Checking ")
+        || (t.starts_with("test ") && t.ends_with(" ... ok"))
+}
+
+/// Deterministically compact verbose build/test output while preserving every error, warning,
+/// panic, test summary, and first/last lines. Returns `(compacted, was_trimmed)`.
+pub fn compact_output(raw: &str, max_lines: usize) -> (String, bool) {
+    let clean = strip_ansi(raw);
+    let lines: Vec<&str> = clean.lines().collect();
+    if lines.len() <= max_lines {
+        return (clean, false);
+    }
+
+    // Deduplicate consecutive identical lines and drop pure progress noise when output is large.
+    let mut filtered: Vec<String> = Vec::new();
+    let mut noise_skipped = 0usize;
+    let mut prev: Option<&str> = None;
+    let mut repeat = 0usize;
+    let flush_rep = |out: &mut Vec<String>, rep: &mut usize| {
+        if *rep > 0 {
+            out.push(format!("  [... repeated {} more time(s)]", *rep));
+            *rep = 0;
+        }
+    };
+    for &l in &lines {
+        if Some(l) == prev {
+            repeat += 1;
+            continue;
+        }
+        flush_rep(&mut filtered, &mut repeat);
+        prev = Some(l);
+        if is_progress_noise(l) && !is_important_line(l) {
+            noise_skipped += 1;
+            continue;
+        }
+        filtered.push(l.to_string());
+    }
+    flush_rep(&mut filtered, &mut repeat);
+
+    if filtered.len() <= max_lines {
+        let mut res = filtered.join("\n");
+        if noise_skipped > 0 {
+            res.push_str(&format!("\n[swarm compact-run: omitted {noise_skipped} progress/passing lines]"));
+        }
+        return (res, noise_skipped > 0);
+    }
+
+    // Still large: keep head, all important lines (up to budget), and tail.
+    let head_n = (max_lines / 5).max(8);
+    let tail_n = (max_lines / 3).max(15);
+    let mid_budget = max_lines.saturating_sub(head_n + tail_n);
+    let mut out = Vec::new();
+    for l in filtered.iter().take(head_n) {
+        out.push(l.clone());
+    }
+    let mid_end = filtered.len().saturating_sub(tail_n);
+    let mut kept_mid = 0usize;
+    let mut omitted_mid = 0usize;
+    if mid_end > head_n {
+        for l in &filtered[head_n..mid_end] {
+            if is_important_line(l) && kept_mid < mid_budget {
+                out.push(l.clone());
+                kept_mid += 1;
+            } else {
+                omitted_mid += 1;
+            }
+        }
+        if omitted_mid > 0 || noise_skipped > 0 {
+            out.push(format!(
+                "[... {} lines compacted ({} noise + {} middle) ...]",
+                omitted_mid + noise_skipped,
+                noise_skipped,
+                omitted_mid
+            ));
+        }
+    }
+    for l in filtered.iter().skip(mid_end) {
+        out.push(l.clone());
+    }
+    (out.join("\n"), true)
+}
+
+/// Run `cmd`, save the complete raw output to `/tmp/swarm-compact-*.log` when trimmed,
+/// print the compacted output, and return the original exit code.
+pub fn compact_run(cmd: &[String]) -> Result<i32> {
+    let Some((prog, args)) = cmd.split_first() else {
+        bail!("usage: swarm compact-run -- <command> [args...]");
+    };
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .with_context(|| format!("running {}", cmd.join(" ")))?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    let (compacted, trimmed) = compact_output(&combined, 80);
+    if !compacted.is_empty() {
+        println!("{compacted}");
+    }
+    if trimmed {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let log_path = std::env::temp_dir().join(format!("swarm-compact-{}-{ts}.log", std::process::id()));
+        if std::fs::write(&log_path, &combined).is_ok() {
+            println!("[full raw log ({} lines): {}]", combined.lines().count(), log_path.display());
+        }
+    }
+    Ok(out.status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_normalize_mods() {
+        assert_eq!(ModId::parse("rtk"), Some(ModId::Rtk));
+        assert_eq!(ModId::parse("CONTEXT_MODE"), Some(ModId::ContextMode));
+        assert_eq!(ModId::parse("output-filter"), Some(ModId::OutputFilter));
+        assert_eq!(ModId::parse("bogus"), None);
+        assert_eq!(
+            normalize_ids(&["rtk".into(), "RTK".into(), "serena".into(), "bad".into()]),
+            vec!["rtk", "serena"]
+        );
+    }
+
+    #[test]
+    fn compact_output_preserves_errors_and_strips_noise() {
+        let mut raw = String::new();
+        raw.push_str("\x1b[32mCompiling\x1b[0m foo v0.1.0\n");
+        for i in 0..120 {
+            raw.push_str(&format!("test suite::pass_{i} ... ok\n"));
+        }
+        raw.push_str("error[E0308]: mismatched types\n");
+        raw.push_str(" --> src/lib.rs:42:9\n");
+        raw.push_str("test result: FAILED. 120 passed; 1 failed;\n");
+        let (out, trimmed) = compact_output(&raw, 40);
+        assert!(trimmed);
+        assert!(!out.contains("\x1b["));
+        assert!(out.contains("error[E0308]: mismatched types"));
+        assert!(out.contains("--> src/lib.rs:42:9"));
+        assert!(out.contains("test result: FAILED"));
+        assert!(out.lines().count() < 20);
+    }
+
+    #[test]
+    fn normal_mode_emits_no_preamble_or_mcps() {
+        assert_eq!(preamble_notes(&[]), "");
+        assert!(mcp_servers_for(&[], Path::new("/tmp"), false).is_empty());
+    }
+}

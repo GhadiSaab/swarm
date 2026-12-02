@@ -199,6 +199,9 @@ pub struct Config {
     /// Managed remote harnesses (from `config.toml` `[[remotes]]` merged with `remotes.toml`).
     #[serde(default)]
     pub remotes: Vec<RemoteHarnessDef>,
+    /// Globally enabled token-saver mods (empty = Normal mode, zero behavior change).
+    #[serde(default)]
+    pub mods: Vec<String>,
     /// Ids of accounts originating from `config.toml` (read-only from CLI/TUI).
     #[serde(skip)]
     pub config_account_ids: Vec<String>,
@@ -388,6 +391,7 @@ impl Config {
         let mut cfg: Config = base.try_into().context("invalid swarm config")?;
         cfg.config_account_ids = cfg.accounts.iter().map(|a| a.id.clone()).collect();
         cfg.config_remote_ids = cfg.remotes.iter().map(|r| r.id.clone()).collect();
+        cfg.mods = crate::mods::normalize_ids(&cfg.mods);
         cfg.materialize_accounts();
         Ok(cfg)
     }
@@ -415,6 +419,11 @@ impl Config {
                     cfg.remotes.push(r);
                 }
             }
+        }
+        if crate::paths::mods_file().exists() {
+            cfg.mods = crate::mods::load_managed();
+        } else {
+            cfg.mods = crate::mods::normalize_ids(&cfg.mods);
         }
         cfg.materialize_accounts();
         Ok(cfg)

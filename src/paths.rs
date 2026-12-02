@@ -55,6 +55,11 @@ pub fn accounts_file() -> PathBuf {
     data_dir().join("accounts.toml")
 }
 
+/// Runtime-managed token-saver mods registry (`$XDG_DATA_HOME/swarm/mods.toml`).
+pub fn mods_file() -> PathBuf {
+    data_dir().join("mods.toml")
+}
+
 /// Root folder for isolated per-account vendor config/auth homes.
 pub fn accounts_dir() -> PathBuf {
     data_dir().join("accounts")
