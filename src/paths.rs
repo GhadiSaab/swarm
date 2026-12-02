@@ -46,3 +46,18 @@ pub fn project_dir(id: &str) -> PathBuf {
 pub fn worktrees_dir() -> PathBuf {
     data_dir().join("worktrees")
 }
+
+/// Runtime-managed accounts registry (`$XDG_DATA_HOME/swarm/accounts.toml`).
+pub fn accounts_file() -> PathBuf {
+    data_dir().join("accounts.toml")
+}
+
+/// Root folder for isolated per-account vendor config/auth homes.
+pub fn accounts_dir() -> PathBuf {
+    data_dir().join("accounts")
+}
+
+/// Isolated config/auth home for one account id.
+pub fn account_dir(id: &str) -> PathBuf {
+    accounts_dir().join(id)
+}

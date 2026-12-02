@@ -136,8 +136,10 @@ pub fn write_memory(project: i64, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// `[user named harness: <id>]` lines for every configured harness whose id or name the
-/// user's message contains as a whole word (case-insensitive), in config order.
+/// `[user named harness: <id>]` lines for every configured harness/account whose id or name the
+/// user's message contains as a whole word (case-insensitive). Specific account profiles
+/// ("codex work" / "codex-work") win over their base harness; a bare base harness resolves to
+/// its default account when one is marked `default = true`.
 pub fn harness_hints(text: &str, cfg: &Config) -> String {
     let words: Vec<String> =
         text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
@@ -146,11 +148,29 @@ pub fn harness_hints(text: &str, cfg: &Config) -> String {
             name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
         !n.is_empty() && words.windows(n.len()).any(|w| w == n.as_slice())
     };
-    cfg.harnesses
-        .iter()
-        .filter(|h| has(&h.id) || has(&h.name))
-        .map(|h| format!("[user named harness: {}]\n", h.id))
-        .collect()
+    let mut matched: Vec<String> = Vec::new();
+    let mut matched_families: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Match explicit account profiles first so "codex work" resolves to `codex-work` alone.
+    for h in cfg.harnesses.iter().filter(|h| h.base_harness.is_some()) {
+        if has(&h.id) || has(&h.name) {
+            matched_families.insert(h.family_id().to_string());
+            if !matched.iter().any(|x| x == &h.id) {
+                matched.push(h.id.clone());
+            }
+        }
+    }
+    for h in cfg.harnesses.iter().filter(|h| h.base_harness.is_none()) {
+        if matched_families.contains(&h.id) {
+            continue;
+        }
+        if has(&h.id) || has(&h.name) {
+            let target = cfg.resolve_default(&h.id).to_string();
+            if !matched.iter().any(|x| x == &target) {
+                matched.push(target);
+            }
+        }
+    }
+    matched.into_iter().map(|id| format!("[user named harness: {id}]\n")).collect()
 }
 
 /// "<Name> isn't available: …" — shown as is in the chat.
@@ -184,7 +204,8 @@ pub fn choices(cfg: &Config) -> Vec<HarnessChoice> {
 
 /// Harnesses the dropdown offers, enriched with live-discovered models.
 pub fn choices_for(st: &State) -> Vec<HarnessChoice> {
-    st.config.harnesses.iter().filter(|h| h.coordinator).map(|h| st.harness_choice(h)).collect()
+    let cfg = st.cfg();
+    cfg.harnesses.iter().filter(|h| h.coordinator).map(|h| st.harness_choice(h)).collect()
 }
 
 #[derive(Default)]
@@ -462,13 +483,55 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                 }
             };
             if let Some((message_id, text, reports)) = job {
-                if let Err(e) = run_turn(&st, &slot, project, message_id, text, reports).await {
-                    // a missing harness is said plainly, not as an internal problem
-                    let text = match e.downcast_ref::<Unavailable>() {
-                        Some(u) => u.0.clone(),
-                        None => format!("The coordinator ran into a problem: {e:#}"),
-                    };
-                    note(&st, project, &text);
+                let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+                loop {
+                    let cur_coord = st.db().project(project).map(|p| p.coordinator).unwrap_or_default();
+                    tried.insert(cur_coord.clone());
+                    match run_turn(&st, &slot, project, message_id, text.clone(), reports).await {
+                        Ok(()) => break,
+                        Err(e) => {
+                            let err_s = format!("{e:#}");
+                            if crate::accounts::is_quota_error(&err_s) {
+                                st.mark_quota_hit(&cur_coord, &err_s);
+                                if let Some(sib) = st.fallback_account(&cur_coord, &tried, true) {
+                                    let old_name = st
+                                        .cfg()
+                                        .harness(&cur_coord)
+                                        .map(|h| h.name.clone())
+                                        .unwrap_or_else(|| cur_coord.clone());
+                                    let _ = st.db().conn.execute(
+                                        "UPDATE projects SET coordinator = ?1, acp_session_id = NULL WHERE id = ?2",
+                                        params![sib.id, project],
+                                    );
+                                    let old_agent = slot.agent.lock().unwrap().take();
+                                    if let Some(a) = old_agent {
+                                        a.shutdown().await;
+                                    }
+                                    let model = st.db().project(project).ok().and_then(|p| p.coordinator_model);
+                                    publish(
+                                        &st,
+                                        Event::CoordinatorChanged { project, harness: sib.id.clone(), model },
+                                    );
+                                    note(
+                                        &st,
+                                        project,
+                                        &format!(
+                                            "{old_name} hit its usage limit — switching coordinator to {}.",
+                                            sib.name
+                                        ),
+                                    );
+                                    continue;
+                                }
+                            }
+                            // a missing harness is said plainly, not as an internal problem
+                            let msg = match e.downcast_ref::<Unavailable>() {
+                                Some(u) => u.0.clone(),
+                                None => format!("The coordinator ran into a problem: {err_s}"),
+                            };
+                            note(&st, project, &msg);
+                            break;
+                        }
+                    }
                 }
             }
             *slot.last_used.lock().unwrap() = Some(Instant::now());
@@ -481,10 +544,13 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
 
 /// Switch the coordinator harness (and optional model); the next message starts a session on it.
 pub fn set_coordinator(st: &State, project: i64, harness: &str, model: Option<&str>) -> Result<()> {
-    let Some(def) = st.config.harness(harness).filter(|h| h.coordinator) else {
-        bail!("{harness} can't be a coordinator");
+    let name = {
+        let cfg = st.cfg();
+        let Some(def) = cfg.harness(harness).filter(|h| h.coordinator) else {
+            bail!("{harness} can't be a coordinator");
+        };
+        def.name.clone()
     };
-    let name = def.name.clone();
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     let harness_changed = {
         let db = st.db();
@@ -622,13 +688,19 @@ fn shim_spec(project: i64) -> Result<McpServerSpec> {
 /// The project's live agent, started (and its session resumed or created) when needed.
 /// Returns it and whether the session is new (needs the instructions).
 async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<AgentHandle>, bool)> {
-    let mut def = st
-        .config
-        .harness(&project.coordinator)
-        .ok_or_else(|| anyhow!("unknown coordinator harness `{}`", project.coordinator))?
-        .clone();
+    let (mut def, acp_settings) = {
+        let cfg = st.cfg();
+        let def = cfg
+            .harness(&project.coordinator)
+            .ok_or_else(|| anyhow!("unknown coordinator harness `{}`", project.coordinator))?
+            .clone();
+        (def, cfg.acp.clone())
+    };
     if project.coordinator_model.is_some() {
         def.model = project.coordinator_model.clone();
+    }
+    if def.base_harness.is_some() {
+        let _ = crate::accounts::ensure_account_dir(&def.id);
     }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
@@ -647,7 +719,7 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     }
     // (no read-only session mode: codex's cancels MCP tool calls, so the coordinator
     // couldn't start threads; its own working folder keeps the project safe instead)
-    let opts = AgentOptions::from_settings(&st.config.acp, Permissions::Coordinator);
+    let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
     // the coordinator runs in a folder of its own, not in the project: some agents (codex)
     // write inside their working folder without asking. It reads the project by absolute path.
     let home = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
@@ -708,13 +780,17 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
              threads because of a report.{away})"
         )
     } else {
-        format!("{}{text}", harness_hints(&text, &st.config))
+        let cfg = st.cfg();
+        format!("{}{text}", harness_hints(&text, &cfg))
     };
     let prompt = if fresh {
         let history = transcript(&st.db(), project_id, message_id)?;
         let memory = read_memory(project_id);
         let ctx = PromptContext { threads: &threads, memory: memory.as_deref(), provisional_name: provisional };
-        let mut p = system_prompt(&project, &st.config, &ctx);
+        let mut p = {
+            let cfg = st.cfg();
+            system_prompt(&project, &cfg, &ctx)
+        };
         if !history.is_empty() {
             p.push_str("\n\nConversation so far (oldest first):\n");
             p.push_str(&history);
@@ -822,5 +898,33 @@ mod tests {
         );
         assert_eq!(harness_hints("ask antigravity", &cfg), "[user named harness: agy]\n");
         assert_eq!(harness_hints("the codexes and claudette", &cfg), "");
+    }
+
+    #[test]
+    fn hints_prefer_specific_account_and_default() {
+        let tmp = std::env::temp_dir().join(format!("swarm-acct-cfg-{}.toml", std::process::id()));
+        std::fs::write(
+            &tmp,
+            r#"
+[[accounts]]
+id = "codex-work"
+harness = "codex"
+name = "Codex · work"
+default = true
+
+[[accounts]]
+id = "codex-perso"
+harness = "codex"
+name = "Codex · perso"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load_from(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        // Bare "with codex" resolves to the default account (codex-work)
+        assert_eq!(harness_hints("do this with codex", &cfg), "[user named harness: codex-work]\n");
+        // Specific "with codex perso" resolves only to codex-perso (not base codex too)
+        assert_eq!(harness_hints("do this with codex perso", &cfg), "[user named harness: codex-perso]\n");
+        assert_eq!(harness_hints("do this with codex-perso", &cfg), "[user named harness: codex-perso]\n");
     }
 }

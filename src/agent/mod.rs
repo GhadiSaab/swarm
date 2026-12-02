@@ -437,6 +437,7 @@ mod tests {
             color: "#000000".into(),
             coordinator: true,
             env: Default::default(),
+            base_harness: None,
         };
         assert_eq!(h.effective_protocol(), Protocol::Codex);
         h.command = vec!["codex-acp".into()];

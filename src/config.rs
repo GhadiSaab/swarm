@@ -37,9 +37,34 @@ pub struct HarnessDef {
     /// extra environment for the spawned agent (e.g. CLAUDE_CODE_EXECUTABLE)
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// When this entry is a materialized account profile, the id of its base harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_harness: Option<String>,
+}
+
+/// Named account profile of a base harness (e.g. `codex-work`, `claude-perso`).
+/// Each account gets its own isolated vendor config/auth directory under swarm's data dir.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountDef {
+    pub id: String,
+    pub harness: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl HarnessDef {
+    /// The harness family id (base harness for an account profile, or `self.id` for a base harness).
+    pub fn family_id(&self) -> &str {
+        self.base_harness.as_deref().unwrap_or(&self.id)
+    }
+
     /// Resolve the transport protocol. If a user overrode `command` to an ACP adapter
     /// binary (`*-acp`, `--acp`, `acp`) without changing `protocol`, honor ACP.
     pub fn effective_protocol(&self) -> Protocol {
@@ -128,14 +153,21 @@ impl Default for AcpSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// All usable targets: base harnesses + materialized account profiles.
     pub harnesses: Vec<HarnessDef>,
+    /// Named account profiles (from `config.toml` `[[accounts]]` merged with `accounts.toml`).
+    #[serde(default)]
+    pub accounts: Vec<AccountDef>,
+    /// Ids of accounts originating from `config.toml` (read-only from CLI/TUI).
+    #[serde(skip)]
+    pub config_account_ids: Vec<String>,
     pub routing_rules: String,
     pub defaults: Defaults,
     #[serde(default)]
     pub acp: AcpSettings,
 }
 
-/// Deep-merge `over` into `base`. Tables merge recursively; `harnesses` arrays merge by id.
+/// Deep-merge `over` into `base`. Tables merge recursively; `harnesses` and `accounts` merge by id.
 fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
     use toml::Value::*;
     match (base, over) {
@@ -149,7 +181,7 @@ fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
                 }
             }
         }
-        (Array(b), Array(o)) if key == "harnesses" => {
+        (Array(b), Array(o)) if matches!(key, "harnesses" | "accounts") => {
             for item in o {
                 let id = item.get("id").and_then(|i| i.as_str()).map(str::to_owned);
                 let existing = id
@@ -166,8 +198,82 @@ fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
 }
 
 impl Config {
+    /// Look up any harness or account profile by id.
     pub fn harness(&self, id: &str) -> Option<&HarnessDef> {
         self.harnesses.iter().find(|h| h.id == id)
+    }
+
+    /// Look up a base harness only (not an account profile).
+    pub fn base_harness(&self, id: &str) -> Option<&HarnessDef> {
+        self.harnesses.iter().find(|h| h.base_harness.is_none() && h.id == id)
+    }
+
+    /// All base harnesses (used in "Add account" pickers).
+    pub fn base_harnesses(&self) -> Vec<&HarnessDef> {
+        self.harnesses.iter().filter(|h| h.base_harness.is_none()).collect()
+    }
+
+    /// If `id` is a base harness that has an account marked `default = true`, return that
+    /// account's id; otherwise return `id`.
+    pub fn resolve_default<'a>(&'a self, id: &'a str) -> &'a str {
+        if let Some(a) = self.accounts.iter().find(|a| a.harness == id && a.default) {
+            if self.harness(&a.id).is_some() {
+                return &a.id;
+            }
+        }
+        id
+    }
+
+    /// Sibling profiles in the same base harness family (excluding `id` itself), ordered with
+    /// explicit accounts first and default accounts prioritized.
+    pub fn siblings(&self, id: &str) -> Vec<&HarnessDef> {
+        let Some(cur) = self.harness(id) else { return Vec::new() };
+        let fam = cur.family_id();
+        let mut out: Vec<&HarnessDef> = self
+            .harnesses
+            .iter()
+            .filter(|h| h.id != id && h.family_id() == fam)
+            .collect();
+        // Prefer accounts marked default, then other named accounts, then the base harness.
+        out.sort_by_key(|h| {
+            let is_def = self.accounts.iter().any(|a| a.id == h.id && a.default);
+            let is_acct = h.base_harness.is_some();
+            (!is_def, !is_acct)
+        });
+        out
+    }
+
+    /// Materialize `self.accounts` into first-class `HarnessDef` entries with isolated env vars.
+    fn materialize_accounts(&mut self) {
+        // Strip any previously materialized profiles before rebuilding.
+        self.harnesses.retain(|h| h.base_harness.is_none());
+        let bases = self.harnesses.clone();
+        for acct in &self.accounts {
+            let Some(base) = bases.iter().find(|b| b.id == acct.harness) else { continue };
+            if self.harnesses.iter().any(|h| h.id == acct.id) {
+                continue;
+            }
+            let home = crate::paths::account_dir(&acct.id);
+            let mut env = base.env.clone();
+            for (k, v) in crate::accounts::isolation_env(base, &home) {
+                env.insert(k, v);
+            }
+            for (k, v) in &acct.env {
+                env.insert(k.clone(), v.clone());
+            }
+            self.harnesses.push(HarnessDef {
+                id: acct.id.clone(),
+                name: acct.name.clone(),
+                protocol: base.protocol,
+                command: base.command.clone(),
+                model: acct.model.clone().or_else(|| base.model.clone()),
+                models: base.models.clone(),
+                color: acct.color.clone().unwrap_or_else(|| base.color.clone()),
+                coordinator: base.coordinator,
+                env,
+                base_harness: Some(base.id.clone()),
+            });
+        }
     }
 
     /// First run: write a starter config with every default setting commented out (it
@@ -198,7 +304,7 @@ impl Config {
     }
 
     pub fn load() -> Result<Config> {
-        Self::load_from(&crate::paths::config_file())
+        Self::load_with_accounts(&crate::paths::config_file(), &crate::paths::accounts_file())
     }
 
     pub fn load_from(user_file: &std::path::Path) -> Result<Config> {
@@ -208,6 +314,24 @@ impl Config {
             let over: toml::Value = toml::from_str(&text).with_context(|| format!("parsing {}", user_file.display()))?;
             merge(&mut base, over, "");
         }
-        base.try_into().context("invalid swarm config")
+        let mut cfg: Config = base.try_into().context("invalid swarm config")?;
+        cfg.config_account_ids = cfg.accounts.iter().map(|a| a.id.clone()).collect();
+        cfg.materialize_accounts();
+        Ok(cfg)
+    }
+
+    pub fn load_with_accounts(user_file: &std::path::Path, accounts_file: &std::path::Path) -> Result<Config> {
+        let mut cfg = Self::load_from(user_file)?;
+        if let Ok(managed) = crate::accounts::load_managed_from(accounts_file) {
+            for a in managed {
+                if let Some(slot) = cfg.accounts.iter_mut().find(|x| x.id == a.id) {
+                    *slot = a;
+                } else {
+                    cfg.accounts.push(a);
+                }
+            }
+            cfg.materialize_accounts();
+        }
+        Ok(cfg)
     }
 }

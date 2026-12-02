@@ -759,6 +759,7 @@ mod tests {
             color: "#000000".into(),
             coordinator: false,
             env: [("FAKE_MODE".to_string(), mode.to_string())].into_iter().collect(),
+            base_harness: None,
         }
     }
 

@@ -1,5 +1,6 @@
 //! The TUI: terminal setup, event loop, screen stack, mouse hit-testing.
 //! Talks to the daemon only over its socket (started on demand).
+mod accounts_modal;
 mod home;
 mod palette;
 mod project;
@@ -46,6 +47,11 @@ enum Msg {
     ThreadDone(i64, Result<(), String>),
     /// a reply to a project request (send / switch coordinator / model) for project `.0`
     Done(i64, Result<ProjectUpdate, String>),
+    /// Accounts list / action replies
+    Accounts(Result<Vec<crate::accounts::AccountInfo>, String>),
+    AccountAdded(Result<crate::accounts::AccountInfo, String>),
+    AccountUpdated(Result<crate::accounts::AccountInfo, String>, String),
+    AccountRemoved(Result<String, String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -69,6 +75,12 @@ struct App {
     thread: Option<thread::ThreadScreen>,
     /// Spotlight-style command palette (`Ctrl+K`)
     palette: palette::CommandPalette,
+    /// Multi-account management modal (`Ctrl+K` → Manage accounts)
+    accounts: accounts_modal::AccountsModal,
+    /// Base harnesses from `HomeInfo` (for "Add account")
+    base_harnesses: Vec<ipc::HarnessChoice>,
+    /// Account id queued for interactive terminal-handoff vendor login on the main loop
+    pending_login: Option<String>,
     quit: bool,
 }
 
@@ -133,6 +145,9 @@ impl App {
             project: None,
             thread: None,
             palette: palette::CommandPalette::default(),
+            accounts: accounts_modal::AccountsModal::default(),
+            base_harnesses: Vec::new(),
+            pending_login: None,
             quit: false,
         }
     }
@@ -203,6 +218,10 @@ impl App {
         let mut dirty = true;
         let mut drawn_tick = u64::MAX;
         while !self.quit {
+            if let Some(acct_id) = self.pending_login.take() {
+                self.run_login_handoff(term, &acct_id);
+                dirty = true;
+            }
             let tick = self.tick();
             if dirty || (self.animating() && tick != drawn_tick) {
                 term.draw(|f| self.draw(f, tick))?;
@@ -304,6 +323,7 @@ impl App {
             }
             Msg::HomeInfo(r) => {
                 if let Ok(info) = r {
+                    self.base_harnesses = info.base_harnesses.clone();
                     self.home.set_home_info(info);
                 }
             }
@@ -364,6 +384,53 @@ impl App {
                     }
                 }
             }
+            Msg::Accounts(r) => match r {
+                Ok(list) => self.accounts.set_accounts(list),
+                Err(e) => self.accounts.set_notice(format!("couldn't load accounts: {e}"), true),
+            },
+            Msg::AccountAdded(r) => match r {
+                Ok(info) => {
+                    let id = info.id.clone();
+                    let name = info.name.clone();
+                    let can_login = crate::config::Config::load()
+                        .ok()
+                        .and_then(|c| c.base_harness(&info.harness).and_then(crate::accounts::login_command))
+                        .is_some();
+                    self.accounts.upsert_account(info);
+                    self.accounts.set_notice(format!("Added {name}"), false);
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                    if can_login {
+                        self.pending_login = Some(id);
+                    }
+                }
+                Err(e) => self.accounts.set_notice(e, true),
+            },
+            Msg::AccountUpdated(r, ok_msg) => match r {
+                Ok(info) => {
+                    let st = info.status.label();
+                    self.accounts.upsert_account(info);
+                    self.accounts.set_notice(format!("{ok_msg} ({st})"), false);
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                }
+                Err(e) => self.accounts.set_notice(e, true),
+            },
+            Msg::AccountRemoved(r) => match r {
+                Ok(id) => {
+                    self.accounts.set_notice(format!("Removed {id}"), false);
+                    self.fetch_accounts();
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                }
+                Err(e) => self.accounts.set_notice(e, true),
+            },
             Msg::Daemon(ev) => {
                 if let ipc::Event::ProjectRenamed { project, name } = &ev {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
@@ -372,6 +439,15 @@ impl App {
                 }
                 if let ipc::Event::ModelsDiscovered { harness, models } = &ev {
                     self.home.on_models_discovered(harness, models);
+                }
+                if matches!(ev, ipc::Event::AccountsChanged) {
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                    if self.accounts.open {
+                        self.fetch_accounts();
+                    }
                 }
                 if let Some(t) = self.thread.as_mut() {
                     t.on_event(ev.clone());
@@ -441,6 +517,133 @@ impl App {
             if self.screen() == Screen::Home {
                 self.refresh();
                 self.fetch_home_info();
+            }
+        }
+    }
+
+    fn fetch_accounts(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ListAccounts) {
+                Ok(Response::Accounts(list)) => Ok(list),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Accounts(r));
+        });
+    }
+
+    /// Temporarily hand off the real TTY to the vendor CLI's login flow inside the account's
+    /// isolated home, then restore Ratatui, reload the daemon, and probe readiness.
+    fn run_login_handoff(&mut self, term: &mut DefaultTerminal, id: &str) {
+        let cfg = match crate::config::Config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                self.accounts.set_notice(format!("couldn't load config: {e:#}"), true);
+                return;
+            }
+        };
+        let Some(acct) = cfg.accounts.iter().find(|a| a.id == id).cloned() else {
+            self.accounts.set_notice(format!("no account `{id}`"), true);
+            return;
+        };
+        let Some(base) = cfg.base_harness(&acct.harness).cloned() else {
+            self.accounts.set_notice(format!("unknown base harness `{}`", acct.harness), true);
+            return;
+        };
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        ratatui::restore();
+        println!(
+            "\n  Signing in to {} (isolated home: {})\n  Complete the sign-in flow to return to swarm.\n",
+            acct.name,
+            crate::paths::account_dir(&acct.id).display()
+        );
+        let login_res = crate::accounts::run_interactive_login(&base, &acct);
+        *term = ratatui::init();
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+        let _ = term.clear();
+        match login_res {
+            Ok(()) => {
+                let _ = ipc::call(&Request::ReloadAccounts);
+                self.accounts.busy = Some(format!("Probing {}…", acct.id));
+                let tx = self.tx.clone();
+                let pid = acct.id.clone();
+                let name = acct.name.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ProbeAccount { id: pid }) {
+                        Ok(Response::Account(info)) => Ok(info),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::AccountUpdated(r, format!("Signed in to {name}")));
+                });
+            }
+            Err(e) => {
+                self.accounts.set_notice(format!("sign-in did not finish: {e:#}"), true);
+                self.fetch_accounts();
+            }
+        }
+    }
+
+    fn accounts_act(&mut self, a: accounts_modal::AccountsAction) {
+        use accounts_modal::AccountsAction as A;
+        match a {
+            A::None | A::Close => {}
+            A::Add { harness, label, make_default } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::AddAccount {
+                        harness,
+                        label,
+                        id: None,
+                        color: None,
+                        model: None,
+                        default: make_default,
+                        env: Default::default(),
+                    }) {
+                        Ok(Response::Account(info)) => Ok(info),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::AccountAdded(r));
+                });
+            }
+            A::Login(id) => {
+                self.pending_login = Some(id);
+            }
+            A::Probe(id) => {
+                let tx = self.tx.clone();
+                let id2 = id.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ProbeAccount { id: id2 }) {
+                        Ok(Response::Account(info)) => Ok(info),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::AccountUpdated(r, format!("Probed {id}")));
+                });
+            }
+            A::ToggleDefault(id) => {
+                let tx = self.tx.clone();
+                let id2 = id.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::SetDefaultAccount { id: id2, toggle: true }) {
+                        Ok(Response::Account(info)) => Ok(info),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::AccountUpdated(r, format!("Updated default for {id}")));
+                });
+            }
+            A::Remove(id) => {
+                let tx = self.tx.clone();
+                let id2 = id.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::RemoveAccount { id: id2, purge: false })
+                        .map(|_| id)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::AccountRemoved(r));
+                });
             }
         }
     }
@@ -536,6 +739,18 @@ impl App {
             });
         }
         items.push(PaletteItem {
+            label: "Manage accounts".into(),
+            detail: "Isolated logins & quota fallback".into(),
+            category: "Accounts",
+            action: A::ManageAccounts,
+        });
+        items.push(PaletteItem {
+            label: "Add account".into(),
+            detail: "New harness profile (e.g. codex-work)".into(),
+            category: "Accounts",
+            action: A::AddAccount,
+        });
+        items.push(PaletteItem {
             label: "Quit swarm".into(),
             detail: "Ctrl+C".into(),
             category: "App",
@@ -586,6 +801,14 @@ impl App {
                 self.stack.truncate(1);
                 self.open(pid);
             }
+            A::ManageAccounts => {
+                self.accounts.open_list(self.base_harnesses.clone());
+                self.fetch_accounts();
+            }
+            A::AddAccount => {
+                self.accounts.open_add(self.base_harnesses.clone());
+                self.fetch_accounts();
+            }
             A::BackToProject => self.back(),
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);
@@ -620,6 +843,11 @@ impl App {
                     }
                     return;
                 }
+                if self.accounts.open {
+                    let act = self.accounts.on_key(k);
+                    self.accounts_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_key(k, &self.projects, tick);
@@ -646,6 +874,11 @@ impl App {
                     }
                     return;
                 }
+                if self.accounts.open {
+                    let act = self.accounts.on_mouse(m);
+                    self.accounts_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_mouse(m, &self.projects);
@@ -668,6 +901,10 @@ impl App {
             Event::Paste(s) => {
                 if self.palette.open {
                     self.palette.on_paste(&s);
+                    return;
+                }
+                if self.accounts.open {
+                    self.accounts.on_paste(&s);
                     return;
                 }
                 match self.screen() {
@@ -769,6 +1006,10 @@ impl App {
                     t.draw(f, tick);
                 }
             }
+        }
+        if self.accounts.open {
+            let area = f.area();
+            self.accounts.draw(f.buffer_mut(), area);
         }
         if self.palette.open {
             let area = f.area();

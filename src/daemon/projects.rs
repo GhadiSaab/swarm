@@ -95,7 +95,7 @@ pub fn create(
                 bail!("{id} can't be a coordinator");
             }
         }
-        None => d.coordinator.clone(),
+        None => config.resolve_default(&d.coordinator).to_string(),
     };
     let coord_model = coordinator_model.map(str::trim).filter(|m| !m.is_empty());
     let finish = serde_json::to_string(&d.finish_policy)?;

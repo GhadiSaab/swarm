@@ -739,6 +739,7 @@ for line in sys.stdin:
             color: "#d97757".into(),
             coordinator: true,
             env: Default::default(),
+            base_harness: None,
         };
         let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
         let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();

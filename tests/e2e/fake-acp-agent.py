@@ -277,6 +277,8 @@ for msg in messages():
             tools_turn(mid, sid, text)
         elif mode == "author":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: unknown author field"}})
+        elif mode == "quota":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "You've hit your limit · resets 5pm"}})
         elif mode in ("echo",) or (mode == "late" and prompts > 1):
             echo(mid, sid, text)
         elif mode == "late":

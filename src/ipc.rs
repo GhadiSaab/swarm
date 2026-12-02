@@ -87,6 +87,39 @@ pub enum Request {
         #[serde(default)]
         model: Option<String>,
     },
+    /// List all configured accounts and their live auth / quota status → `Response::Accounts`.
+    ListAccounts,
+    /// Add a new isolated account profile for a base harness → `Response::Account`.
+    AddAccount {
+        harness: String,
+        label: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        default: bool,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// Remove a managed account profile → `Response::Ok`.
+    RemoveAccount {
+        id: String,
+        #[serde(default)]
+        purge: bool,
+    },
+    /// Mark (or toggle) an account as the default for its base harness → `Response::Account`.
+    SetDefaultAccount {
+        id: String,
+        #[serde(default)]
+        toggle: bool,
+    },
+    /// Live-probe an account (opens a short session + discovers models) → `Response::Account`.
+    ProbeAccount { id: String },
+    /// Hot-reload accounts & config after external edits or interactive CLI login → `Response::Ok`.
+    ReloadAccounts,
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -104,6 +137,8 @@ pub enum Response {
     ThreadView(ThreadView),
     /// what an action did, in plain words
     Note(String),
+    Accounts(Vec<crate::accounts::AccountInfo>),
+    Account(crate::accounts::AccountInfo),
 }
 
 /// Home screen coordinator defaults and choices.
@@ -111,6 +146,9 @@ pub enum Response {
 pub struct HomeInfo {
     pub default_coordinator: String,
     pub coordinators: Vec<HarnessChoice>,
+    /// Base harnesses available for creating new account profiles.
+    #[serde(default)]
+    pub base_harnesses: Vec<HarnessChoice>,
 }
 
 /// The thread screen's initial state.
@@ -251,6 +289,8 @@ pub enum Event {
     CoordinatorChanged { project: i64, harness: String, model: Option<String> },
     /// Live-discovered models for a harness (broadcast so open pickers update immediately).
     ModelsDiscovered { harness: String, models: Vec<String> },
+    /// Configured accounts or their status changed (broadcast so open TUIs refresh pickers).
+    AccountsChanged,
     /// A line of a thread's own transcript was added or grew (streaming text, file
     /// edits, finished tool calls). Same `id` = same message, body so far.
     ThreadMessage(MessageView),

@@ -1,3 +1,4 @@
+mod accounts;
 mod agent;
 mod config;
 mod daemon;
@@ -30,6 +31,13 @@ enum Cmd {
         json: bool,
         #[command(subcommand)]
         cmd: CtlCmd,
+    },
+    /// Manage multiple isolated accounts per harness
+    Account {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: AccountCmd,
     },
     /// MCP shim for a project's coordinator (or a thread when `--thread` is set)
     McpShim {
@@ -92,6 +100,50 @@ enum CtlCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// List configured accounts and their auth/quota status
+    List,
+    /// Add an isolated account profile for a harness and sign in
+    Add {
+        /// Base harness id (e.g. codex, claude, copilot, agy, opencode)
+        harness: String,
+        /// Account label (e.g. work, perso)
+        name: String,
+        /// Explicit account id (default: <harness>-<name>)
+        #[arg(long)]
+        id: Option<String>,
+        /// Hex accent color (e.g. #6fa8ff)
+        #[arg(long)]
+        color: Option<String>,
+        /// Optional default model override
+        #[arg(long)]
+        model: Option<String>,
+        /// Make this account the default when naming the base harness
+        #[arg(long)]
+        default: bool,
+        /// Skip launching the interactive vendor login flow
+        #[arg(long)]
+        no_login: bool,
+        /// Extra environment variable (`KEY=VAL`, repeatable)
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        envs: Vec<String>,
+    },
+    /// Run the vendor CLI login flow inside an account's isolated home
+    Login { id: String },
+    /// Live-probe an account (opens a session and checks readiness)
+    Probe { id: String },
+    /// Set an account as the default for its base harness
+    Default { id: String },
+    /// Remove a managed account profile
+    Remove {
+        id: String,
+        /// Also delete its isolated config/auth directory on disk
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd.unwrap_or(Cmd::Tui) {
@@ -99,6 +151,7 @@ fn main() {
         Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
+        Cmd::Account { json, cmd } => run_account(json, cmd),
     };
     if let Err(e) = res {
         eprintln!("swarm: {e:#}");
@@ -365,4 +418,150 @@ fn run_chat(json: bool, harness: String, text: String) -> Result<()> {
         Some(e) => bail!("{e}"),
         None => Ok(()),
     }
+}
+
+fn parse_env_pairs(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            bail!("invalid --env `{raw}`: expected KEY=VAL");
+        };
+        let k = k.trim();
+        if k.is_empty() {
+            bail!("invalid --env `{raw}`: empty key");
+        }
+        map.insert(k.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+fn print_account(a: &accounts::AccountInfo) {
+    let def = if a.default { " [default]" } else { "" };
+    let det = a.detail.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
+    println!(
+        "{:<18} {:<20} {:<12} {}{}{}",
+        a.id,
+        a.name,
+        a.status.label(),
+        a.home.display(),
+        def,
+        det
+    );
+}
+
+fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
+    ensure_daemon()?;
+    match cmd {
+        AccountCmd::List => {
+            let ipc::Response::Accounts(list) = ipc::call(&ipc::Request::ListAccounts)? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::json!({ "accounts": list }));
+            } else if list.is_empty() {
+                println!("No accounts configured yet. Add one with: swarm account add <harness> <name>");
+            } else {
+                for a in &list {
+                    print_account(a);
+                }
+            }
+        }
+        AccountCmd::Add { harness, name, id, color, model, default, no_login, envs } => {
+            let env = parse_env_pairs(&envs)?;
+            let ipc::Response::Account(mut info) = ipc::call(&ipc::Request::AddAccount {
+                harness,
+                label: name,
+                id,
+                color,
+                model,
+                default,
+                env,
+            })?
+            else {
+                bail!("unexpected reply from the daemon");
+            };
+            if !no_login {
+                let cfg = config::Config::load()?;
+                if let (Some(base), Some(acct)) = (
+                    cfg.base_harness(&info.harness),
+                    cfg.accounts.iter().find(|a| a.id == info.id),
+                ) {
+                    if !json {
+                        println!(
+                            "Signing in to {} (isolated home: {})…",
+                            info.name,
+                            info.home.display()
+                        );
+                    }
+                    accounts::run_interactive_login(base, acct)?;
+                    let _ = ipc::call(&ipc::Request::ReloadAccounts);
+                    if let Ok(ipc::Response::Account(probed)) = ipc::call(&ipc::Request::ProbeAccount { id: info.id.clone() }) {
+                        info = probed;
+                    }
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_account(&info);
+            }
+        }
+        AccountCmd::Login { id } => {
+            let cfg = config::Config::load()?;
+            let acct = cfg
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| anyhow::anyhow!("no account `{id}`"))?;
+            let base = cfg
+                .base_harness(&acct.harness)
+                .ok_or_else(|| anyhow::anyhow!("unknown base harness `{}`", acct.harness))?;
+            if !json {
+                println!(
+                    "Signing in to {} (isolated home: {})…",
+                    acct.name,
+                    paths::account_dir(&acct.id).display()
+                );
+            }
+            accounts::run_interactive_login(base, acct)?;
+            let _ = ipc::call(&ipc::Request::ReloadAccounts);
+            let ipc::Response::Account(info) = ipc::call(&ipc::Request::ProbeAccount { id })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_account(&info);
+            }
+        }
+        AccountCmd::Probe { id } => {
+            let ipc::Response::Account(info) = ipc::call(&ipc::Request::ProbeAccount { id })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_account(&info);
+            }
+        }
+        AccountCmd::Default { id } => {
+            let ipc::Response::Account(info) = ipc::call(&ipc::Request::SetDefaultAccount { id, toggle: false })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_account(&info);
+            }
+        }
+        AccountCmd::Remove { id, purge } => {
+            ipc::call(&ipc::Request::RemoveAccount { id: id.clone(), purge })?;
+            if json {
+                println!("{}", serde_json::json!({ "removed": id, "purge": purge }));
+            } else {
+                println!("Removed account {id}.");
+            }
+        }
+    }
+    Ok(())
 }

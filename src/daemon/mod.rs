@@ -6,21 +6,26 @@ pub mod threads;
 pub mod tools;
 pub mod worktree;
 
+use crate::accounts::{self, AccountInfo, AccountStatus};
 use crate::agent::{AgentHandle, AgentOptions, Permissions};
 use crate::config::{Config, HarnessDef};
 use crate::ipc::{Event, HarnessChoice, HomeInfo, ProjectView, Request, Response};
 use crate::{paths, store};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast;
 
+/// How long a rate-limited account stays in cooldown before being retried.
+const QUOTA_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
 pub struct State {
-    pub config: Config,
+    pub config: RwLock<Config>,
     /// Every event the daemon publishes, for `subscribe`.
     pub bus: broadcast::Sender<Event>,
     chat_seq: AtomicU64,
@@ -32,22 +37,86 @@ pub struct State {
     pub threads: threads::Threads,
     /// TUIs connected right now (open `Subscribe` streams): 0 means the user is away
     pub watchers: std::sync::atomic::AtomicUsize,
-    /// Models discovered live from spawned agents (keyed by harness id).
+    /// Models discovered live from spawned agents (keyed by base harness family id).
     pub discovered_models: Mutex<HashMap<String, Vec<String>>>,
+    /// Accounts that recently hit a usage/rate limit: `id -> (hit_at, reason)`.
+    pub quota_cooldowns: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 impl State {
+    pub fn cfg(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn reload_config(&self) -> Result<()> {
+        let fresh = Config::load()?;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        let _ = self.bus.send(Event::AccountsChanged);
+        Ok(())
+    }
+
     pub fn db(&self) -> std::sync::MutexGuard<'_, store::Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn mark_quota_hit(&self, id: &str, reason: &str) {
+        self.quota_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), (Instant::now(), reason.chars().take(120).collect()));
+        let _ = self.bus.send(Event::AccountsChanged);
+    }
+
+    pub fn clear_quota_hit(&self, id: &str) {
+        self.quota_cooldowns.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    /// Remaining cooldown & reason if `id` recently hit a usage limit.
+    pub fn quota_limited(&self, id: &str) -> Option<(Duration, String)> {
+        let mut map = self.quota_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, reason) = map.get(id)?;
+        if let Some(rem) = QUOTA_COOLDOWN.checked_sub(at.elapsed()) {
+            Some((rem, reason.clone()))
+        } else {
+            map.remove(id);
+            None
+        }
+    }
+
+    /// Pick a ready, non-rate-limited sibling account/harness in the same harness family.
+    pub fn fallback_account(&self, failed_id: &str, tried: &HashSet<String>, coordinator_only: bool) -> Option<HarnessDef> {
+        let cfg = self.cfg();
+        for sib in cfg.siblings(failed_id) {
+            if tried.contains(&sib.id) {
+                continue;
+            }
+            if coordinator_only && !sib.coordinator {
+                continue;
+            }
+            let cmd = sib.command.first().map(String::as_str).unwrap_or("");
+            if cmd.is_empty() || !which(cmd) {
+                continue;
+            }
+            if self.quota_limited(&sib.id).is_some() {
+                continue;
+            }
+            return Some(sib.clone());
+        }
+        None
     }
 
     pub fn record_models(&self, harness: &str, models: Vec<String>) {
         if models.is_empty() {
             return;
         }
+        let family = self
+            .cfg()
+            .harness(harness)
+            .map(|h| h.family_id().to_string())
+            .unwrap_or_else(|| harness.to_string());
         let changed = {
             let mut map = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(harness.to_string()).or_default();
+            let entry = map.entry(family.clone()).or_default();
             let mut added = false;
             for m in models {
                 if !entry.iter().any(|x| x == &m) {
@@ -58,13 +127,26 @@ impl State {
             added
         };
         if changed {
-            let all = self.models_for(harness);
-            let _ = self.bus.send(Event::ModelsDiscovered { harness: harness.to_string(), models: all });
+            // Broadcast for every harness/account in this family so open pickers update immediately.
+            let ids: Vec<String> = self
+                .cfg()
+                .harnesses
+                .iter()
+                .filter(|h| h.family_id() == family)
+                .map(|h| h.id.clone())
+                .collect();
+            for id in ids {
+                let all = self.models_for(&id);
+                let _ = self.bus.send(Event::ModelsDiscovered { harness: id, models: all });
+            }
         }
     }
 
-    /// Selectable models for a harness: live-discovered models merged with config defaults.
+    /// Selectable models for a harness or account: live-discovered family models merged with config defaults.
     pub fn models_for(&self, harness: &str) -> Vec<String> {
+        let cfg = self.cfg();
+        let def = cfg.harness(harness);
+        let family = def.map(|h| h.family_id()).unwrap_or(harness);
         let mut out = Vec::new();
         let mut push = |s: &str| {
             let s = s.trim();
@@ -72,12 +154,12 @@ impl State {
                 out.push(s.to_string());
             }
         };
-        if let Some(live) = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).get(harness) {
+        if let Some(live) = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).get(family) {
             for m in live {
                 push(m);
             }
         }
-        if let Some(def) = self.config.harness(harness) {
+        if let Some(def) = def {
             if let Some(m) = &def.model {
                 push(m);
             }
@@ -119,8 +201,8 @@ pub(crate) fn which(cmd: &str) -> bool {
 }
 
 fn harnesses(st: &State) -> Value {
-    let list: Vec<Value> = st
-        .config
+    let cfg = st.cfg();
+    let list: Vec<Value> = cfg
         .harnesses
         .iter()
         .map(|h| {
@@ -130,6 +212,7 @@ fn harnesses(st: &State) -> Value {
                 "id": h.id, "name": h.name, "command": h.command, "model": h.model,
                 "models": st.models_for(&h.id), "color": h.color, "coordinator": h.coordinator,
                 "available": ok,
+                "base_harness": h.base_harness,
             });
             if !ok {
                 v["reason"] = json!(format!("command not found: {first}"));
@@ -138,6 +221,113 @@ fn harnesses(st: &State) -> Value {
         })
         .collect();
     json!({"harnesses": list})
+}
+
+fn account_info_for(st: &State, acct: &crate::config::AccountDef) -> AccountInfo {
+    let cfg = st.cfg();
+    let base = cfg.base_harness(&acct.harness);
+    let harness_name = base.map(|b| b.name.clone()).unwrap_or_else(|| acct.harness.clone());
+    let color = acct
+        .color
+        .clone()
+        .or_else(|| base.map(|b| b.color.clone()))
+        .unwrap_or_else(|| "#7c8392".into());
+    let from_config = cfg.config_account_ids.iter().any(|x| x == &acct.id)
+        && !accounts::load_managed().unwrap_or_default().iter().any(|x| x.id == acct.id);
+    let (mut status, mut detail) = match base {
+        Some(b) => accounts::check_auth(b, acct),
+        None => (AccountStatus::Unavailable, Some(format!("unknown harness `{}`", acct.harness))),
+    };
+    if let Some((rem, _reason)) = st.quota_limited(&acct.id) {
+        status = AccountStatus::LimitHit;
+        let mins = (rem.as_secs() / 60).max(1);
+        detail = Some(format!("limit hit · ~{mins}m cooldown"));
+    }
+    AccountInfo {
+        id: acct.id.clone(),
+        harness: acct.harness.clone(),
+        harness_name,
+        name: acct.name.clone(),
+        color,
+        model: acct.model.clone(),
+        default: acct.default,
+        home: paths::account_dir(&acct.id),
+        status,
+        detail,
+        from_config,
+    }
+}
+
+async fn list_accounts(st: &Arc<State>) -> Vec<AccountInfo> {
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let accts = st2.cfg().accounts.clone();
+        accts.iter().map(|a| account_info_for(&st2, a)).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn probe_account(st: &Arc<State>, id: &str) -> Result<AccountInfo> {
+    let (def, acp_settings, acct) = {
+        let cfg = st.cfg();
+        let acct = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("no account `{id}`"))?;
+        let def = cfg
+            .harness(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("account `{id}` has no base harness"))?;
+        (def, cfg.acp.clone(), acct)
+    };
+    accounts::ensure_account_dir(id)?;
+    let n = st.chat_seq.fetch_add(1, Ordering::Relaxed);
+    let dir = paths::data_dir().join("probe").join(format!("{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
+    let res = async {
+        let agent = AgentHandle::spawn_with(&def, &dir, vec![], opts).await?;
+        st.record_models(&def.id, agent.discovered_models());
+        agent.new_session().await?;
+        st.record_models(&def.id, agent.discovered_models());
+        agent.shutdown().await;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut info = {
+        let st2 = st.clone();
+        let acct2 = acct.clone();
+        tokio::task::spawn_blocking(move || account_info_for(&st2, &acct2))
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+    };
+    match res {
+        Ok(()) => {
+            st.clear_quota_hit(id);
+            info.status = AccountStatus::Ready;
+            if info.detail.as_deref().is_none_or(|d| d.contains("probe") || d.contains("not signed")) {
+                info.detail = Some("probe ok".into());
+            }
+            let _ = st.bus.send(Event::AccountsChanged);
+            Ok(info)
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if accounts::is_quota_error(&msg) {
+                st.mark_quota_hit(id, &msg);
+                info.status = AccountStatus::LimitHit;
+                info.detail = Some(msg);
+            } else {
+                info.status = AccountStatus::NeedsLogin;
+                info.detail = Some(msg);
+            }
+            Ok(info)
+        }
+    }
 }
 
 async fn send(w: &mut OwnedWriteHalf, v: &impl serde::Serialize) -> bool {
@@ -170,21 +360,28 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::HomeInfo => {
-                let info = HomeInfo {
-                    default_coordinator: st.config.defaults.coordinator.clone(),
-                    coordinators: coordinator::choices_for(&st),
+                let info = {
+                    let cfg = st.cfg();
+                    HomeInfo {
+                        default_coordinator: cfg.resolve_default(&cfg.defaults.coordinator).to_string(),
+                        coordinators: coordinator::choices_for(&st),
+                        base_harnesses: cfg.base_harnesses().into_iter().map(|h| st.harness_choice(h)).collect(),
+                    }
                 };
                 send(&mut w, &reply(Ok(Response::HomeInfo(info)))).await
             }
             Request::CreateProject { folder, first_message, coordinator, coordinator_model } => {
-                let r = projects::create(
-                    &st.db(),
-                    &st.config,
-                    &folder,
-                    &first_message,
-                    coordinator.as_deref(),
-                    coordinator_model.as_deref(),
-                );
+                let r = {
+                    let cfg = st.cfg();
+                    projects::create(
+                        &st.db(),
+                        &cfg,
+                        &folder,
+                        &first_message,
+                        coordinator.as_deref(),
+                        coordinator_model.as_deref(),
+                    )
+                };
                 if let Ok(p) = &r {
                     // the coordinator starts right away with the first message
                     let first: Option<(i64, String)> = st
@@ -266,6 +463,67 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
+            Request::ListAccounts => {
+                let list = list_accounts(&st).await;
+                send(&mut w, &reply(Ok(Response::Accounts(list)))).await
+            }
+            Request::AddAccount { harness, label, id, color, model, default, env } => {
+                let r = (|| {
+                    let def = {
+                        let cfg = st.cfg();
+                        accounts::add_account(&cfg, &harness, &label, id.as_deref(), color, model, default, env)?
+                    };
+                    st.reload_config()?;
+                    Ok(def)
+                })();
+                match r {
+                    Ok(def) => {
+                        let st2 = st.clone();
+                        let info = tokio::task::spawn_blocking(move || account_info_for(&st2, &def))
+                            .await
+                            .map_err(|e| anyhow!("{e}"));
+                        send(&mut w, &reply(info.map(Response::Account))).await
+                    }
+                    Err(e) => send(&mut w, &reply(Err(e))).await,
+                }
+            }
+            Request::RemoveAccount { id, purge } => {
+                let r = accounts::remove_account(&id, purge)
+                    .and_then(|_| st.reload_config())
+                    .map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetDefaultAccount { id, toggle } => {
+                let r = accounts::set_default_account(&id, toggle).and_then(|_| {
+                    st.reload_config()?;
+                    let acct = st
+                        .cfg()
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("no account `{id}`"))?;
+                    Ok(acct)
+                });
+                match r {
+                    Ok(acct) => {
+                        let st2 = st.clone();
+                        let info = tokio::task::spawn_blocking(move || account_info_for(&st2, &acct))
+                            .await
+                            .map_err(|e| anyhow!("{e}"));
+                        send(&mut w, &reply(info.map(Response::Account))).await
+                    }
+                    Err(e) => send(&mut w, &reply(Err(e))).await,
+                }
+            }
+            Request::ProbeAccount { id } => {
+                let r = probe_account(&st, &id).await.map(Response::Account);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ReloadAccounts => {
+                let r = st.reload_config().map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection
@@ -307,6 +565,7 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
     projects::mark_seen(&db, id)?;
     let project = projects::get(&db, id)?;
     let p = db.project(id)?;
+    let cfg = st.cfg();
     Ok(Response::ProjectView(ProjectView {
         project,
         coordinator: p.coordinator,
@@ -315,14 +574,13 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         messages: coordinator::messages(&db, id)?,
         busy: st.coordinators.busy(id),
         threads: db.threads(id)?,
-        harnesses: st
-            .config
+        harnesses: cfg
             .harnesses
             .iter()
             .filter(|h| h.command.first().is_some_and(|c| which(c)))
             .map(|h| st.harness_choice(h))
             .collect(),
-        names: st.config.harnesses.iter().map(|h| st.harness_choice(h)).collect(),
+        names: cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect(),
     }))
 }
 
@@ -330,10 +588,15 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
     let db = st.db();
     let thread = db.thread(id).map_err(|_| anyhow::anyhow!("no thread {id}"))?;
     let project_name = db.project(thread.project_id)?.name;
-    let harness_def = st.config.harness(&thread.harness);
-    let harness_name = harness_def.map(|h| h.name.clone()).unwrap_or_else(|| thread.harness.clone());
-    let harness_color = harness_def.map(|h| h.color.clone()).unwrap_or_default();
-    let default_model = harness_def.and_then(|h| h.model.clone());
+    let (harness_name, harness_color, default_model) = {
+        let cfg = st.cfg();
+        let harness_def = cfg.harness(&thread.harness);
+        (
+            harness_def.map(|h| h.name.clone()).unwrap_or_else(|| thread.harness.clone()),
+            harness_def.map(|h| h.color.clone()).unwrap_or_default(),
+            harness_def.and_then(|h| h.model.clone()),
+        )
+    };
     let models = st.models_for(&thread.harness);
     Ok(Response::ThreadView(crate::ipc::ThreadView {
         messages: coordinator::thread_messages(&db, id)?,
@@ -350,27 +613,35 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
 /// `ctl chat`: spawn the harness in a fresh temp dir under the data dir, run one turn
 /// with auto-approved permissions, stream its events, then stop the agent and clean up.
 async fn chat(st: &State, harness: &str, text: String, w: &mut OwnedWriteHalf) {
-    let Some(def) = st.config.harness(harness) else {
+    let found = {
+        let cfg = st.cfg();
+        let resolved = cfg.resolve_default(harness);
+        cfg.harness(resolved).cloned().map(|def| (def, cfg.acp.clone()))
+    };
+    let Some((def, acp_settings)) = found else {
         send(w, &json!({"error": format!("unknown harness: {harness}")})).await;
         return;
     };
+    if def.base_harness.is_some() {
+        let _ = accounts::ensure_account_dir(&def.id);
+    }
     let n = st.chat_seq.fetch_add(1, Ordering::Relaxed);
     let dir = paths::data_dir().join("chat").join(format!("{}-{n}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         send(w, &json!({"error": format!("creating {}: {e}", dir.display())})).await;
         return;
     }
-    let opts = AgentOptions::from_settings(&st.config.acp, Permissions::Allow);
-    match AgentHandle::spawn_with(def, &dir, vec![], opts).await {
+    let opts = AgentOptions::from_settings(&acp_settings, Permissions::Allow);
+    match AgentHandle::spawn_with(&def, &dir, vec![], opts).await {
         Err(e) => {
             let ev = Event::Exited { error: Some(format!("{e:#}")) };
             let _ = st.bus.send(ev.clone());
             send(w, &ev).await;
         }
         Ok(agent) => {
-            st.record_models(harness, agent.discovered_models());
+            st.record_models(&def.id, agent.discovered_models());
             run_chat_turn(st, &agent, text, w).await;
-            st.record_models(harness, agent.discovered_models());
+            st.record_models(&def.id, agent.discovered_models());
             agent.shutdown().await;
         }
     }
@@ -463,7 +734,7 @@ pub fn run() -> Result<()> {
         std::fs::write(paths::pid_file(), std::process::id().to_string())?;
         let (bus, _) = broadcast::channel(1024);
         let st = Arc::new(State {
-            config,
+            config: RwLock::new(config),
             bus,
             chat_seq: AtomicU64::new(0),
             store: Mutex::new(store),
@@ -471,6 +742,7 @@ pub fn run() -> Result<()> {
             threads: threads::Threads::default(),
             watchers: std::sync::atomic::AtomicUsize::new(0),
             discovered_models: Mutex::new(HashMap::new()),
+            quota_cooldowns: Mutex::new(HashMap::new()),
         });
         threads::mark_interrupted(&st);
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

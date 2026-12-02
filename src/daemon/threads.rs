@@ -140,18 +140,46 @@ fn ensure_working(st: &State, id: i64) {
     }
 }
 
-/// Find a harness by id or display name (case-insensitive).
+/// Normalize a harness/account lookup name into lowercase alphanumeric tokens.
+fn norm_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Find a harness or account profile by id, display name, or normalized words (case-insensitive).
+/// Selecting a base harness resolves to its default account when one is marked `default = true`.
 fn harness_id(st: &State, name: &str) -> Result<String> {
+    let cfg = st.cfg();
     let n = name.trim().to_lowercase();
-    st.config
+    let ntok = norm_tokens(name);
+    let found = cfg
         .harnesses
         .iter()
         .find(|h| h.id.to_lowercase() == n || h.name.to_lowercase() == n)
-        .map(|h| h.id.clone())
-        .ok_or_else(|| {
-            let ids: Vec<&str> = st.config.harnesses.iter().map(|h| h.id.as_str()).collect();
-            anyhow!("unknown harness `{name}` (available: {})", ids.join(", "))
-        })
+        .or_else(|| {
+            (!ntok.is_empty())
+                .then(|| {
+                    cfg.harnesses
+                        .iter()
+                        .find(|h| norm_tokens(&h.id) == ntok || norm_tokens(&h.name) == ntok)
+                })
+                .flatten()
+        });
+    match found {
+        Some(h) => {
+            if h.base_harness.is_none() {
+                Ok(cfg.resolve_default(&h.id).to_string())
+            } else {
+                Ok(h.id.clone())
+            }
+        }
+        None => {
+            let ids: Vec<&str> = cfg.harnesses.iter().map(|h| h.id.as_str()).collect();
+            Err(anyhow!("unknown harness `{name}` (available: {})", ids.join(", ")))
+        }
+    }
 }
 
 /// Create a thread and start its first turn with `task`, sent by `from` (the
@@ -175,11 +203,13 @@ pub fn start(
         bail!("a thread needs a task");
     }
     let harness = harness_id(st, harness)?;
-    let def = st.config.harness(&harness).expect("harness_id returns configured ids");
-    let first = def.command.first().map(String::as_str).unwrap_or("").to_string();
+    let (first, name) = {
+        let cfg = st.cfg();
+        let def = cfg.harness(&harness).expect("harness_id returns configured ids");
+        (def.command.first().cloned().unwrap_or_default(), def.name.clone())
+    };
     // a harness that isn't installed still gets its card, waiting for the user with the reason
-    let missing = (!super::which(&first)).then(|| format!("{} isn't available: command not found ({first})", def.name));
-    let name = def.name.clone();
+    let missing = (!super::which(&first)).then(|| format!("{name} isn't available: command not found ({first})"));
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     let (id, number) = {
         let db = st.db();
@@ -355,7 +385,50 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         };
         let generation = slot.generation.load(Ordering::SeqCst);
         let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
-        let result = turn(st, slot, id, text, from).await;
+        let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut first_attempt = true;
+        let result = loop {
+            let cur_harness = st.db().thread(id).map(|t| t.harness).unwrap_or_default();
+            tried.insert(cur_harness.clone());
+            let r = turn(st, slot, id, text.clone(), from, first_attempt).await;
+            first_attempt = false;
+            if slot.generation.load(Ordering::SeqCst) != generation {
+                break r;
+            }
+            if let Err(e) = &r {
+                let err_s = format!("{e:#}");
+                if crate::accounts::is_quota_error(&err_s) {
+                    st.mark_quota_hit(&cur_harness, &err_s);
+                    if let Some(sib) = st.fallback_account(&cur_harness, &tried, false) {
+                        let old_name = st
+                            .cfg()
+                            .harness(&cur_harness)
+                            .map(|h| h.name.clone())
+                            .unwrap_or_else(|| cur_harness.clone());
+                        let cur_thread = st.db().thread(id).ok();
+                        if let Some(t) = cur_thread {
+                            let _ = st.db().conn.execute(
+                                "UPDATE threads SET harness = ?1, acp_session_id = NULL, updated_at = ?2 WHERE id = ?3",
+                                params![sib.id, now(), id],
+                            );
+                            let old_agent = slot.agent.lock().unwrap().take();
+                            if let Some(a) = old_agent {
+                                a.shutdown().await;
+                            }
+                            changed(st, id);
+                            let note = format!(
+                                "{old_name} hit its usage limit — switching thread #{} \"{}\" to {}.",
+                                t.number, t.title, sib.name
+                            );
+                            coordinator::post(st, t.project_id, Some(id), Role::System, &note);
+                            coordinator::store_thread_message(st, t.project_id, id, Role::System, &note);
+                            continue;
+                        }
+                    }
+                }
+            }
+            break r;
+        };
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         if slot.generation.load(Ordering::SeqCst) != generation {
             continue; // stopped meanwhile: no report
@@ -464,7 +537,7 @@ async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: crate::confi
         }
         Ok(finish::FinishOutcome::Failed { log }) => {
             let n = slot.fixes.fetch_add(1, Ordering::SeqCst) + 1;
-            let attempts = st.config.defaults.ci_fix_attempts;
+            let attempts = st.cfg().defaults.ci_fix_attempts;
             if n > attempts {
                 slot.fixes.store(0, Ordering::SeqCst);
                 let reason = format!("{what} still fails after {attempts} fixes.");
@@ -719,13 +792,20 @@ pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
 
 /// The thread's live agent, started (and its session resumed or created) when needed.
 async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHandle>, bool)> {
-    let mut def = st.config.harness(&t.harness).ok_or_else(|| anyhow!("unknown harness `{}`", t.harness))?.clone();
+    let (mut def, acp_settings) = {
+        let cfg = st.cfg();
+        let def = cfg.harness(&t.harness).ok_or_else(|| anyhow!("unknown harness `{}`", t.harness))?.clone();
+        (def, cfg.acp.clone())
+    };
     if t.model.is_some() {
         def.model = t.model.clone();
     }
+    if def.base_harness.is_some() {
+        let _ = crate::accounts::ensure_account_dir(&def.id);
+    }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
-        if !a.has_exited() && a.harness().model == def.model {
+        if !a.has_exited() && a.harness().id == t.harness && a.harness().model == def.model {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
@@ -737,9 +817,9 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     // permission rules (reads and swarm tools only), whatever the project's policy
     let direct = worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct;
     let opts = if direct {
-        AgentOptions::from_settings(&st.config.acp, Permissions::Coordinator).read_only()
+        AgentOptions::from_settings(&acp_settings, Permissions::Coordinator).read_only()
     } else {
-        AgentOptions::from_settings(&st.config.acp, if ask { Permissions::Ask } else { Permissions::Allow })
+        AgentOptions::from_settings(&acp_settings, if ask { Permissions::Ask } else { Permissions::Allow })
     };
     let (agent, fresh) = AgentHandle::open(
         &def,
@@ -827,10 +907,12 @@ fn set_activity(st: &State, slot: &Slot, project: i64, thread: i64, line: Option
 }
 
 /// One turn; returns the report: the thread's text for the turn.
-async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role) -> Result<String> {
+async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record_prompt: bool) -> Result<String> {
     let t = st.db().thread(id)?;
     let project_name = st.db().project(t.project_id).map(|p| p.name).unwrap_or_default();
-    coordinator::store_thread_message(st, t.project_id, id, from, &text);
+    if record_prompt {
+        coordinator::store_thread_message(st, t.project_id, id, from, &text);
+    }
     let (agent, fresh) = agent_for(st, slot, &t).await?;
     if fresh && t.acp_session_id.is_some() {
         coordinator::store_thread_message(
@@ -951,7 +1033,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role) -> Res
     if exited || agent.has_exited() {
         slot.agent.lock().unwrap().take();
         // say it plainly; the details follow
-        let name = st.config.harness(&t.harness).map(|h| h.name.clone()).unwrap_or_else(|| t.harness.clone());
+        let name = st.cfg().harness(&t.harness).map(|h| h.name.clone()).unwrap_or_else(|| t.harness.clone());
         problems.insert(0, format!("{name} stopped unexpectedly"));
     }
     if let Some(Err(e)) = turn_result {
