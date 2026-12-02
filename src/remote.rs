@@ -444,12 +444,15 @@ COORD_TOOLS = [
   ("message_thread","Send a follow-up message to an existing thread",{"type":"object","properties":{"thread_id":{"type":"integer"},"text":{"type":"string"}},"required":["thread_id","text"]}),
   ("list_threads","List all threads in this project",{"type":"object","properties":{}}),
   ("read_thread","Read a thread's status, changed files, and last report",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
+  ("diff_thread","Inspect a thread's unified git diff and changed files",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
   ("stop_thread","Stop a running thread",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
   ("update_memory","Update project memory",{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
   ("rename_project","Give this project a short human name",{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
   ("mark_needs_you","Flag that a thread needs a user decision",{"type":"object","properties":{"thread_id":{"type":"integer"},"question":{"type":"string"}},"required":["thread_id","question"]}),
 ]
-PEER_TOOLS = [t for t in COORD_TOOLS if t[0] in ("list_threads","read_thread","message_thread")]
+PEER_TOOLS = [t for t in COORD_TOOLS if t[0] in ("list_threads","read_thread","message_thread")] + [
+  ("ask_coordinator","Ask the coordinator for clarification or confirmation when genuinely blocked on an ambiguity or tradeoff, then end your turn and wait for the reply",{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}),
+]
 TOOLS = PEER_TOOLS if tid is not None else COORD_TOOLS
 def call_daemon(name, args):
   req = {"cmd":"tool","project":proj,"name":name,"args":args or {}}

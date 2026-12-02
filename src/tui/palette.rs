@@ -28,6 +28,7 @@ pub enum PaletteAction {
     CopyLastReply,
     CopyTranscript,
     ToggleMouseCapture,
+    CleanWorktrees,
     BackToProject,
     BackToProjects,
     Quit,

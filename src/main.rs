@@ -120,6 +120,21 @@ enum CtlCmd {
     ThreadModel { project: String, number: i64, model: String },
     /// Distill thread #<number>'s context into a crisp handoff summary and reset its session cleanly
     Handoff { project: String, number: i64 },
+    /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget)
+    Gc {
+        /// Report what would be freed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Also prune applied/merged worktrees (enabled by default in config)
+        #[arg(long)]
+        prune_applied: bool,
+        /// Strip gitignored build artifacts (target/, output/, dl/, node_modules/, ...) from ALL idle Done git worktrees now (keeps source commits!)
+        #[arg(long)]
+        strip_artifacts: bool,
+        /// Restrict cleanup to a single project (id or name)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Send one prompt to a harness (fresh temp dir, auto-approve) and stream the reply
     Chat {
         #[arg(long)]
@@ -399,6 +414,13 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         CtlCmd::Handoff { project, number } => {
             ipc::Request::HandoffThread { thread: thread_id(project_id(&project)?, number)? }
         }
+        CtlCmd::Gc { dry_run, prune_applied, strip_artifacts, project } => {
+            let pid = match project {
+                Some(p) => Some(project_id(&p)?),
+                None => None,
+            };
+            ipc::Request::WorktreeGc { dry_run, prune_applied, strip_artifacts, project: pid }
+        }
         CtlCmd::Send { project, text } => ipc::Request::SendToCoordinator { project: project_id(&project)?, text },
         CtlCmd::ThreadSend { project, number, text } => {
             ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text }
@@ -475,6 +497,32 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         ipc::Request::HandoffThread { .. } => {
             if let ipc::Response::Note(msg) = typed(resp)? {
                 println!("{msg}");
+            }
+        }
+        ipc::Request::WorktreeGc { .. } => {
+            if let ipc::Response::GcReport(r) = typed(resp)? {
+                let fmt = daemon::worktree::format_bytes;
+                let verb = if r.dry_run { "Would free" } else { "Freed" };
+                println!(
+                    "{verb} {} ({} → {}; orphans: {}, applied: {}, artifacts stripped: {}, empty done: {})",
+                    fmt(r.freed_bytes),
+                    fmt(r.total_before_bytes),
+                    fmt(r.total_after_bytes),
+                    r.removed_orphans,
+                    r.pruned_applied,
+                    r.stripped_artifacts,
+                    r.pruned_empty_done,
+                );
+                for a in &r.actions {
+                    println!("  • {a}");
+                }
+                if r.kept_unapplied > 0 {
+                    println!(
+                        "Kept {} unapplied thread worktree(s) ({}) so Apply stays available.",
+                        r.kept_unapplied,
+                        fmt(r.kept_unapplied_bytes),
+                    );
+                }
             }
         }
         ipc::Request::SendToCoordinator { .. }

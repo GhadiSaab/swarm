@@ -54,6 +54,10 @@ struct Inbox {
 /// Maximum consecutive peer-to-peer messages a thread can send before a user or
 /// coordinator message resets the counter (prevents infinite ping-pong loops).
 const MAX_PEER_HOPS: u32 = 4;
+/// Maximum check-in questions a thread can ask the coordinator before a user message resets it.
+const MAX_COORDINATOR_ASKS: u32 = 3;
+/// Prefix on `threads.error` while a thread is paused waiting for the coordinator to answer `ask_coordinator`.
+pub const WAITING_COORDINATOR: &str = "Waiting for coordinator: ";
 
 #[derive(Default)]
 struct Slot {
@@ -68,6 +72,12 @@ struct Slot {
     fixes: std::sync::atomic::AtomicU32,
     /// consecutive peer-to-peer messages sent from this thread (reset on user/coordinator input)
     peer_hops: std::sync::atomic::AtomicU32,
+    /// consecutive `ask_coordinator` questions from this thread (reset on user input)
+    coordinator_asks: std::sync::atomic::AtomicU32,
+    /// true if the current running turn called `ask_coordinator` (suppresses duplicate finished report even if coordinator replies fast)
+    asked_this_turn: std::sync::atomic::AtomicBool,
+    /// pending `ask_coordinator` question sent during the current turn (pauses thread instead of marking Done)
+    awaiting_coordinator: Mutex<Option<String>>,
     /// the permission request waiting for the user ("ask" policy): (request id, title)
     perm: Mutex<Option<(String, String)>>,
     /// direct user messages injected live mid-turn (attached to the coordinator report)
@@ -273,7 +283,8 @@ pub fn start(
         let p = st.db().project(project)?;
         (p.name, p.folder)
     };
-    let prepared = worktree::prepare(project, &project_name, &folder, number, title, readonly);
+    let max_copy_mb = st.cfg().worktrees.max_copy_mb;
+    let prepared = worktree::prepare(project, &project_name, &folder, number, title, readonly, max_copy_mb);
     let missing = match prepared {
         Ok(wd) => {
             st.db().conn.execute(
@@ -310,7 +321,9 @@ pub async fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> 
         bail!("the message is empty");
     }
     let t = get(st, project, number)?;
-    st.threads.slot(t.id).peer_hops.store(0, Ordering::SeqCst);
+    let slot = st.threads.slot(t.id);
+    slot.peer_hops.store(0, Ordering::SeqCst);
+    slot.awaiting_coordinator.lock().unwrap().take();
     let d = deliver(st, t.project_id, t.id, &t.title, text.to_string(), Role::Coordinator).await;
     match d {
         Delivery::Queued => {
@@ -378,6 +391,90 @@ fn queued_note(title: &str) -> String {
 /// What the thread transcript shows when a message was injected live into the running turn.
 pub const STEERED_NOTE: &str = "↳ Delivered mid-turn.";
 
+/// A worker thread asks the coordinator for clarification or confirmation on a genuine ambiguity
+/// or tradeoff. The question is delivered to the coordinator immediately; when the thread ends
+/// its turn it pauses in `NeedsYou` ("Waiting for coordinator: …") until resumed by `message_thread`
+/// or escalated to the user via `mark_needs_you`.
+pub fn ask_coordinator(
+    st: &Arc<State>,
+    project: i64,
+    from_thread_id: i64,
+    question: &str,
+) -> Result<serde_json::Value> {
+    let question = question.trim();
+    if question.is_empty() {
+        bail!("the question is empty");
+    }
+    let src = st.db().thread(from_thread_id).map_err(|_| anyhow!("no thread {from_thread_id}"))?;
+    if src.project_id != project {
+        bail!("cannot ask coordinator of another project");
+    }
+    let slot = st.threads.slot(src.id);
+    let asks = slot.coordinator_asks.fetch_add(1, Ordering::SeqCst) + 1;
+    if asks > MAX_COORDINATOR_ASKS {
+        slot.coordinator_asks.fetch_sub(1, Ordering::SeqCst);
+        bail!(
+            "coordinator check-in limit ({MAX_COORDINATOR_ASKS}) reached — make your best engineering call or \
+             summarize any remaining blocker in your final report"
+        );
+    }
+    slot.asked_this_turn.store(true, Ordering::SeqCst);
+    *slot.awaiting_coordinator.lock().unwrap() = Some(question.to_string());
+    coordinator::store_thread_message(
+        st,
+        project,
+        src.id,
+        Role::System,
+        &format!("❓ Asked coordinator: {question}"),
+    );
+    let chat_line = format!("❓ Thread #{} \"{}\" asks coordinator: {question}", src.number, src.title);
+    if let Some(m) = coordinator::post(st, project, Some(src.id), Role::System, &chat_line) {
+        let for_coord = format!(
+            "[Question from thread #{} \"{}\" — paused awaiting confirmation]\n{question}\n\n\
+             Answer thread #{} directly with message_thread({}, ...) if you can resolve this from the user's \
+             request, project memory, codebase, or other threads. Only call mark_needs_you({}, ...) if this \
+             genuinely requires a human decision.",
+            src.number, src.title, src.number, src.number, src.number
+        );
+        coordinator::deliver_report(st, project, m.id, for_coord);
+    }
+    Ok(serde_json::json!({
+        "sent": true,
+        "paused": true,
+        "instruction": "Your question has been sent to the coordinator. Stop your current turn now and wait — you will be resumed automatically with the answer."
+    }))
+}
+
+/// Reset per-thread `coordinator_asks` counters across a project when the user sends a new message.
+pub fn reset_project_ask_counters(st: &State, project: i64) {
+    if let Ok(list) = st.db().threads(project) {
+        for t in list {
+            if let Some(slot) = st.threads.slots.lock().unwrap().get(&t.id) {
+                slot.coordinator_asks.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// True if thread `id` is currently waiting for an answer to `ask_coordinator`.
+pub fn is_awaiting_coordinator(st: &State, id: i64) -> bool {
+    if st
+        .threads
+        .slots
+        .lock()
+        .unwrap()
+        .get(&id)
+        .is_some_and(|s| s.awaiting_coordinator.lock().unwrap().is_some())
+    {
+        return true;
+    }
+    st.db()
+        .thread(id)
+        .ok()
+        .and_then(|t| t.error)
+        .is_some_and(|e| e.starts_with(WAITING_COORDINATOR))
+}
+
 /// The user talks to thread `id` (internal id) from its screen.
 pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<Delivery> {
     let text = text.trim();
@@ -385,7 +482,10 @@ pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<D
         bail!("the message is empty");
     }
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    st.threads.slot(id).peer_hops.store(0, Ordering::SeqCst);
+    let slot = st.threads.slot(id);
+    slot.peer_hops.store(0, Ordering::SeqCst);
+    slot.coordinator_asks.store(0, Ordering::SeqCst);
+    slot.awaiting_coordinator.lock().unwrap().take();
     Ok(deliver(st, t.project_id, id, &t.title, text.to_string(), Role::User).await)
 }
 
@@ -541,10 +641,14 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         };
         let generation = slot.generation.load(Ordering::SeqCst);
         slot.steered_user_notes.lock().unwrap().clear();
+        slot.asked_this_turn.store(false, Ordering::SeqCst);
         let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut first_attempt = !recorded;
         let result = loop {
+            if let Err(e) = ensure_workdir(st, id) {
+                break Err(e);
+            }
             let cur_harness = st.db().thread(id).map(|t| t.harness).unwrap_or_default();
             tried.insert(cur_harness.clone());
             // For remote synced harnesses, push the thread's local workdir -> remote host before running.
@@ -672,6 +776,20 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
             continue;
         }
+        // If this turn called `ask_coordinator` and finished cleanly, suppress any duplicate
+        // "Thread #N finished" report (even if the coordinator already replied fast and queued the
+        // next turn!). If the inbox is still empty, pause in NeedsYou ("Waiting for coordinator: …").
+        let asked_coord = slot.asked_this_turn.swap(false, Ordering::SeqCst);
+        let pending_question = slot.awaiting_coordinator.lock().unwrap().take();
+        if result.is_ok() && asked_coord {
+            let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+            if inbox_empty {
+                let q = pending_question.as_deref().unwrap_or("confirmation");
+                let reason = format!("{WAITING_COORDINATOR}{}", user_steering_summary(q));
+                set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+            }
+            continue;
+        }
         // a real report is a `Role::Thread` message (what `last_report` returns);
         // a failure is a system note
         let (body, role, error) = match result {
@@ -711,7 +829,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         if error.is_none() && empty {
             if t.finish.as_deref() == Some("resolving") {
                 // it was fixing a conflict so the user's Apply can go through: try again now
-                if let Err(e) = apply(st, id) {
+                if let Err(e) = apply(st, id).await {
                     eprintln!("swarm: re-applying thread {id}: {e:#}");
                 }
             } else {
@@ -764,10 +882,20 @@ async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: crate::confi
                     let _ = st.db().conn.execute("UPDATE threads SET base = ?1 WHERE id = ?2", params![sha, id]);
                 }
                 let _ = st.db().conn.execute("UPDATE threads SET finish = 'merged', changes = NULL WHERE id = ?1", params![id]);
+                let freed = if st.cfg().worktrees.prune_after_apply {
+                    prune_worktree_for(st, id, false).await.unwrap_or(0)
+                } else {
+                    0
+                };
                 set_status(st, id, ThreadStatus::Done, None);
                 let url = url.unwrap_or_default();
-                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("✔ Merged \"{}\": {url}", t.title));
-            } else if let Err(e) = land(st, id, true) {
+                let extra = if freed >= 1024 * 1024 {
+                    format!(" (freed {} worktree)", worktree::format_bytes(freed))
+                } else {
+                    String::new()
+                };
+                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("✔ Merged \"{}\": {url}{extra}", t.title));
+            } else if let Err(e) = land(st, id, true).await {
                 set_finish(st, id, None);
                 set_status(st, id, ThreadStatus::NeedsYou, Some(&format!("{e:#}")));
             }
@@ -864,26 +992,94 @@ fn file_list(files: &[std::path::PathBuf]) -> String {
     }
 }
 
+/// Ensure an editing thread has an existing worktree on disk (lazily re-creates a fresh one
+/// from current `HEAD` if it was pruned after an earlier Apply/GC).
+fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
+    let t = st.db().thread(id)?;
+    if worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct {
+        return Ok(t);
+    }
+    if t.workdir.as_deref().is_some_and(|w| std::path::Path::new(w).exists()) {
+        return Ok(t);
+    }
+    let p = st.db().project(t.project_id)?;
+    let max_copy_mb = st.cfg().worktrees.max_copy_mb;
+    let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, max_copy_mb)?;
+    st.db().conn.execute(
+        "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4, acp_session_id = NULL, updated_at = ?5 WHERE id = ?6",
+        params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, now(), id],
+    )?;
+    coordinator::store_thread_message(
+        st,
+        t.project_id,
+        id,
+        Role::System,
+        "Recreated a fresh worktree from current HEAD (previous worktree was cleaned up).",
+    );
+    changed(st, id);
+    st.db().thread(id)
+}
+
+/// Unified diff of thread `t` for coordinator code review (`diff_thread`), capped at 24k chars.
+pub async fn diff_text(t: &Thread, project_folder: &std::path::Path) -> Result<String> {
+    let Some(wd) = workdir_of(t) else {
+        return Ok("(worktree was cleaned up after apply)".to_string());
+    };
+    let folder = project_folder.to_path_buf();
+    tokio::task::spawn_blocking(move || worktree::unified_diff(&wd, &folder, 24_000))
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+}
+
+/// Shut down any idle agent on thread `id`, remove its worktree directory & branch, and clear
+/// `workdir`/`branch`/`acp_session_id` in SQLite while keeping full chat/report history intact.
+async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) -> Result<u64> {
+    let t = st.db().thread(id)?;
+    let Some(wd) = workdir_of(&t).filter(|w| w.kind != worktree::Kind::Direct) else {
+        return Ok(0);
+    };
+    let folder = st.db().project(t.project_id)?.folder;
+    let old_agent = {
+        let slot = st.threads.slots.lock().unwrap().get(&id).cloned();
+        slot.and_then(|s| s.agent.lock().unwrap().take())
+    };
+    if let Some(a) = old_agent {
+        a.shutdown().await;
+    }
+    let freed = tokio::task::spawn_blocking(move || worktree::remove(&wd, &folder, force_branch))
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+    st.db().conn.execute(
+        "UPDATE threads SET workdir = NULL, branch = NULL, acp_session_id = NULL WHERE id = ?1",
+        params![id],
+    )?;
+    changed(st, id);
+    Ok(freed)
+}
+
 /// The user clicked Apply: bring thread `id`'s changes into the project folder.
 /// Returns what happened, in plain words.
-pub fn apply(st: &Arc<State>, id: i64) -> Result<String> {
+pub async fn apply(st: &Arc<State>, id: i64) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no folder", t.number))?;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
     if wd.kind == worktree::Kind::Direct {
         bail!("\"{}\" works in the project folder itself: there is nothing to apply", t.title);
     }
     if t.status == ThreadStatus::Working && t.finish.as_deref() != Some("resolving") {
         bail!("\"{}\" is still working: Apply when it is done", t.title);
     }
-    land(st, id, false)
+    land(st, id, false).await
 }
 
 /// Bring the changes in. `auto`: landed by local-check (shown as Merged), not a click.
-fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
+async fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
     let folder = st.db().project(t.project_id)?.folder;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no folder", t.number))?;
-    let outcome = worktree::apply(&wd, &folder, &t.title)?;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
+    let (wd2, folder2, title2) = (wd.clone(), folder.clone(), t.title.clone());
+    let outcome = tokio::task::spawn_blocking(move || worktree::apply(&wd2, &folder2, &title2))
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
     let say = |body: &str| coordinator::post(st, t.project_id, Some(id), Role::System, body);
     match outcome {
         worktree::ApplyOutcome::Applied { files } => {
@@ -893,16 +1089,26 @@ fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
             }
             let finish = if auto { "merged" } else { "applied" };
             st.db().conn.execute("UPDATE threads SET finish = ?1, changes = NULL WHERE id = ?2", params![finish, id])?;
+            let freed = if st.cfg().worktrees.prune_after_apply {
+                prune_worktree_for(st, id, false).await.unwrap_or(0)
+            } else {
+                0
+            };
             if auto || t.status == ThreadStatus::NeedsYou || t.finish.as_deref() == Some("resolving") {
                 set_status(st, id, ThreadStatus::Done, None);
             } else {
                 changed(st, id);
             }
             let n = if files == 1 { "1 file".to_string() } else { format!("{files} files") };
-            let msg = if auto {
-                format!("✔ Check passed, merged \"{}\": {n} changed in the project folder.", t.title)
+            let extra = if freed >= 1024 * 1024 {
+                format!(" (freed {} worktree)", worktree::format_bytes(freed))
             } else {
-                format!("✔ Applied \"{}\": {n} changed in the project folder.", t.title)
+                String::new()
+            };
+            let msg = if auto {
+                format!("✔ Check passed, merged \"{}\": {n} changed in the project folder.{extra}", t.title)
+            } else {
+                format!("✔ Applied \"{}\": {n} changed in the project folder.{extra}", t.title)
             };
             say(&msg);
             Ok(msg)
@@ -972,9 +1178,13 @@ fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModId]) -> Stri
     format!(
         "You are worker thread #{number} named \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
          A coordinator hands you tasks; do the work yourself in this folder.{own} \
-         You have swarm peer tools on the `swarm` MCP server (`list_threads`, `read_thread`, `message_thread`) to see \
-         other threads in this project, read their reports and changed files, or message another thread directly \
-         (always use these swarm tools for peer threads, never harness-internal agent lists or subagents). \
+         You have swarm tools on the `swarm` MCP server (`list_threads`, `read_thread`, `message_thread`, \
+         `ask_coordinator`) to see other threads in this project, read their reports and changed files, or message \
+         another thread directly (always use these swarm tools for peer threads, never harness-internal agent lists \
+         or subagents). Use `ask_coordinator(question)` only when you hit a genuine ambiguity, risky architectural \
+         tradeoff, conflicting requirement, or cross-thread decision you cannot resolve from the codebase — never \
+         for routine steps or minor choices; after calling `ask_coordinator`, stop your turn and wait to be resumed \
+         with the answer. \
          For long-running builds or tests, wait in a single command (with a timeout) instead of polling in repeated \
          short sleep/check tool loops.{mod_notes} \
          If you commit, write plain commit messages: no Co-authored-by trailers and no mention of AI tools or \
@@ -1462,7 +1672,11 @@ pub fn mark_needs_you(st: &State, project: i64, number: i64, question: &str) -> 
     if question.is_empty() {
         bail!("the question is empty");
     }
-    set_status(st, t.id, ThreadStatus::NeedsYou, None);
+    if let Some(slot) = st.threads.slots.lock().unwrap().get(&t.id) {
+        slot.awaiting_coordinator.lock().unwrap().take();
+    }
+    let summary = user_steering_summary(question);
+    set_status(st, t.id, ThreadStatus::NeedsYou, Some(&summary));
     coordinator::store_thread_message(st, project, t.id, Role::System, &format!("Needs you: {question}"));
     // a system note, not a `Role::Thread` report: `last_report` must not return it
     coordinator::post(st, project, Some(t.id), Role::System, &format!("Thread #{number} \"{}\" needs you: {question}", t.title));
@@ -1481,6 +1695,335 @@ pub fn mark_interrupted(st: &State) {
     }
 }
 
+/// Inspect or clean up past thread worktrees:
+/// 1. Orphan directories under `$XDG_DATA_HOME/swarm/worktrees` not owned by any thread row
+/// 2. Already-applied/merged worktrees (when `prune_applied` or `worktrees.prune_after_apply`)
+/// 3. Disposable gitignored build artifacts in idle Done git worktrees (preserves commits/diffs!)
+/// 4. Disk budget enforcement (`worktrees.max_worktrees_gb`): strips remaining idle Done artifacts,
+///    then prunes oldest zero-change Done worktrees. NEVER deletes unapplied code or working threads.
+pub async fn gc(
+    st: &Arc<State>,
+    dry_run: bool,
+    prune_applied: bool,
+    strip_artifacts: bool,
+    project_filter: Option<i64>,
+) -> Result<crate::ipc::GcReport> {
+    use crate::ipc::GcReport;
+    let wt_cfg = st.cfg().worktrees.clone();
+    let root = crate::paths::worktrees_dir();
+    let mut report = GcReport { dry_run, ..Default::default() };
+
+    let all_threads: Vec<(Thread, std::path::PathBuf)> = {
+        let db = st.db();
+        let proj_ids: Vec<i64> = match project_filter {
+            Some(pid) => vec![pid],
+            None => {
+                let mut stmt = db.conn.prepare("SELECT id FROM projects")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            }
+        };
+        let mut out = Vec::new();
+        for pid in proj_ids {
+            let Ok(p) = db.project(pid) else { continue };
+            for t in db.threads(pid)? {
+                out.push((t, p.folder.clone()));
+            }
+        }
+        out
+    };
+
+    // Snapshot all known workdir paths across ALL projects so orphan detection never removes another project's live worktree.
+    let known_workdirs: Vec<std::path::PathBuf> = {
+        let db = st.db();
+        let mut stmt = db.conn.prepare("SELECT workdir FROM threads WHERE workdir IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.flatten().map(std::path::PathBuf::from).collect()
+    };
+
+    let busy_ids: std::collections::HashSet<i64> = {
+        let slots = st.threads.slots.lock().unwrap();
+        slots
+            .iter()
+            .filter_map(|(&tid, slot)| {
+                let inbox = slot.inbox.lock().unwrap();
+                (inbox.running || !inbox.queue.is_empty()).then_some(tid)
+            })
+            .collect()
+    };
+
+    // Measure total bytes before GC (scoped to project_filter if given, else entire worktrees_dir).
+    let scan_root = match project_filter {
+        Some(pid) => root.join(pid.to_string()),
+        None => root.clone(),
+    };
+    report.total_before_bytes = {
+        let sr = scan_root.clone();
+        tokio::task::spawn_blocking(move || worktree::dir_size(&sr)).await.unwrap_or(0)
+    };
+
+    // Phase 1: Orphan directories / manifest files under worktrees/<pid>/.
+    if scan_root.exists() {
+        let orphans: Vec<(std::path::PathBuf, u64)> = {
+            let sr = scan_root.clone();
+            let known = known_workdirs.clone();
+            let scoped = project_filter.is_some();
+            tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                let pid_dirs: Vec<std::path::PathBuf> = if scoped {
+                    vec![sr]
+                } else {
+                    std::fs::read_dir(&sr)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect()
+                };
+                for pdir in pid_dirs {
+                    let Ok(entries) = std::fs::read_dir(&pdir) else { continue };
+                    for e in entries.flatten() {
+                        let path = e.path();
+                        // Match either exact workdir, workdir inside subdirectory of `path`, or sibling `.manifest` of a live copy.
+                        let base_for_manifest = path
+                            .to_str()
+                            .and_then(|s| s.strip_suffix(".manifest"))
+                            .map(std::path::PathBuf::from);
+                        let owned = known.iter().any(|k| {
+                            k == &path
+                                || k.starts_with(&path)
+                                || base_for_manifest.as_ref().is_some_and(|b| k == b)
+                        });
+                        if !owned {
+                            let sz = worktree::dir_size(&path);
+                            found.push((path, sz));
+                        }
+                    }
+                }
+                found
+            })
+            .await
+            .unwrap_or_default()
+        };
+        for (path, sz) in orphans {
+            report.removed_orphans += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(sz);
+            report.actions.push(format!(
+                "{} orphan {} ({})",
+                if dry_run { "would remove" } else { "removed" },
+                path.display(),
+                worktree::format_bytes(sz)
+            ));
+            if !dry_run {
+                let p = path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    let now_ts = now();
+    let mut stripped_ids = std::collections::HashSet::new();
+    let mut pruned_ids = std::collections::HashSet::new();
+
+    // Phase 2: Applied / Merged threads with no new changes.
+    let do_prune_applied = prune_applied || wt_cfg.prune_after_apply;
+    if do_prune_applied {
+        for (t, _folder) in &all_threads {
+            if t.status == ThreadStatus::Working || busy_ids.contains(&t.id) {
+                continue;
+            }
+            let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct) else {
+                continue;
+            };
+            if !wd.path.exists() {
+                continue;
+            }
+            let applied = matches!(t.finish.as_deref(), Some("applied" | "merged")) && t.changes.is_none();
+            if !applied {
+                continue;
+            }
+            let sz = {
+                let p = wd.path.clone();
+                tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0)
+            };
+            let freed = if dry_run {
+                sz
+            } else {
+                prune_worktree_for(st, t.id, false).await.unwrap_or(0)
+            };
+            pruned_ids.insert(t.id);
+            report.pruned_applied += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            report.actions.push(format!(
+                "{} applied thread #{} \"{}\" ({})",
+                if dry_run { "would prune" } else { "pruned" },
+                t.number,
+                t.title,
+                worktree::format_bytes(freed)
+            ));
+        }
+    }
+
+    // Phase 3: Strip disposable gitignored build artifacts from idle Done git worktrees.
+    let strip_age_secs = wt_cfg.strip_artifacts_after_hours.saturating_mul(3600) as i64;
+    for (t, _folder) in &all_threads {
+        if pruned_ids.contains(&t.id) || t.status != ThreadStatus::Done || busy_ids.contains(&t.id) {
+            continue;
+        }
+        let Some(wd) = workdir_of(t).filter(|w| w.kind == worktree::Kind::Git) else {
+            continue;
+        };
+        if !wd.path.exists() {
+            continue;
+        }
+        let old_enough = strip_age_secs > 0 && now_ts.saturating_sub(t.updated_at) >= strip_age_secs;
+        if !strip_artifacts && !old_enough {
+            continue;
+        }
+        let title = t.title.clone();
+        let freed = tokio::task::spawn_blocking(move || {
+            if dry_run {
+                Ok(worktree::estimate_artifacts_bytes(&wd))
+            } else {
+                worktree::strip_artifacts(&wd, &title)
+            }
+        })
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+        stripped_ids.insert(t.id);
+        if freed > 0 {
+            report.stripped_artifacts += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            report.actions.push(format!(
+                "{} build artifacts from thread #{} \"{}\" ({})",
+                if dry_run { "would strip" } else { "stripped" },
+                t.number,
+                t.title,
+                worktree::format_bytes(freed)
+            ));
+        }
+    }
+
+    // Phase 4: Disk budget enforcement (`max_worktrees_gb`), oldest Done threads first.
+    let budget_bytes = wt_cfg.max_worktrees_gb.saturating_mul(1024 * 1024 * 1024);
+    let mut est_remaining = report.total_before_bytes.saturating_sub(report.freed_bytes);
+    if project_filter.is_none() && budget_bytes > 0 && est_remaining > budget_bytes {
+        let mut candidates: Vec<&(Thread, std::path::PathBuf)> = all_threads
+            .iter()
+            .filter(|(t, _)| !pruned_ids.contains(&t.id) && t.status == ThreadStatus::Done && !busy_ids.contains(&t.id))
+            .collect();
+        candidates.sort_by_key(|(t, _)| t.updated_at);
+
+        // 4a. Strip artifacts from any remaining Done git worktrees regardless of age.
+        for (t, _) in &candidates {
+            if est_remaining <= budget_bytes {
+                break;
+            }
+            if stripped_ids.contains(&t.id) {
+                continue;
+            }
+            let Some(wd) = workdir_of(t).filter(|w| w.kind == worktree::Kind::Git && w.path.exists()) else {
+                continue;
+            };
+            let title = t.title.clone();
+            let freed = tokio::task::spawn_blocking(move || {
+                if dry_run {
+                    Ok(worktree::estimate_artifacts_bytes(&wd))
+                } else {
+                    worktree::strip_artifacts(&wd, &title)
+                }
+            })
+            .await
+            .map_err(|e| anyhow!("{e}"))??;
+            stripped_ids.insert(t.id);
+            if freed > 0 {
+                est_remaining = est_remaining.saturating_sub(freed);
+                report.stripped_artifacts += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                report.actions.push(format!(
+                    "{} build artifacts (budget) from thread #{} \"{}\" ({})",
+                    if dry_run { "would strip" } else { "stripped" },
+                    t.number,
+                    t.title,
+                    worktree::format_bytes(freed)
+                ));
+            }
+        }
+
+        // 4b. Still over budget: prune oldest zero-change Done worktrees (never touches unapplied edits!).
+        for (t, _) in &candidates {
+            if est_remaining <= budget_bytes {
+                break;
+            }
+            if t.changes.is_some() {
+                continue;
+            }
+            let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct && w.path.exists()) else {
+                continue;
+            };
+            let wd_chk = wd.clone();
+            let has_edits = tokio::task::spawn_blocking(move || {
+                worktree::diff(&wd_chk).map(|v| !v.is_empty()).unwrap_or(true)
+            })
+            .await
+            .unwrap_or(true);
+            if has_edits {
+                continue;
+            }
+            let sz = {
+                let p = wd.path.clone();
+                tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0)
+            };
+            let freed = if dry_run {
+                sz
+            } else {
+                prune_worktree_for(st, t.id, true).await.unwrap_or(0)
+            };
+            pruned_ids.insert(t.id);
+            est_remaining = est_remaining.saturating_sub(freed);
+            report.pruned_empty_done += 1;
+            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            report.actions.push(format!(
+                "{} zero-change thread #{} \"{}\" ({})",
+                if dry_run { "would prune" } else { "pruned" },
+                t.number,
+                t.title,
+                worktree::format_bytes(freed)
+            ));
+        }
+    }
+
+    // Count remaining worktrees with unapplied changes so the user knows what's intentionally kept.
+    for (t, _) in &all_threads {
+        if pruned_ids.contains(&t.id) || t.changes.is_none() {
+            continue;
+        }
+        if let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct && w.path.exists()) {
+            let p = wd.path.clone();
+            let sz = tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0);
+            report.kept_unapplied += 1;
+            report.kept_unapplied_bytes = report.kept_unapplied_bytes.saturating_add(sz);
+        }
+    }
+
+    report.total_after_bytes = if dry_run {
+        report.total_before_bytes.saturating_sub(report.freed_bytes)
+    } else {
+        let sr = scan_root.clone();
+        tokio::task::spawn_blocking(move || worktree::dir_size(&sr)).await.unwrap_or(0)
+    };
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::title_from;
@@ -1495,6 +2038,7 @@ mod tests {
         };
         let p = super::preamble(&t, "p", &[]);
         assert!(p.contains("no Co-authored-by"));
+        assert!(p.contains("ask_coordinator"));
     }
     #[test]
     fn titles_from_tasks() {

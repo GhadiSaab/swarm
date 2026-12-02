@@ -171,6 +171,17 @@ pub enum Request {
     HandoffThread { thread: i64 },
     /// Trigger background live model discovery for `harness` (broadcasts `Event::ModelsDiscovered`) → `Response::Ok`.
     DiscoverModels { harness: String },
+    /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget) → `Response::GcReport`.
+    WorktreeGc {
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        prune_applied: bool,
+        #[serde(default)]
+        strip_artifacts: bool,
+        #[serde(default)]
+        project: Option<i64>,
+    },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -193,6 +204,24 @@ pub enum Response {
     Remotes(Vec<crate::remote::RemoteInfo>),
     Remote(crate::remote::RemoteInfo),
     Mods(ModsState),
+    GcReport(GcReport),
+}
+
+/// Result of a worktree garbage-collection / artifact-stripping pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub total_before_bytes: u64,
+    pub total_after_bytes: u64,
+    pub freed_bytes: u64,
+    pub removed_orphans: usize,
+    pub pruned_applied: usize,
+    pub stripped_artifacts: usize,
+    pub pruned_empty_done: usize,
+    pub kept_unapplied: usize,
+    pub kept_unapplied_bytes: u64,
+    #[serde(default)]
+    pub actions: Vec<String>,
 }
 
 /// Token-saver mods list plus whether the queried project overrides global defaults.

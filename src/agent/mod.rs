@@ -47,6 +47,7 @@ pub const SWARM_TOOLS: &[&str] = &[
     "message_thread",
     "list_threads",
     "read_thread",
+    "diff_thread",
     "stop_thread",
     "update_memory",
     "rename_project",

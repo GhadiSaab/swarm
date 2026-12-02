@@ -183,6 +183,7 @@ def tools_turn(mid, sid, text):
                 out = mcp_call(tool, args)
             except Exception as e:  # noqa: BLE001
                 out = f"ERROR {e}"
+            note(f"call={tool} {out}")
             if not os.environ.get("FAKE_SCRIPT"):
                 chunk(sid, f"{tool} -> {out}\n")
         elif l.startswith("PERM "):

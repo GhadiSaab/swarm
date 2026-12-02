@@ -555,7 +555,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::ApplyThread { id } => {
-                let r = threads::apply(&st, id).map(Response::Note);
+                let r = threads::apply(&st, id).await.map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
             Request::StartThread { project, harness, task, title, model } => {
@@ -739,6 +739,12 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     }
                 });
                 send(&mut w, &reply(Ok(Response::Ok))).await
+            }
+            Request::WorktreeGc { dry_run, prune_applied, strip_artifacts, project } => {
+                let r = threads::gc(&st, dry_run, prune_applied, strip_artifacts, project)
+                    .await
+                    .map(Response::GcReport);
+                send(&mut w, &reply(r)).await
             }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
@@ -1022,6 +1028,7 @@ pub fn run() -> Result<()> {
         threads::mark_interrupted(&st);
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut reap = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut gc_tick: u64 = 0;
         loop {
             tokio::select! {
                 acc = listener.accept() => {
@@ -1029,10 +1036,16 @@ pub fn run() -> Result<()> {
                     tokio::spawn(serve_conn(s, st.clone()));
                 }
                 _ = reap.tick() => {
+                    gc_tick = gc_tick.wrapping_add(1);
+                    let run_gc = gc_tick % 15 == 1;
                     let st = st.clone();
                     tokio::spawn(async move {
                         st.coordinators.stop_idle().await;
                         st.threads.stop_idle().await;
+                        if run_gc {
+                            let prune = st.cfg().worktrees.prune_after_apply;
+                            let _ = threads::gc(&st, false, prune, false, None).await;
+                        }
                     });
                 }
                 _ = term.recv() => break,

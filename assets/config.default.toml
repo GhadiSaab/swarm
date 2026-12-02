@@ -12,6 +12,13 @@ coordinator = "claude"
 finish_policy = "manual"        # manual | merge-request | { kind = "local-check", command = "..." }
 permission_policy = "auto"      # auto | ask
 ci_fix_attempts = 2
+max_auto_hops = 3               # max autonomous coordinator follow-ups per user request
+
+[worktrees]
+prune_after_apply = true        # remove worktree + merged branch once Apply succeeds (recreated lazily if resumed)
+strip_artifacts_after_hours = 6 # strip gitignored build caches (target/, output/, dl/, node_modules/) from idle Done threads
+max_worktrees_gb = 8            # automatic GC disk budget across all worktrees (0 = unlimited)
+max_copy_mb = 500               # guard non-git folder deep copies above this size (0 = unlimited)
 
 [acp]
 turn_idle_timeout_secs = 300   # a turn with no agent activity this long ends with an error

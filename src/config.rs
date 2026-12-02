@@ -165,12 +165,47 @@ pub enum PermissionPolicy {
     Ask,
 }
 
+fn default_max_auto_hops() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Defaults {
     pub coordinator: String,
     pub finish_policy: FinishPolicy,
     pub permission_policy: PermissionPolicy,
     pub ci_fix_attempts: u32,
+    /// Maximum autonomous coordinator -> thread hops (start_thread / message_thread) triggered by
+    /// thread reports or check-ins before pausing for the user (resets on every user message).
+    #[serde(default = "default_max_auto_hops")]
+    pub max_auto_hops: u32,
+}
+
+/// Worktree retention, artifact stripping, and disk budget settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeSettings {
+    /// Remove a thread's worktree and merged branch automatically once Apply/Merge succeeds.
+    /// The thread's transcript stays in SQLite; messaging it again lazily creates a fresh worktree.
+    pub prune_after_apply: bool,
+    /// Strip gitignored build outputs (target/, output/, dl/, node_modules/, ...) from idle Done
+    /// git worktrees older than this many hours while keeping commits/source diffs intact (0 = off).
+    pub strip_artifacts_after_hours: u64,
+    /// Automatic disk budget across all worktrees in GB (0 = unlimited).
+    pub max_worktrees_gb: u64,
+    /// Refuse blind plain-folder copies (non-git projects) larger than this many MB (0 = unlimited).
+    pub max_copy_mb: u64,
+}
+
+impl Default for WorktreeSettings {
+    fn default() -> Self {
+        Self {
+            prune_after_apply: true,
+            strip_artifacts_after_hours: 6,
+            max_worktrees_gb: 8,
+            max_copy_mb: 500,
+        }
+    }
 }
 
 /// Timeouts for talking to agents over ACP.
@@ -212,6 +247,8 @@ pub struct Config {
     pub defaults: Defaults,
     #[serde(default)]
     pub acp: AcpSettings,
+    #[serde(default)]
+    pub worktrees: WorktreeSettings,
 }
 
 /// Deep-merge `over` into `base`. Tables merge recursively; `harnesses`, `accounts`, `remotes` merge by id.

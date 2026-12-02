@@ -28,11 +28,18 @@ pub async fn call(
     args: &Value,
 ) -> Result<Value> {
     st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
-    if from_thread.is_some() && !matches!(name, "list_threads" | "read_thread" | "message_thread") {
-        bail!("threads may only call list_threads, read_thread, or message_thread");
+    if from_thread.is_some()
+        && !matches!(name, "list_threads" | "read_thread" | "message_thread" | "ask_coordinator")
+    {
+        bail!("threads may only call list_threads, read_thread, message_thread, or ask_coordinator");
+    }
+    if from_thread.is_none() && name == "ask_coordinator" {
+        bail!("only worker threads may call ask_coordinator");
     }
     match name {
         "start_thread" => {
+            let max_hops = st.cfg().defaults.max_auto_hops;
+            st.coordinators.consume_auto_hop(project, max_hops)?;
             let model = args.get("model").and_then(Value::as_str);
             let readonly = args.get("readonly").and_then(Value::as_bool).unwrap_or(false);
             let t = threads::start(
@@ -54,6 +61,10 @@ pub async fn call(
         "message_thread" => {
             let target = id_arg(args, "thread_id")?;
             let text = str_arg(args, "text")?;
+            if from_thread.is_none() {
+                let max_hops = st.cfg().defaults.max_auto_hops;
+                st.coordinators.consume_auto_hop(project, max_hops)?;
+            }
             let delivery = match from_thread {
                 Some(src_id) => threads::message_from_thread(st, project, src_id, target, text).await?,
                 None => threads::message(st, project, target, text).await?,
@@ -63,6 +74,10 @@ pub async fn call(
                 threads::Delivery::Queued => Ok(json!({ "queued": true })),
                 threads::Delivery::Started => Ok(json!({ "queued": false })),
             }
+        }
+        "ask_coordinator" => {
+            let src_id = from_thread.ok_or_else(|| anyhow!("ask_coordinator requires a thread context"))?;
+            threads::ask_coordinator(st, project, src_id, str_arg(args, "question")?)
         }
         "list_threads" => {
             let list: Vec<Value> = st
@@ -80,6 +95,20 @@ pub async fn call(
                 "changes": t.changes,
                 "last_report": threads::last_report(st, t.id), "error": t.error,
                 "waiting_messages": st.threads.queued(t.id),
+                "awaiting_coordinator": threads::is_awaiting_coordinator(st, t.id),
+            }))
+        }
+        "diff_thread" => {
+            let t = threads::get(st, project, id_arg(args, "thread_id")?)?;
+            let folder = st.db().project(project)?.folder;
+            let diff_text = threads::diff_text(&t, &folder).await?;
+            Ok(json!({
+                "id": t.number,
+                "title": t.title,
+                "branch": t.branch,
+                "status": t.status,
+                "changes": t.changes,
+                "diff": diff_text,
             }))
         }
         "stop_thread" => {

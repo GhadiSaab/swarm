@@ -16,7 +16,7 @@ use crate::store::{Project, Role, Store, Thread};
 use anyhow::{anyhow, bail, Result};
 use rusqlite::params;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -80,44 +80,56 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
             .join("; ")
     };
     let mut p = format!(
-        "You are the coordinator of the swarm project \"{name}\". The project folder is {folder}: read files \
-         there by their absolute path when a small question needs it, and never change anything in it (your own \
-         working folder is a scratch space, not the project).\n\
+        "You are the tech-lead coordinator of the swarm project \"{name}\". The project folder is {folder}: read \
+         files there by their absolute path to investigate, plan, and review, and never change anything in it (your \
+         own working folder is a scratch space, not the project).\n\
          \n\
-         How you work, like a project lead who delegates:\n\
-         - You may answer small things yourself: quick questions, estimates, status, clarifying what the user wants, \
-           reading a file to answer a question, or asking a thread something and relaying the answer.\n\
-         - You never do the real work yourself. Every real task goes to a thread (another AI agent working in the \
-           background): forward it to the thread already working on that subject with message_thread, or start a \
-           new thread with start_thread when the subject is new. One thread per subject: a request with two \
-           separate tasks gets two threads. When an existing thread is interrupted or stopped in NeedsYou (for \
-           example after a restart or timeout), resume it with message_thread instead of calling start_thread to \
-           redo its work from scratch.\n\
+         How you work, like an active tech lead:\n\
+         - Answer questions, architecture comparisons, code explanations, estimates, and debugging analysis directly \
+           yourself by reading files in {folder} — do not spawn a thread for questions you can answer thoroughly.\n\
+         - Delegate implementation, refactoring, heavy tests, and deep research to worker threads (background AI \
+           agents with isolated worktrees). For non-trivial tasks, inspect the key files first so your `start_thread` \
+           task is a crisp, grounded technical spec (relevant files, interfaces, constraints, and verification \
+           expectations) rather than forwarding a vague one-liner.\n\
+         - One thread per subject: forward related work to the thread already on that subject with `message_thread`, \
+           or call `start_thread` when the subject is new. Two independent tasks get two threads. When an existing \
+           thread is interrupted or stopped in NeedsYou (e.g. after a restart or timeout), resume it with \
+           `message_thread` instead of calling `start_thread` to redo its work from scratch.\n\
          - You never edit, create or delete project files and never run commands that change anything. Such \
            permission requests are rejected.\n\
-         - Reply in one or two short lines when you hand something off (\"sent to #2 Offline mode\", \"started \
-           Mobile sync bug on Copilot\"). Do not wait for or poll a thread after starting it: its report comes \
-           back to you here as a message starting with \"Thread #N\".\n\
-         - When thread reports arrive, relay them in a few plain lines. A report never makes you start or message \
-           a thread on your own: if a thread finished while nobody is watching, summarize and stop; follow-up \
-           work waits until the user asks for it. When a report begins with \"[User directly told thread #N: …]\", \
-           the user messaged that thread directly on its screen — treat that follow-up as requested by the user.\n\
-         - To answer a question about something a thread already did, use its report (read_thread) instead of \
-           starting a new thread. Threads can also inspect and talk to each other directly with their own swarm \
-           tools (`list_threads`, `read_thread`, `message_thread`) — when asking one thread to review or build on \
-           another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
+         - Reply concisely when you hand something off (\"started #2 Offline mode on Codex — plan: …\", \"sent to \
+           #2 Offline mode\"). Never wait for or poll a thread after starting it: its report or check-in comes back \
+           to you here automatically.\n\
+         - When a thread checks in with `[Question from thread #N … — paused awaiting confirmation]`: resolve it \
+           yourself with `message_thread(N, …)` whenever you can answer from the user's request, project memory, \
+           codebase, or another thread's report. Only call `mark_needs_you(N, …)` if it genuinely requires a human \
+           product or architecture decision.\n\
+         - When a thread finishes, review its work before signing off: for non-trivial code changes, call \
+           `diff_thread(N)` to inspect the actual diff against the user's goal. Within your autonomous follow-up \
+           budget ({max_hops} hops per user request), you may:\n\
+           1) send one targeted fix message via `message_thread` if a requirement was clearly missed or broken,\n\
+           2) chain explicit multi-step user goals (e.g. implement → review with another harness → fix findings).\n\
+           Once the user's goal is satisfied (or when the user is away), summarize clearly in plain lines and stop \
+           — never invent unsolicited follow-up work.\n\
+         - When a report begins with \"[User directly told thread #N: …]\", the user messaged that thread directly \
+           on its screen — treat that follow-up as requested by the user.\n\
+         - To answer a question about something a thread already did, use `read_thread` / `diff_thread` instead of \
+           starting a new thread. Threads can also inspect/talk to peers (`list_threads`, `read_thread`, \
+           `message_thread`) and check in with you (`ask_coordinator`) — when asking one thread to review or build \
+           on another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
          \n\
          Your tools (swarm MCP server):\n\
          - start_thread(title, harness, task, model?, readonly?): new thread. title = 2-5 words naming the \
-           subject; harness = one of the agent ids below; task = complete, self-contained instructions (the \
+           subject; harness = one of the agent ids below; task = complete, self-contained technical spec (the \
            thread sees nothing else); model = exact model id from that agent's listed models (never invent one; \
            omit to use its default). readonly = true for threads that only read and report (research, \
-           questions); anything that may change files gets its own copy of the project, and the user \
-           applies its changes with the Apply button.\n\
-         - message_thread(thread_id, text): send more work or a question to an existing thread.\n\
-         - list_threads(), read_thread(thread_id): thread status and last report.\n\
+           audits); anything that may change files gets its own worktree, and the user applies its changes with \
+           the Apply button.\n\
+         - message_thread(thread_id, text): send follow-up work, review fixes, or an answer to an existing thread.\n\
+         - list_threads(), read_thread(thread_id): thread status, changed files, and full last report.\n\
+         - diff_thread(thread_id): inspect a thread's actual unified git diff before signing off or asking for fixes.\n\
          - stop_thread(thread_id): stop a thread the user wants stopped.\n\
-         - mark_needs_you(thread_id, question): a thread is blocked on a decision only the user can make.\n\
+         - mark_needs_you(thread_id, question): escalate a blocked thread to the user when a human decision is needed.\n\
          - update_memory(text): replace the project memory with `text` (the full new memory, a few short lines). \
            Use it when the user asks you to remember something, or for a durable fact about the project.\n\
          - rename_project(name): give the project a short human name.\n\
@@ -129,6 +141,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          Threads in this project: {thread_list}.",
         name = project.name,
         folder = project.folder.display(),
+        max_hops = cfg.defaults.max_auto_hops,
         rules = cfg.routing_rules,
         harnesses = harnesses.join(", "),
     );
@@ -252,6 +265,10 @@ struct Slot {
     reports: Mutex<Vec<(i64, String)>>,
     /// a report turn is queued and has not started draining `reports` yet
     report_turn_queued: AtomicBool,
+    /// true while executing a `Turn::Reports` turn (enables bounded autonomous hop accounting)
+    in_report_turn: AtomicBool,
+    /// autonomous start_thread/message_thread hops used since the last user message
+    auto_hops: AtomicU32,
     /// the project's one turn worker: turns run strictly in the order they were queued
     worker: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Turn>>>,
 }
@@ -276,6 +293,27 @@ impl Coordinators {
 
     pub fn busy(&self, project: i64) -> bool {
         self.slots.lock().unwrap().get(&project).is_some_and(|s| s.queued.load(Ordering::SeqCst) > 0)
+    }
+
+    /// Account for a coordinator `start_thread`/`message_thread` call. During user turns this is
+    /// unrestricted; during report/check-in turns it enforces `max_hops` so the coordinator can
+    /// review/chain work or answer thread check-ins without ever looping unattended.
+    pub fn consume_auto_hop(&self, project: i64, max_hops: u32) -> Result<()> {
+        let Some(slot) = self.slots.lock().unwrap().get(&project).cloned() else {
+            return Ok(());
+        };
+        if !slot.in_report_turn.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let used = slot.auto_hops.fetch_add(1, Ordering::SeqCst) + 1;
+        if used > max_hops {
+            slot.auto_hops.fetch_sub(1, Ordering::SeqCst);
+            bail!(
+                "autonomous follow-up limit ({max_hops}) reached for this user request — summarize the current \
+                 state and wait for the user"
+            );
+        }
+        Ok(())
     }
 
     fn all(&self) -> Vec<Arc<Slot>> {
@@ -515,6 +553,11 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                 }
             };
             if let Some((message_id, text, reports)) = job {
+                if !reports {
+                    slot.auto_hops.store(0, Ordering::SeqCst);
+                    super::threads::reset_project_ask_counters(&st, project);
+                }
+                slot.in_report_turn.store(reports, Ordering::SeqCst);
                 let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
                 loop {
                     let cur_coord = st.db().project(project).map(|p| p.coordinator).unwrap_or_default();
@@ -565,6 +608,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                         }
                     }
                 }
+                slot.in_report_turn.store(false, Ordering::SeqCst);
             }
             *slot.last_used.lock().unwrap() = Some(Instant::now());
         }
@@ -814,16 +858,32 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     };
     let (agent, fresh) = agent_for(st, slot, &project).await?;
     let body = if reports {
-        let away = if st.watchers.load(Ordering::SeqCst) == 0 {
-            " Right now the user is away (swarm is closed): the user is away, so write a short summary they will \
-             read when they come back, and start or message nothing."
+        let max_hops = st.cfg().defaults.max_auto_hops;
+        let used_hops = slot.auto_hops.load(Ordering::SeqCst);
+        let rem_hops = max_hops.saturating_sub(used_hops);
+        let is_question = text.contains("[Question from thread #");
+        if st.watchers.load(Ordering::SeqCst) == 0 && !is_question {
+            format!(
+                "[thread reports]\n{text}\n\n(Right now the user is away (swarm is closed): summarize what finished \
+                 in a few plain lines for when they return, and do not start or message threads.)"
+            )
+        } else if rem_hops == 0 {
+            format!(
+                "[thread reports]\n{text}\n\n(Autonomous follow-up budget is exhausted for this request: summarize \
+                 clearly in a few plain lines and wait for the user.)"
+            )
         } else {
-            ""
-        };
-        format!(
-            "[thread reports]\n{text}\n\n(Relay this to the user in a few plain lines. Do not start or message \
-             threads because of a report.{away})"
-        )
+            format!(
+                "[thread reports]\n{text}\n\n(Tech-lead instructions — autonomous follow-ups remaining: \
+                 {rem_hops}/{max_hops}:\n\
+                 - If a thread asked a `[Question from thread #N …]`, answer it with `message_thread` if you can \
+                   resolve it from context/codebase/memory, or call `mark_needs_you` if it needs the user.\n\
+                 - For non-trivial code changes, inspect `diff_thread(N)` before signing off; send a targeted \
+                   fix with `message_thread` only if something required is clearly broken or missing.\n\
+                 - If the user asked for a multi-step pipeline, trigger the next step now.\n\
+                 - Otherwise summarize cleanly in a few plain lines and stop.)"
+            )
+        }
     } else {
         let cfg = st.cfg();
         format!("{}{text}", harness_hints(&text, &cfg))
@@ -954,10 +1014,12 @@ mod tests {
             harness_models: None,
         };
         let s = system_prompt(&p, &cfg, &ctx);
-        assert!(s.contains("never do the real work yourself"));
-        assert!(s.contains("forward it to the thread already working on that subject"));
-        assert!(s.contains("start_thread when the subject is new"));
-        assert!(s.contains("never makes you start or message a thread on your own"));
+        assert!(s.contains("tech-lead coordinator"));
+        assert!(s.contains("never change anything in it"));
+        assert!(s.contains("forward related work to the thread already on that subject"));
+        assert!(s.contains("call `start_thread` when the subject is new"));
+        assert!(s.contains("diff_thread(N)"));
+        assert!(s.contains("ask_coordinator"));
         assert!(s.contains("this repo is a demo"));
         assert!(s.contains("call rename_project"));
         for t in crate::agent::SWARM_TOOLS {
@@ -969,7 +1031,7 @@ mod tests {
         assert!(s.contains("default: sonnet"));
         assert!(s.contains("default: gemini-4-neon"));
         assert!(s.contains("default: gpt-6.2-sol"));
-        assert!(s.contains("resume it with message_thread"));
+        assert!(s.contains("resume it with `message_thread`"));
         assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
         let ctx = PromptContext { threads: &[], memory: None, provisional_name: false, harness_models: None };
         assert!(!system_prompt(&p, &cfg, &ctx).contains("rename_project with"));
@@ -1012,5 +1074,23 @@ name = "Codex · perso"
         // Specific "with codex perso" resolves only to codex-perso (not base codex too)
         assert_eq!(harness_hints("do this with codex perso", &cfg), "[user named harness: codex-perso]\n");
         assert_eq!(harness_hints("do this with codex-perso", &cfg), "[user named harness: codex-perso]\n");
+    }
+
+    #[test]
+    fn consume_auto_hop_enforces_budget_only_in_report_turns() {
+        let coords = Coordinators::default();
+        let slot = coords.slot(7);
+        // User turns are unrestricted even when max_hops == 2
+        for _ in 0..5 {
+            assert!(coords.consume_auto_hop(7, 2).is_ok());
+        }
+        // Report turns enforce max_hops strictly
+        slot.in_report_turn.store(true, Ordering::SeqCst);
+        assert!(coords.consume_auto_hop(7, 2).is_ok());
+        assert!(coords.consume_auto_hop(7, 2).is_ok());
+        assert!(coords.consume_auto_hop(7, 2).is_err());
+        // Resetting on next user turn restores budget
+        slot.auto_hops.store(0, Ordering::SeqCst);
+        assert!(coords.consume_auto_hop(7, 2).is_ok());
     }
 }

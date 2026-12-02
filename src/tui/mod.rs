@@ -64,6 +64,8 @@ enum Msg {
     ModsLoaded(Result<ipc::ModsState, String>),
     /// Thread handoff reply
     ThreadNote(i64, Result<String, String>),
+    /// Background toast notification (e.g. worktree GC result)
+    Toast(String),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -523,6 +525,7 @@ impl App {
                     }
                 }
             }
+            Msg::Toast(msg) => self.show_toast(msg),
             Msg::Daemon(ev) => {
                 if let ipc::Event::ProjectRenamed { project, name } = &ev {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
@@ -1016,6 +1019,12 @@ impl App {
             action: A::AddRemote,
         });
         items.push(PaletteItem {
+            label: "Clean up worktrees".into(),
+            detail: "Prune applied & strip idle build artifacts".into(),
+            category: "Storage",
+            action: A::CleanWorktrees,
+        });
+        items.push(PaletteItem {
             label: "Quit swarm".into(),
             detail: "Ctrl+C".into(),
             category: "App",
@@ -1118,6 +1127,33 @@ impl App {
             A::CopyLastReply => self.copy_last_reply(),
             A::CopyTranscript => self.copy_transcript(),
             A::ToggleMouseCapture => self.toggle_mouse_capture(),
+            A::CleanWorktrees => {
+                self.show_toast("Cleaning up worktrees…".to_string());
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let msg = match ipc::call_with_timeout(
+                        &Request::WorktreeGc {
+                            dry_run: false,
+                            prune_applied: true,
+                            strip_artifacts: true,
+                            project: None,
+                        },
+                        Duration::from_secs(120),
+                    ) {
+                        Ok(Response::GcReport(r)) => {
+                            let fmt = crate::daemon::worktree::format_bytes;
+                            if r.freed_bytes > 0 {
+                                format!("Freed {} ({} left)", fmt(r.freed_bytes), fmt(r.total_after_bytes))
+                            } else {
+                                format!("Worktrees clean ({} total)", fmt(r.total_after_bytes))
+                            }
+                        }
+                        Ok(_) => "Worktree cleanup done".into(),
+                        Err(e) => format!("GC failed: {e:#}"),
+                    };
+                    let _ = tx.send(Msg::Toast(msg));
+                });
+            }
             A::BackToProject => self.back(),
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);

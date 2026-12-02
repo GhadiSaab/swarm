@@ -2,9 +2,10 @@
 //! coordinator or worker thread. Every tool call is relayed to the daemon over its Unix
 //! socket as `Request::Tool` and the daemon's JSON answer is returned.
 //!
-//! Coordinators receive all 8 orchestration tools (`Shim`).
-//! Worker threads receive the 3 peer tools (`ThreadShim`: `list_threads`, `read_thread`,
-//! `message_thread`) so threads can inspect and talk to each other directly.
+//! Coordinators receive all 9 orchestration tools (`Shim`), including `diff_thread`.
+//! Worker threads receive peer & check-in tools (`ThreadShim`: `list_threads`, `read_thread`,
+//! `message_thread`, `ask_coordinator`) so threads can inspect/talk to peers and check in with
+//! the coordinator when genuinely blocked.
 use crate::ipc::Request;
 use anyhow::{bail, Context, Result};
 use rmcp::handler::server::wrapper::Parameters;
@@ -77,6 +78,12 @@ struct NeedsYou {
     question: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct AskCoordinator {
+    /// concise question, ambiguity, or tradeoff needing confirmation from the coordinator
+    question: String,
+}
+
 impl Shim {
     async fn call(&self, name: &str, args: Value) -> Result<String, String> {
         self.relay(name, args).await.map_err(|e| format!("{e:#}"))
@@ -139,6 +146,14 @@ impl Shim {
         self.call("read_thread", to_value(&a)).await
     }
 
+    #[tool(
+        description = "Inspect a thread's actual unified git diff and changed files (size-capped) to review its work before signing off or asking for fixes.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn diff_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.call("diff_thread", to_value(&a)).await
+    }
+
     #[tool(description = "Stop a thread: cancels its work and drops messages waiting for it.")]
     async fn stop_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
         self.call("stop_thread", to_value(&a)).await
@@ -185,6 +200,14 @@ impl ThreadShim {
     )]
     async fn message_thread(&self, Parameters(a): Parameters<MessageThread>) -> Result<String, String> {
         self.0.call("message_thread", to_value(&a)).await
+    }
+
+    #[tool(
+        description = "Ask the coordinator for clarification or confirmation when genuinely blocked on an ambiguity, risky architectural tradeoff, or cross-thread decision you cannot resolve from the codebase. Do not use for routine steps or trivial choices. After calling this, stop your turn and wait to be resumed with the answer.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn ask_coordinator(&self, Parameters(a): Parameters<AskCoordinator>) -> Result<String, String> {
+        self.0.call("ask_coordinator", to_value(&a)).await
     }
 }
 
