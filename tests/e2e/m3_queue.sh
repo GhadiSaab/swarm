@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# M3 scenario: messages that arrive while the coordinator or a thread is busy are queued,
+# shown as queued, and answered in the order they were sent. Fake agents only (no tokens).
+set -u
+export LC_ALL=C.UTF-8
+. "$(dirname "$0")/lib.sh"
+e2e_setup
+
+fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
+cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+
+wait_cmd() { # <timeout_s> <shell condition>
+  local t="$1" i=0; shift
+  while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done
+  echo "wait_cmd timed out: $*" >&2; return 1
+}
+msgs() { ctl messages "$pid" | jq -r '.messages[] | "\(.role)|\(.body)"'; }
+
+work="$E2E_TMP/work"; mkdir -p "$work"
+sed -i 's/^coordinator = "claude"/coordinator = "fake-coord"/' "$cfg"
+cat >> "$cfg" <<CFG
+
+[[harnesses]]
+id = "fake-coord"
+name = "Fake Coord"
+command = ["$fake"]
+color = "#888888"
+coordinator = true
+env = { FAKE_MODE = "tools", FAKE_NAME = "fake-coord" }
+
+[[harnesses]]
+id = "fake-slow"
+name = "Fake Slow"
+command = ["$fake"]
+color = "#aaaaaa"
+env = { FAKE_MODE = "echo", FAKE_NAME = "fake-slow", FAKE_DELAY = "3" }
+CFG
+
+tui_start 120 45 "$work"
+wait_for 's w a r m' 15 || fail "Home not shown"
+
+# 1. a slow thread is started
+type_text 'CALL start_thread {"title":"Slow job","harness":"fake-slow","task":"list every file"}'
+press Enter
+wait_for 'on Fake Slow' 10 || fail "slow thread card missing"
+pid="$(ctl projects | jq -r '.projects[0].id')"
+
+# 2. right away: two coordinator messages (the second forwards to the busy thread),
+#    and one direct message to the thread; all sent before anything finished
+swarm ctl send "$pid" 'SLEEP 1 ;; SAY coord one' >/dev/null || fail "ctl send 1"
+swarm ctl send "$pid" 'SAY coord two ;; CALL message_thread {"thread_id":1,"text":"forwarded job"}' >/dev/null || fail "ctl send 2"
+swarm ctl thread-send "$pid" 1 'direct job' >/dev/null || fail "ctl thread-send"
+
+# 3. the forwarded message is shown as queued for that thread
+wait_for 'queued for "Slow job"' 15 || fail "no 'queued for \"Slow job\"' in the chat"
+
+# 4. everything is answered, in send order
+wait_cmd 40 'msgs | grep -q "fake-slow heard: direct job"' || fail "direct thread message never answered"
+wait_cmd 20 '[ "$(ctl threads $pid | jq -r ".threads[0].status")" = done ]' || fail "thread not Done"
+order="$(msgs | grep -E 'coord one|coord two|fake-slow heard: (list every file|forwarded job|direct job)' | grep -oE 'coord one|coord two|list every file|forwarded job|direct job' | tr '\n' ',')"
+case "$order" in
+  *"coord one,"*"coord two,"*) ;;
+  *) fail "coordinator replies out of order: $order" ;;
+esac
+t="$(ctl thread-messages "$pid" 1 | jq -r '.messages[] | select(.role == "thread") | .body' | grep -oE 'list every file|forwarded job|direct job' | tr '\n' ',')"
+# order of arrival at the thread: the direct message lands at once, the forwarded one
+# only when the coordinator reaches message 2 (after message 1's SLEEP 1)
+[ "$t" = "list every file,direct job,forwarded job," ] || fail "thread answers out of order: $t"
+
+# 5. a burst of coordinator messages keeps its order
+for i in 1 2 3 4 5 6; do swarm ctl send "$pid" "SAY burst $i" >/dev/null || fail "ctl send burst $i"; done
+wait_cmd 30 'msgs | grep -q "burst 6"' || fail "burst not answered"
+b="$(msgs | grep '^coordinator|' | grep -oE 'burst [0-9]' | tr '\n' ',')"
+[ "$b" = "burst 1,burst 2,burst 3,burst 4,burst 5,burst 6," ] || fail "burst out of order: $b"
+
+# 6. nothing is missing: every user message is stored
+n="$(msgs | grep -c '^user|')"
+[ "$n" -ge 9 ] || fail "expected >= 9 user messages, got $n"
+
+press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
+echo "PASS m3_queue"

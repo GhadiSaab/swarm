@@ -1,0 +1,108 @@
+<style>
+  .term{font-family:"JetBrains Mono","Fira Code",ui-monospace,monospace;font-size:12.5px;line-height:1.5;border-radius:10px;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.45);margin:8px 0 4px;background:#07090f;color:#d8e0f0}
+  .tbar{display:flex;gap:6px;align-items:center;padding:7px 10px;font-size:11px;background:#0e1320;opacity:.9}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .scr{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+  .row{display:flex;gap:12px}
+  .box{border:1px solid #2b3550;border-radius:8px;padding:8px 10px;position:relative}
+  .box>.t{position:absolute;top:-9px;left:10px;padding:0 5px;font-weight:700;background:#07090f}
+  .mute{opacity:.5}.b{font-weight:700}
+  pre{margin:0;font:inherit;white-space:pre}
+  @keyframes spin{0%{content:"⠋"}12%{content:"⠙"}25%{content:"⠹"}37%{content:"⠸"}50%{content:"⠼"}62%{content:"⠴"}75%{content:"⠦"}87%{content:"⠧"}}
+  .sp::before{content:"⠋";animation:spin .8s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}} .cur{animation:blink 1s steps(1) infinite}
+  @keyframes pulse{50%{opacity:.4}} .pulse{animation:pulse 1.4s ease-in-out infinite}
+  .y{color:#ffc66b}.g{color:#6bffb0}.bl{color:#7aa8ff}.p{color:#ff6b9d}
+  .btn{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:0 6px;cursor:pointer}
+  .btn:hover{background:rgba(255,255,255,.08)}
+  .card{border:1px solid #2b3550;border-radius:8px;padding:6px 9px;cursor:pointer;transition:.15s}
+  .card:hover{border-color:#ffc66b;background:#0f1526}
+  .msg{border-left:2px solid;padding:2px 0 2px 10px;margin:4px 0}
+  .prompt{border:1px solid #ffc66b;border-radius:8px;padding:6px 10px}
+  .step{font-size:13px;font-weight:700;margin:22px 0 2px;color:#ffc66b}
+  .why{font-size:12.5px;opacity:.75;margin:4px 2px 0}
+  .ptr{position:relative}
+  .ptr::after{content:"🖱";position:absolute;right:-6px;bottom:-12px;font-size:14px}
+</style>
+
+<h2>Project + thread, entry-level version</h2>
+<p class="subtitle">Rule for this version: everything says what it is in plain words, and everything you see can be clicked. Home stays exactly as you liked it. Hover the cards and buttons: those are mouse targets in the real app too.</p>
+
+<!-- ============ PROJECT, EMPTY ============ -->
+<div class="step">② a. A brand-new project tells you how it works</div>
+<div class="term">
+  <div class="tbar"><span class="dot" style="background:#ff6b6b"></span><span class="dot" style="background:#ffc66b"></span><span class="dot" style="background:#6bffb0"></span><span style="margin-left:8px">swarm › interview-prep</span></div>
+  <div class="scr">
+    <div class="row" style="justify-content:space-between"><span><span class="btn mute">← Projects</span>  <span class="y b">✧ interview-prep</span></span><span class="mute">coordinator: claude ▾</span></div>
+<pre style="text-align:center">
+
+<span class="y b">◉</span>
+<span class="b">Talk to your coordinator.</span>
+<span class="mute">It answers small things itself. For bigger work it starts a <span class="g">thread</span>:</span>
+<span class="mute">another AI (Codex, Copilot, Antigravity…) that works in the background</span>
+<span class="mute">and reports back here. You can open any thread and talk to it directly.</span>
+
+</pre>
+    <div class="prompt"><pre><span class="y">›</span> <span class="mute">Ask anything, or describe a task…</span><span class="cur">▌</span></pre></div>
+  </div>
+</div>
+
+<!-- ============ PROJECT, BUSY ============ -->
+<div class="step">② b. Same project while work is going on</div>
+<div class="term">
+  <div class="tbar"><span class="dot" style="background:#ff6b6b"></span><span class="dot" style="background:#ffc66b"></span><span class="dot" style="background:#6bffb0"></span><span style="margin-left:8px">swarm › learnharness</span></div>
+  <div class="scr">
+    <div class="row" style="justify-content:space-between"><span><span class="btn mute">← Projects</span>  <span class="y b">✧ learnharness</span></span><span class="mute">coordinator: claude ▾</span></div>
+    <div class="row">
+      <div style="flex:1.8">
+<pre><span class="bl b">You</span>
+Add offline mode to the PWA, and find out why the
+Moodle sync fails on mobile.
+
+<span class="y b">◉ Coordinator</span>
+These are two separate jobs, so I started two threads
+(see the right). I'll tell you when they're done.
+</pre>
+        <div class="msg" style="border-color:#7aa8ff"><pre><span class="bl b">✔ Thread "Mobile sync bug" finished</span>
+iOS Safari drops the login cookie (SameSite=Lax).
+The fix is one line.   <span class="btn bl">Apply fix</span>  <span class="btn mute">Open thread</span></pre></div>
+        <div class="prompt" style="margin-top:8px"><pre><span class="y">›</span> <span class="mute">Message the coordinator…</span><span class="cur">▌</span></pre></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;gap:8px">
+<pre class="mute b">THREADS</pre>
+        <div class="card ptr"><pre><span class="b">Offline mode</span>
+<span class="g"><span class="sp"></span> Working…</span>  <span class="mute">4 min</span>
+<span class="mute">on Codex</span></pre></div>
+        <div class="card"><pre><span class="b">Mobile sync bug</span>
+<span class="bl">✔ Done</span>  <span class="mute">result above</span>
+<span class="mute">on Copilot</span></pre></div>
+        <div class="card" style="border-color:#ff6b9d"><pre><span class="b">README docs</span>
+<span class="p pulse">● Waiting for your answer</span>
+<span class="mute">on Antigravity</span></pre></div>
+        <div class="card mute" style="text-align:center"><pre>+ New thread</pre></div>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="why">No map here: the constellation lives on Home. Threads are plain cards that say what they are, what they're doing and which AI runs them. Click one (or ↑↓ + Enter) to open it.</p>
+
+<!-- ============ THREAD ============ -->
+<div class="step">③ Inside a thread: same chat as the project, just talking to Codex</div>
+<div class="term">
+  <div class="tbar"><span class="dot" style="background:#ff6b6b"></span><span class="dot" style="background:#ffc66b"></span><span class="dot" style="background:#6bffb0"></span><span style="margin-left:8px">swarm › learnharness › Offline mode</span></div>
+  <div class="scr">
+    <div class="row" style="justify-content:space-between"><span><span class="btn mute">← learnharness</span>  <span class="g b">◆ Offline mode</span></span><span><span class="g"><span class="sp"></span> Working…</span> <span class="mute">on Codex ▾</span></span></div>
+<pre><span class="y b">◉ Coordinator asked</span>
+Add offline support: cache the course list and quiz pages,
+and queue quiz answers until the phone is back online.
+
+<span class="g b">◆ Codex</span>
+Reading ui/src/sw.ts… I'll cache with a stale-while-revalidate strategy.
+  <span class="g">✎ ui/src/sw.ts</span>              <span class="mute">+48 −6</span>   <span class="btn mute">view</span>
+  <span class="g">✎ ui/src/offline-queue.ts</span>   <span class="mute">new</span>      <span class="btn mute">view</span>
+  <span class="g sp"></span> Running tests…
+</pre>
+    <div class="prompt" style="border-color:#6bffb0"><pre><span class="g">›</span> <span class="mute">Message Codex in this thread…</span><span class="cur">▌</span></pre></div>
+  </div>
+</div>
+<p class="why">Looks and works exactly like the project chat, the only difference is who answers (the header says "on Codex"). The back button or Esc returns to the project; whatever Codex concludes is reported to the coordinator automatically.</p>

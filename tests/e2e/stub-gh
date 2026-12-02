@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Stand-in for the GitHub CLI in tests (spends nothing, needs no account).
+# The "server" is the bare repo behind the project's `origin`. Env:
+#   STUB_GH_LOG    file that gets one line per call ("gh <args>")
+#   STUB_GH_FAILS  file holding how many more `pr checks` runs should fail (default 0)
+set -u
+echo "gh $*" >> "${STUB_GH_LOG:-/dev/null}"
+state="${STUB_GH_LOG:-/tmp/stub-gh}.state"
+case "$1 ${2:-}" in
+  "pr view")
+    [ -f "$state" ] && { cat "$state"; exit 0; }
+    echo "no pull requests found for branch" >&2; exit 1 ;;
+  "pr create")
+    head=""; base=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --head) head="$2"; shift ;; --base) base="$2"; shift ;; esac; shift
+    done
+    url="https://github.com/me/demo/pull/7"
+    printf '%s\n' "$url" > "$state"; printf '%s %s\n' "$head" "$base" > "$state.branches"
+    echo "$url" ;;
+  "pr checks")
+    n="$(cat "${STUB_GH_FAILS:-/nonexistent}" 2>/dev/null || echo 0)"
+    if [ "$n" -gt 0 ]; then
+      echo $((n - 1)) > "$STUB_GH_FAILS"
+      echo "test	fail	12s	https://github.com/me/demo/actions/runs/42"; exit 1
+    fi
+    echo "test	pass	9s	https://github.com/me/demo/actions/runs/43"; exit 0 ;;
+  "run list") echo 42 ;;
+  "run view") printf 'test\tRun tests\tError: expected FIX.txt\ntest\tRun tests\tassert 1 == 2\n' ;;
+  "pr merge")
+    # merge head into base on the "server" (the bare origin)
+    read -r head base < "$state.branches"
+    bare="$(git remote get-url origin)"
+    tmp="$(mktemp -d)"
+    git clone -q "$bare" "$tmp/c" && git -C "$tmp/c" checkout -q "$base" \
+      && git -C "$tmp/c" -c user.email=gh@example.com -c user.name=GitHub merge -q --no-edit "origin/$head" \
+      && git -C "$tmp/c" push -q origin "$base" || { rm -rf "$tmp"; exit 1; }
+    rm -rf "$tmp" "$state" "$state.branches"
+    echo "✓ Merged pull request #7" ;;
+  *) echo "stub gh: unsupported: $*" >&2; exit 2 ;;
+esac

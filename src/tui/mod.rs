@@ -1,0 +1,533 @@
+//! The TUI: terminal setup, event loop, screen stack, mouse hit-testing.
+//! Talks to the daemon only over its socket (started on demand).
+mod home;
+mod project;
+pub mod theme;
+mod thread;
+mod widgets;
+
+use crate::ipc::{self, ProjectSummary, ProjectView, Request, Response, ThreadView};
+use anyhow::Result;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
+    KeyEventKind, KeyModifiers,
+};
+use ratatui::crossterm::execute;
+use ratatui::{DefaultTerminal, Frame};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Project(i64),
+    Thread(i64),
+}
+
+/// Results of daemon requests made off the UI thread.
+enum Msg {
+    /// the event stream came back after the daemon went away: reload what's on screen
+    Reconnected,
+    Projects(Result<Vec<ProjectSummary>, String>),
+    Created(Result<ProjectSummary, String>),
+    Opened(i64, Result<ProjectView, String>),
+    ThreadOpened(i64, Result<ThreadView, String>),
+    /// a reply to a thread request (send) for thread `.0`
+    ThreadDone(i64, Result<(), String>),
+    /// a reply to a project request (send / switch coordinator) for project `.0`
+    Done(i64, Result<Option<String>, String>),
+    /// something the daemon published (the subscription runs for the TUI's lifetime)
+    Daemon(ipc::Event),
+}
+
+/// Home's list reloads this often (thread states change underneath it).
+const REFRESH: Duration = Duration::from_secs(2);
+
+struct App {
+    stack: Vec<Screen>,
+    home: home::Home,
+    projects: Vec<ProjectSummary>,
+    cwd: PathBuf,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    started: Instant,
+    refreshing: bool,
+    last_refresh: Option<Instant>,
+    /// the open project screen
+    project: Option<project::ProjectScreen>,
+    /// the open thread screen (on top of `project`)
+    thread: Option<thread::ThreadScreen>,
+    quit: bool,
+}
+
+/// "Found: Claude, Codex · Missing: OpenCode" from the daemon's harness check.
+fn found_line() -> Option<String> {
+    let v = ipc::request_sync(&Request::Harnesses).ok()?;
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for h in v["harnesses"].as_array()? {
+        let name = h["name"].as_str().or(h["id"].as_str())?.to_string();
+        if h["available"].as_bool() == Some(true) { found.push(name) } else { missing.push(name) }
+    }
+    let mut line = if found.is_empty() { "Found: no agent CLIs yet".to_string() } else { format!("Found: {}", found.join(", ")) };
+    if !missing.is_empty() {
+        line.push_str(&format!(" · Missing: {}", missing.join(", ")));
+    }
+    Some(line)
+}
+
+pub fn run() -> Result<()> {
+    let first_run = crate::config::Config::write_starter()?;
+    crate::ensure_daemon()?;
+    let welcome = if first_run { found_line() } else { None };
+    let cwd = std::env::current_dir()?;
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        prev(info);
+    }));
+    let mut term = ratatui::init();
+    let res = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            let mut app = App::new(cwd);
+            app.home.welcome = welcome;
+            app.run(&mut term)
+        });
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    res
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl App {
+    fn new(cwd: PathBuf) -> App {
+        let (tx, rx) = mpsc::channel();
+        App {
+            stack: vec![Screen::Home],
+            home: home::Home::new(),
+            projects: Vec::new(),
+            cwd,
+            tx,
+            rx,
+            started: Instant::now(),
+            refreshing: false,
+            last_refresh: None,
+            project: None,
+            thread: None,
+            quit: false,
+        }
+    }
+
+    /// Stream daemon events into the UI; reconnects if the daemon restarts.
+    fn subscribe(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut again = false;
+            loop {
+                if again {
+                    // events published while the stream was down are lost: reload instead
+                    // (the reload waits for the daemon like every request does)
+                    if tx.send(Msg::Reconnected).is_err() {
+                        return;
+                    }
+                }
+                let mut alive = true;
+                let _ = ipc::request_stream(&Request::Subscribe { project: None }, |line| {
+                    if let Ok(ev) = serde_json::from_value::<ipc::Event>(line) {
+                        alive = tx.send(Msg::Daemon(ev)).is_ok();
+                    }
+                    Ok(alive)
+                });
+                if !alive {
+                    return;
+                }
+                again = true;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    /// Run a project request off the UI thread; the reply comes back as `Msg::Done`.
+    fn project_call(&self, id: i64, req: Request, ok: Option<String>) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&req) {
+                Ok(_) => Ok(ok),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Done(id, r));
+        });
+    }
+
+    fn screen(&self) -> Screen {
+        *self.stack.last().unwrap_or(&Screen::Home)
+    }
+
+    fn tick(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64 * widgets::FPS / 1000
+    }
+
+    /// Home animates (twinkle, pulse, cursor); a project only while its coordinator works
+    /// (spinner); otherwise screens redraw on input.
+    fn animating(&self) -> bool {
+        match self.screen() {
+            Screen::Home => true,
+            Screen::Project(_) => self.project.as_ref().is_some_and(|p| p.animating()),
+            Screen::Thread(_) => self.thread.as_ref().is_some_and(|t| t.animating()),
+        }
+    }
+
+    fn run(mut self, term: &mut DefaultTerminal) -> Result<()> {
+        self.refresh();
+        self.subscribe();
+        let mut dirty = true;
+        let mut drawn_tick = u64::MAX;
+        while !self.quit {
+            let tick = self.tick();
+            if dirty || (self.animating() && tick != drawn_tick) {
+                term.draw(|f| self.draw(f, tick))?;
+                drawn_tick = tick;
+                dirty = false;
+            }
+            // sleep until the next animation frame, an input event, or a refresh is due
+            let frame = Duration::from_millis(1000 / widgets::FPS);
+            let timeout = if self.animating() {
+                let next = (tick + 1) * 1000 / widgets::FPS;
+                Duration::from_millis(next.saturating_sub(self.started.elapsed().as_millis() as u64)).min(frame)
+            } else {
+                Duration::from_millis(250)
+            };
+            if event::poll(timeout)? {
+                // handle everything queued before the next draw
+                loop {
+                    self.on_event(event::read()?);
+                    if self.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+                dirty = true;
+            }
+            while let Ok(m) = self.rx.try_recv() {
+                self.on_msg(m);
+                dirty = true;
+            }
+            if self.screen() == Screen::Home && !self.refreshing && self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH)
+            {
+                self.refresh();
+            }
+        }
+        Ok(())
+    }
+
+    /// Reload the project list in the background.
+    fn refresh(&mut self) {
+        self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ListProjects) {
+                Ok(Response::Projects(p)) => Ok(p),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Projects(r));
+        });
+    }
+
+    fn create(&mut self, first_message: String) {
+        if self.home.busy {
+            return;
+        }
+        self.home.busy = true;
+        let tx = self.tx.clone();
+        let folder = self.cwd.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::CreateProject { folder, first_message }) {
+                Ok(Response::Project(p)) => Ok(p),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Created(r));
+        });
+    }
+
+    fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::Projects(r) => {
+                self.refreshing = false;
+                match r {
+                    Ok(list) => {
+                        let keep = self.home.selected_id(&self.projects);
+                        self.projects = list;
+                        self.home.reselect(keep, &self.projects);
+                    }
+                    Err(e) => self.home.notice = Some(format!("can't reach swarm's background service: {e}")),
+                }
+            }
+            Msg::Created(r) => {
+                self.home.busy = false;
+                match r {
+                    Ok(p) => {
+                        self.home.clear_submitted();
+                        let id = p.id;
+                        self.projects.retain(|q| q.id != id);
+                        self.projects.insert(0, p);
+                        // the user may have opened something else meanwhile
+                        if self.screen() == Screen::Home {
+                            self.open(id);
+                        }
+                    }
+                    Err(e) => self.home.notice = Some(format!("couldn't start the project: {e}")),
+                }
+            }
+            Msg::Reconnected => {
+                self.refresh();
+                if let Some(id) = self.project.as_ref().map(|p| p.id) {
+                    self.fetch_project(id);
+                }
+                if let Some(id) = self.thread.as_ref().map(|t| t.id) {
+                    self.fetch_thread(id);
+                }
+            }
+            Msg::Opened(id, r) => {
+                if let Some(p) = self.project.as_mut().filter(|p| p.id == id) {
+                    match r {
+                        Ok(v) => p.loaded(v),
+                        Err(e) => p.notice = Some(format!("couldn't open the project: {e}")),
+                    }
+                }
+            }
+            Msg::ThreadOpened(id, r) => {
+                if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
+                    match r {
+                        Ok(v) => t.loaded(v),
+                        Err(e) => t.notice = Some(format!("couldn't open the thread: {e}")),
+                    }
+                }
+            }
+            Msg::ThreadDone(id, r) => {
+                if let (Some(t), Err(e)) = (self.thread.as_mut().filter(|t| t.id == id), r) {
+                    t.notice = Some(e);
+                }
+            }
+            Msg::Done(id, r) => {
+                if let Some(p) = self.project.as_mut().filter(|p| p.id == id) {
+                    match r {
+                        Ok(Some(harness)) => p.coordinator_set(harness),
+                        Ok(None) => {}
+                        Err(e) => p.notice = Some(e),
+                    }
+                }
+            }
+            Msg::Daemon(ev) => {
+                if let ipc::Event::ProjectRenamed { project, name } = &ev {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
+                        p.name = name.clone();
+                    }
+                }
+                if let Some(t) = self.thread.as_mut() {
+                    t.on_event(ev.clone());
+                }
+                if let Some(p) = self.project.as_mut() {
+                    p.on_event(ev);
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, id: i64) {
+        self.stack.push(Screen::Project(id));
+        let summary = self.projects.iter().find(|p| p.id == id).cloned();
+        self.project = Some(project::ProjectScreen::new(id, summary));
+        self.fetch_project(id);
+    }
+
+    /// (Re)load project `id`'s screen state from the daemon.
+    fn fetch_project(&self, id: i64) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::OpenProject { id }) {
+                Ok(Response::ProjectView(v)) => Ok(v),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Opened(id, r));
+        });
+    }
+
+    fn open_thread(&mut self, id: i64) {
+        let Some(p) = self.project.as_ref() else { return };
+        let known = p.thread_row(id).cloned();
+        let harness = known.as_ref().map(|t| p.harness_name(&t.harness)).unwrap_or_default();
+        self.thread = Some(thread::ThreadScreen::new(id, known, p.name(), harness));
+        self.stack.push(Screen::Thread(id));
+        self.fetch_thread(id);
+    }
+
+    /// (Re)load thread `id`'s screen state from the daemon.
+    fn fetch_thread(&self, id: i64) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::OpenThread { id }) {
+                Ok(Response::ThreadView(v)) => Ok(v),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::ThreadOpened(id, r));
+        });
+    }
+
+    fn back(&mut self) {
+        if self.stack.len() > 1 {
+            let left = self.stack.pop();
+            if let Some(Screen::Thread(id)) = left {
+                self.thread = None;
+                if let Some(p) = self.project.as_mut() {
+                    p.select_thread(id);
+                }
+            }
+            if let (Some(Screen::Project(id)), Screen::Home) = (left, self.screen()) {
+                self.home.highlight(id, &self.projects);
+                self.project = None;
+            }
+            if self.screen() == Screen::Home {
+                self.refresh();
+            }
+        }
+    }
+
+    fn on_event(&mut self, ev: Event) {
+        let tick = self.tick();
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.quit = true;
+                    return;
+                }
+                match self.screen() {
+                    Screen::Home => {
+                        let a = self.home.on_key(k, &self.projects, tick);
+                        self.act(a);
+                    }
+                    Screen::Project(_) => {
+                        if let Some(p) = self.project.as_mut() {
+                            let a = p.on_key(k);
+                            self.project_act(a);
+                        }
+                    }
+                    Screen::Thread(_) => {
+                        if let Some(t) = self.thread.as_mut() {
+                            let a = t.on_key(k);
+                            self.thread_act(a);
+                        }
+                    }
+                }
+            }
+            Event::Mouse(m) => match self.screen() {
+                Screen::Home => {
+                    let a = self.home.on_mouse(m, &self.projects);
+                    self.act(a);
+                }
+                Screen::Project(_) => {
+                    if let Some(p) = self.project.as_mut() {
+                        let a = p.on_mouse(m);
+                        self.project_act(a);
+                    }
+                }
+                Screen::Thread(_) => {
+                    if let Some(t) = self.thread.as_mut() {
+                        let a = t.on_mouse(m);
+                        self.thread_act(a);
+                    }
+                }
+            },
+            Event::Paste(s) => match self.screen() {
+                Screen::Home => self.home.on_paste(&s),
+                Screen::Project(_) => {
+                    if let Some(p) = self.project.as_mut() {
+                        p.on_paste(&s);
+                    }
+                }
+                Screen::Thread(_) => {
+                    if let Some(t) = self.thread.as_mut() {
+                        t.on_paste(&s);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn project_act(&mut self, a: project::Action) {
+        let Some(id) = self.project.as_ref().map(|p| p.id) else { return };
+        match a {
+            project::Action::None => {}
+            project::Action::Back => self.back(),
+            project::Action::Send(text) => self.project_call(id, Request::SendToCoordinator { project: id, text }, None),
+            project::Action::SetCoordinator(h) => {
+                self.project_call(id, Request::SetCoordinator { project: id, harness: h.clone() }, Some(h))
+            }
+            project::Action::OpenThread(t) => self.open_thread(t),
+            project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, None),
+            project::Action::NewThread { harness, task } => {
+                self.project_call(id, Request::StartThread { project: id, harness, task, title: None }, None)
+            }
+        }
+    }
+
+    fn thread_act(&mut self, a: thread::Action) {
+        let Some(id) = self.thread.as_ref().map(|t| t.id) else { return };
+        match a {
+            thread::Action::None => {}
+            thread::Action::Back => self.back(),
+            thread::Action::Answer(allow) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::AnswerPermission { thread: id, allow }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::ThreadDone(id, r));
+                });
+            }
+            thread::Action::Send(text) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::SendToThread { thread: id, text }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::ThreadDone(id, r));
+                });
+            }
+        }
+    }
+
+    fn act(&mut self, a: home::Action) {
+        match a {
+            home::Action::None => {}
+            home::Action::Quit => self.quit = true,
+            home::Action::Create(text) => self.create(text),
+            // ignore opens while a create is in flight: it opens its own project
+            home::Action::Open(id) if !self.home.busy => self.open(id),
+            home::Action::Open(_) => {}
+        }
+    }
+
+    fn draw(&mut self, f: &mut Frame, tick: u64) {
+        match self.screen() {
+            Screen::Home => self.home.draw(f, &self.projects, tick, now()),
+            Screen::Project(_) => {
+                if let Some(p) = self.project.as_mut() {
+                    p.draw(f, tick);
+                }
+            }
+            Screen::Thread(_) => {
+                if let Some(t) = self.thread.as_mut() {
+                    t.draw(f, tick);
+                }
+            }
+        }
+    }
+}

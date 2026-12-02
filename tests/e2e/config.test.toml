@@ -1,0 +1,22 @@
+# Test config: same five harnesses, cheap models.
+[defaults]
+coordinator = "claude"
+
+[[harnesses]]
+id = "copilot"
+model = "mai-code-2-flash"
+
+[[harnesses]]
+id = "claude"
+model = "haiku"
+
+[[harnesses]]
+id = "agy"
+model = "gemini-4-hydrogen"
+
+[[harnesses]]
+id = "codex"
+model = "gpt-6-luna"
+
+[[harnesses]]
+id = "opencode"

@@ -1,0 +1,108 @@
+//! The coordinator's tools, called through `swarm mcp-shim --project <id>`
+//! (`Request::Tool`). Each returns a small JSON value the coordinator reads.
+use super::{coordinator, projects, threads, State};
+use crate::ipc::Event;
+use crate::store::Role;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing `{key}` (text)"))
+}
+
+fn id_arg(args: &Value, key: &str) -> Result<i64> {
+    match args.get(key) {
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| anyhow!("`{key}` must be a whole number")),
+        // some models send numbers as strings, or with a leading '#'
+        Some(Value::String(s)) => s.trim().trim_start_matches('#').parse().map_err(|_| anyhow!("`{key}` must be a thread number")),
+        _ => Err(anyhow!("missing `{key}` (thread number)")),
+    }
+}
+
+pub async fn call(st: &Arc<State>, project: i64, name: &str, args: &Value) -> Result<Value> {
+    st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
+    match name {
+        "start_thread" => {
+            let model = args.get("model").and_then(Value::as_str);
+            let readonly = args.get("readonly").and_then(Value::as_bool).unwrap_or(false);
+            let t = threads::start(
+                st,
+                project,
+                str_arg(args, "title")?,
+                str_arg(args, "harness")?,
+                str_arg(args, "task")?,
+                model,
+                readonly,
+                Role::Coordinator,
+            )?;
+            let mut out = json!({ "thread_id": t.number, "harness": t.harness, "status": t.status });
+            if let Some(e) = &t.error {
+                out["problem"] = json!(e); // e.g. the harness isn't installed: tell the user
+            }
+            Ok(out)
+        }
+        "message_thread" => {
+            let queued = threads::message(st, project, id_arg(args, "thread_id")?, str_arg(args, "text")?)?;
+            Ok(json!({ "queued": queued }))
+        }
+        "list_threads" => {
+            let list: Vec<Value> = st
+                .db()
+                .threads(project)?
+                .into_iter()
+                .map(|t| json!({ "id": t.number, "title": t.title, "harness": t.harness, "status": t.status }))
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "read_thread" => {
+            let t = threads::get(st, project, id_arg(args, "thread_id")?)?;
+            Ok(json!({
+                "id": t.number, "title": t.title, "harness": t.harness, "status": t.status,
+                "last_report": threads::last_report(st, t.id), "error": t.error,
+                "waiting_messages": st.threads.queued(t.id),
+            }))
+        }
+        "stop_thread" => {
+            threads::stop(st, project, id_arg(args, "thread_id")?).await?;
+            Ok(json!({ "stopped": true }))
+        }
+        "update_memory" => {
+            let text = str_arg(args, "text")?;
+            coordinator::write_memory(project, text)?;
+            Ok(json!({ "saved": true, "chars": text.chars().count() }))
+        }
+        "rename_project" => {
+            let name = rename(st, project, str_arg(args, "name")?)?;
+            Ok(json!({ "name": name }))
+        }
+        "mark_needs_you" => {
+            threads::mark_needs_you(st, project, id_arg(args, "thread_id")?, str_arg(args, "question")?)?;
+            Ok(json!({ "status": "needs_you" }))
+        }
+        other => bail!("unknown tool `{other}`"),
+    }
+}
+
+/// Rename the project (one line, at most 60 characters).
+fn rename(st: &State, project: i64, name: &str) -> Result<String> {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(60).collect();
+    if name.is_empty() {
+        bail!("the name is empty");
+    }
+    let old = {
+        let db = st.db();
+        let old = db.project(project)?.name;
+        db.conn.execute(
+            "UPDATE projects SET name = ?1, last_active_at = ?2 WHERE id = ?3",
+            rusqlite::params![name, projects::now(), project],
+        )?;
+        old
+    };
+    if old != name {
+        let _ = st.bus.send(Event::ProjectRenamed { project, name: name.clone() });
+        coordinator::post(st, project, None, Role::System, &format!("Project renamed to \"{name}\"."));
+    }
+    Ok(name)
+}

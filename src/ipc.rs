@@ -1,0 +1,278 @@
+//! Newline-delimited JSON over the daemon's Unix socket.
+//! A request is one line; most get one response line, streaming requests (`chat`,
+//! `subscribe`) get a sequence of `Event` lines.
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use crate::store::Role;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    Harnesses,
+    /// One-off prompt to a harness in a fresh temp dir; streams `Event`s until the turn ends.
+    Chat { harness: String, text: String },
+    /// Stream every event the daemon publishes (project filter arrives with projects).
+    Subscribe {
+        #[serde(default)]
+        project: Option<i64>,
+    },
+    /// All projects, most recently active first → `Response::Projects`.
+    ListProjects,
+    /// New project in `folder`; `first_message` is stored as its first user message
+    /// → `Response::Project`.
+    CreateProject { folder: PathBuf, first_message: String },
+    /// Everything the project screen shows → `Response::ProjectView`. Does not start a turn.
+    OpenProject { id: i64 },
+    /// Store `text` as a user message and hand it to the project's coordinator
+    /// (started on demand) → `Response::Ok`; the reply streams as `Event::Message`.
+    SendToCoordinator { project: i64, text: String },
+    /// Switch the project's coordinator harness; takes effect with the next message.
+    SetCoordinator { project: i64, harness: String },
+    /// A coordinator tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
+    Tool {
+        project: i64,
+        name: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// The project's threads, oldest first → `Response::Threads`.
+    ListThreads { project: i64 },
+    /// The project chat, oldest first → `Response::Messages`.
+    Messages { project: i64 },
+    /// Everything the thread screen shows → `Response::ThreadView`. `id` is the
+    /// thread's internal id (the TUI's handle; users see `number`).
+    OpenThread { id: i64 },
+    /// The user talks to a thread directly: stored in its transcript and run as its
+    /// next turn (queued behind a running one) → `Response::Ok`.
+    SendToThread { thread: i64, text: String },
+    /// bring thread `id`'s changes into the project folder
+    ApplyThread { id: i64 },
+    /// what happens to the project's threads' changes when they are done
+    SetFinishPolicy { project: i64, policy: crate::config::FinishPolicy },
+    /// whether the project's threads ask before acting
+    SetPermissionPolicy { project: i64, policy: crate::config::PermissionPolicy },
+    /// the user's answer to thread `thread`'s waiting permission request
+    AnswerPermission { thread: i64, allow: bool },
+    /// "+ New thread": start a thread without the coordinator → `Response::Ok`.
+    /// The title is made from the task when empty.
+    StartThread {
+        project: i64,
+        harness: String,
+        task: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+}
+
+/// One-line replies that carry data. Errors are `{"error": "..."}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    Ok,
+    Project(ProjectSummary),
+    Projects(Vec<ProjectSummary>),
+    ProjectView(ProjectView),
+    Threads(Vec<crate::store::Thread>),
+    Messages(Vec<MessageView>),
+    ToolResult(Value),
+    ThreadView(ThreadView),
+    /// what an action did, in plain words
+    Note(String),
+}
+
+/// The thread screen's initial state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadView {
+    pub thread: crate::store::Thread,
+    pub project_name: String,
+    /// display name of the thread's harness
+    pub harness_name: String,
+    /// its "#rrggbb" color from config
+    #[serde(default)]
+    pub harness_color: String,
+    /// the thread's own transcript, oldest first
+    pub messages: Vec<MessageView>,
+    /// the tool call running right now, if any ("Running tests…")
+    pub activity: Option<String>,
+}
+
+/// The project screen's initial state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectView {
+    pub project: ProjectSummary,
+    /// harness id of the current coordinator
+    pub coordinator: String,
+    /// harnesses that can coordinate (the header dropdown)
+    pub coordinators: Vec<HarnessChoice>,
+    /// oldest first
+    pub messages: Vec<MessageView>,
+    /// a coordinator turn is running or queued
+    pub busy: bool,
+    /// the project's threads, oldest first (the cards)
+    #[serde(default)]
+    pub threads: Vec<crate::store::Thread>,
+    /// every configured harness that is installed ("+ New thread")
+    #[serde(default)]
+    pub harnesses: Vec<HarnessChoice>,
+    /// every configured harness, installed or not (names on cards and headers)
+    #[serde(default)]
+    pub names: Vec<HarnessChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessChoice {
+    pub id: String,
+    pub name: String,
+    /// "#rrggbb" from config: the harness's color on cards and thread screens
+    #[serde(default)]
+    pub color: String,
+    /// its command is installed (the coordinator dropdown greys out the rest)
+    #[serde(default = "yes")]
+    pub available: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One chat message. Streaming coordinator replies are re-sent with the same `id`
+/// and the body so far.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageView {
+    pub id: i64,
+    pub project_id: i64,
+    pub role: Role,
+    pub thread_id: Option<i64>,
+    pub body: String,
+    /// unix seconds
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub id: i64,
+    pub name: String,
+    pub folder: PathBuf,
+    /// threads currently working
+    pub working: u32,
+    /// threads waiting for the user
+    pub needs_you: u32,
+    /// thread results that came in since the user last opened the project
+    #[serde(default)]
+    pub new_results: u32,
+    /// unix seconds
+    pub last_active_at: i64,
+    /// what happens to a thread's changes when it is done
+    #[serde(default = "manual")]
+    pub finish_policy: crate::config::FinishPolicy,
+}
+
+fn manual() -> crate::config::FinishPolicy {
+    crate::config::FinishPolicy::Manual
+}
+
+/// Typed request/response round trip; a daemon `{"error"}` becomes an `Err`.
+pub fn call(req: &Request) -> Result<Response> {
+    let v = request_sync(req)?;
+    if let Some(e) = v.get("error") {
+        bail!("{}", e.as_str().unwrap_or("daemon error"));
+    }
+    Ok(serde_json::from_value(v)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    AgentText { text: String },
+    AgentThought { text: String },
+    ToolCall { title: String, status: String },
+    FileEdit { path: PathBuf, added: u32, removed: u32 },
+    Permission { id: String, title: String },
+    TurnEnded { stop_reason: String },
+    Exited { error: Option<String> },
+    Error { message: String },
+    /// A project chat message was added or grew (streaming).
+    Message(MessageView),
+    /// The project's coordinator started (true) or finished all queued turns (false).
+    CoordinatorBusy { project: i64, busy: bool },
+    /// A thread was created or changed (status, session, error).
+    Thread(crate::store::Thread),
+    /// The coordinator renamed the project.
+    ProjectRenamed { project: i64, name: String },
+    /// A line of a thread's own transcript was added or grew (streaming text, file
+    /// edits, finished tool calls). Same `id` = same message, body so far.
+    ThreadMessage(MessageView),
+    /// The tool call a thread is running now (`None`: nothing running).
+    ThreadActivity { project: i64, thread: i64, line: Option<String> },
+}
+
+impl Event {
+    /// Last event of a `chat` stream. (`Error` is followed by `TurnEnded`.)
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Event::TurnEnded { .. } | Event::Exited { .. })
+    }
+
+    /// The project this event belongs to (`None` for `ctl chat` events).
+    pub fn project(&self) -> Option<i64> {
+        match self {
+            Event::Message(m) => Some(m.project_id),
+            Event::CoordinatorBusy { project, .. } => Some(*project),
+            Event::Thread(t) => Some(t.project_id),
+            Event::ProjectRenamed { project, .. } => Some(*project),
+            Event::ThreadMessage(m) => Some(m.project_id),
+            Event::ThreadActivity { project, .. } => Some(*project),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::acp::AgentEvent> for Event {
+    fn from(e: crate::acp::AgentEvent) -> Self {
+        use crate::acp::AgentEvent as A;
+        match e {
+            A::Text(text) => Event::AgentText { text },
+            A::Thought(text) => Event::AgentThought { text },
+            A::ToolCall { title, status } => Event::ToolCall { title, status },
+            A::FileEdit { path, added, removed } => Event::FileEdit { path, added, removed },
+            A::Permission { id, title } => Event::Permission { id, title },
+            A::Error(message) => Event::Error { message },
+            A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason },
+            A::Exited { error } => Event::Exited { error },
+        }
+    }
+}
+
+/// Blocking client helper used by `swarm ctl`.
+pub fn request_sync(req: &Request) -> Result<Value> {
+    use std::io::{BufRead, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(crate::paths::socket()).context("connect")?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    writeln!(s, "{}", serde_json::to_string(req)?)?;
+    let mut line = String::new();
+    std::io::BufReader::new(s).read_line(&mut line)?;
+    if line.is_empty() {
+        bail!("daemon closed the connection");
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Blocking streaming client: calls `on_line` for every response line until it returns
+/// false or the daemon closes the connection. No read timeout: the daemon bounds turns.
+pub fn request_stream(req: &Request, mut on_line: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(crate::paths::socket()).context("connect")?;
+    writeln!(s, "{}", serde_json::to_string(req)?)?;
+    for line in std::io::BufReader::new(s).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !on_line(serde_json::from_str(&line)?)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,153 @@
+//! `swarm mcp-shim --project <id>`: a stdio MCP server the coordinator's harness
+//! spawns (ACP `session/new` mcpServers). Every tool call is relayed to the daemon
+//! over its Unix socket as `Request::Tool` and the daemon's JSON answer is returned.
+use crate::ipc::Request;
+use anyhow::{bail, Context, Result};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{tool, tool_router, ServiceExt};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Clone)]
+struct Shim {
+    project: i64,
+    socket: PathBuf,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct StartThread {
+    /// 2-5 words naming the subject, e.g. "Count README words"
+    title: String,
+    /// agent id: claude, codex, copilot, agy or opencode (see your instructions)
+    harness: String,
+    /// complete, self-contained instructions for the thread
+    task: String,
+    /// optional model id for that agent; omit to use its default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// true for threads that only read and report (research, questions): they work in the
+    /// project folder itself. Omit for anything that may change files: those get their own
+    /// copy, and the user applies the changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readonly: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct MessageThread {
+    /// the thread number (#N)
+    thread_id: i64,
+    /// what to tell or ask the thread
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct ThreadRef {
+    /// the thread number (#N)
+    thread_id: i64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Memory {
+    /// the full new project memory (replaces the old one); a few short lines
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Rename {
+    /// a short human name, 2-4 words
+    name: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct NeedsYou {
+    /// the thread number (#N)
+    thread_id: i64,
+    /// the question the user has to answer
+    question: String,
+}
+
+impl Shim {
+    async fn call(&self, name: &str, args: Value) -> Result<String, String> {
+        self.relay(name, args).await.map_err(|e| format!("{e:#}"))
+    }
+
+    async fn relay(&self, name: &str, args: Value) -> Result<String> {
+        let req = Request::Tool { project: self.project, name: name.to_string(), args };
+        let mut s = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .with_context(|| format!("connecting to swarm at {}", self.socket.display()))?;
+        let mut line = serde_json::to_string(&req)?;
+        line.push('\n');
+        s.write_all(line.as_bytes()).await?;
+        let mut reply = String::new();
+        BufReader::new(s).read_line(&mut reply).await?;
+        let v: Value = serde_json::from_str(&reply).context("bad reply from swarm")?;
+        if let Some(e) = v.get("error") {
+            bail!("{}", e.as_str().unwrap_or("swarm error"));
+        }
+        Ok(v.get("tool_result").cloned().unwrap_or(Value::Null).to_string())
+    }
+}
+
+fn to_value<T: Serialize>(t: &T) -> Value {
+    serde_json::to_value(t).unwrap_or(Value::Null)
+}
+
+#[tool_router(server_handler)]
+impl Shim {
+    #[tool(description = "Start a new thread (a background AI agent) on a new subject. Returns {thread_id}. \
+                          Its report comes back to you as a message when it finishes; do not wait or poll.")]
+    async fn start_thread(&self, Parameters(a): Parameters<StartThread>) -> Result<String, String> {
+        self.call("start_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Send more work or a question to an existing thread. Returns {queued}: true when \
+                          it waits behind the thread's current work.")]
+    async fn message_thread(&self, Parameters(a): Parameters<MessageThread>) -> Result<String, String> {
+        self.call("message_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "List this project's threads: [{id, title, harness, status}].")]
+    async fn list_threads(&self) -> Result<String, String> {
+        self.call("list_threads", Value::Object(Default::default())).await
+    }
+
+    #[tool(description = "A thread's status and last report: {status, last_report, ...}.")]
+    async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.call("read_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Stop a thread: cancels its work and drops messages waiting for it.")]
+    async fn stop_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.call("stop_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Replace the project memory with the given text (keep it short). It is part of your \
+                          instructions in later sessions.")]
+    async fn update_memory(&self, Parameters(a): Parameters<Memory>) -> Result<String, String> {
+        self.call("update_memory", to_value(&a)).await
+    }
+
+    #[tool(description = "Rename the project (a short human name, 2-4 words).")]
+    async fn rename_project(&self, Parameters(a): Parameters<Rename>) -> Result<String, String> {
+        self.call("rename_project", to_value(&a)).await
+    }
+
+    #[tool(description = "Mark a thread as waiting for the user and post the question in the project chat.")]
+    async fn mark_needs_you(&self, Parameters(a): Parameters<NeedsYou>) -> Result<String, String> {
+        self.call("mark_needs_you", to_value(&a)).await
+    }
+}
+
+pub fn run(project: i64, socket: Option<PathBuf>) -> Result<()> {
+    let shim = Shim { project, socket: socket.unwrap_or_else(crate::paths::socket) };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async move {
+        let svc = shim.serve(rmcp::transport::stdio()).await?;
+        svc.waiting().await?;
+        Ok(())
+    })
+}

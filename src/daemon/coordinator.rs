@@ -1,0 +1,743 @@
+//! A project's coordinator: one long-lived ACP session per project, cwd = the project
+//! folder. It chats and answers small questions itself; real work goes to threads
+//! through its tools (`swarm mcp-shim`, see `tools.rs`). Its permission requests are
+//! answered by `Permissions::Coordinator`: swarm's tools and read-only tools pass,
+//! edits and commands are rejected.
+//!
+//! Turns for one project run one at a time, in order. Messages are stored as they
+//! stream (the body is rewritten every ~150 ms, then once more when the turn ends) and
+//! pushed to subscribers as `Event::Message`. Thread reports that arrive while a turn
+//! runs are batched into one report turn that runs when it ends.
+use super::State;
+use crate::acp::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
+use crate::config::Config;
+use crate::ipc::{Event, HarnessChoice, MessageView};
+use crate::store::{Project, Role, Store, Thread};
+use anyhow::{anyhow, bail, Result};
+use rusqlite::params;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+/// How many earlier messages seed a new coordinator session.
+const TRANSCRIPT_MESSAGES: usize = 12;
+/// Each seeded message is cut to this many characters.
+const TRANSCRIPT_CHARS: usize = 400;
+/// Streaming text is written to the store / pushed to the TUI at most this often.
+const FLUSH_EVERY: Duration = Duration::from_millis(150);
+/// A coordinator nobody talked to for this long is stopped (resumed on the next message).
+pub const IDLE_STOP: Duration = Duration::from_secs(15 * 60);
+
+/// What a new coordinator session needs to know besides the project row.
+pub struct PromptContext<'a> {
+    pub threads: &'a [Thread],
+    /// the project memory (`update_memory`), if any
+    pub memory: Option<&'a str>,
+    /// the name is still the provisional slug: ask for `rename_project`
+    pub provisional_name: bool,
+}
+
+/// The instructions a new coordinator session starts with.
+pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> String {
+    let harnesses: Vec<String> = cfg.harnesses.iter().map(|h| format!("{} ({})", h.id, h.name)).collect();
+    let thread_list = if ctx.threads.is_empty() {
+        "none yet".to_string()
+    } else {
+        ctx.threads
+            .iter()
+            .map(|t| format!("#{} \"{}\" on {}: {}", t.number, t.title, t.harness, t.status.label()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut p = format!(
+        "You are the coordinator of the swarm project \"{name}\". The project folder is {folder}: read files \
+         there by their absolute path when a small question needs it, and never change anything in it (your own \
+         working folder is a scratch space, not the project).\n\
+         \n\
+         How you work, like a project lead who delegates:\n\
+         - You may answer small things yourself: quick questions, estimates, status, clarifying what the user wants, \
+           reading a file to answer a question, or asking a thread something and relaying the answer.\n\
+         - You never do the real work yourself. Every real task goes to a thread (another AI agent working in the \
+           background): forward it to the thread already working on that subject with message_thread, or start a \
+           new thread with start_thread when the subject is new. One thread per subject: a request with two \
+           separate tasks gets two threads.\n\
+         - You never edit, create or delete project files and never run commands that change anything. Such \
+           permission requests are rejected.\n\
+         - Reply in one or two short lines when you hand something off (\"sent to #2 Offline mode\", \"started \
+           Mobile sync bug on Copilot\"). Do not wait for or poll a thread after starting it: its report comes \
+           back to you here as a message starting with \"Thread #N\".\n\
+         - When thread reports arrive, relay them in a few plain lines. A report never makes you start or message \
+           a thread on your own: if a thread finished while nobody is watching, summarize and stop; follow-up \
+           work waits until the user asks for it.\n\
+         - To answer a question about something a thread already did, use its report (read_thread) instead of \
+           starting a new thread.\n\
+         \n\
+         Your tools (swarm MCP server):\n\
+         - start_thread(title, harness, task, model?, readonly?): new thread. title = 2-5 words naming the \
+           subject; harness = one of the agent ids below; task = complete, self-contained instructions (the \
+           thread sees nothing else). readonly = true for threads that only read and report (research, \
+           questions); anything that may change files gets its own copy of the project, and the user \
+           applies its changes with the Apply button.\n\
+         - message_thread(thread_id, text): send more work or a question to an existing thread.\n\
+         - list_threads(), read_thread(thread_id): thread status and last report.\n\
+         - stop_thread(thread_id): stop a thread the user wants stopped.\n\
+         - mark_needs_you(thread_id, question): a thread is blocked on a decision only the user can make.\n\
+         - update_memory(text): replace the project memory with `text` (the full new memory, a few short lines). \
+           Use it when the user asks you to remember something, or for a durable fact about the project.\n\
+         - rename_project(name): give the project a short human name.\n\
+         \n\
+         Picking a thread's agent: when the message starts with a line like \"[user named harness: copilot]\", the \
+         user named that agent: use it for the work they tied it to. Explicit mentions like \"with codex\" or \
+         \"on copilot\" always win over the routing rules. Routing rules otherwise: {rules}\n\
+         Available agents (id (name)): {harnesses}.\n\
+         Threads in this project: {thread_list}.",
+        name = project.name,
+        folder = project.folder.display(),
+        rules = cfg.routing_rules,
+        harnesses = harnesses.join(", "),
+    );
+    if let Some(m) = ctx.memory.map(str::trim).filter(|m| !m.is_empty()) {
+        p.push_str("\n\nProject memory (saved with update_memory):\n");
+        p.push_str(m);
+    }
+    if ctx.provisional_name {
+        p.push_str(&format!(
+            "\n\n\"{}\" is only a provisional name. In this first reply, call rename_project with a short name \
+             (2-4 words) that says what the project is about.",
+            project.name
+        ));
+    }
+    p
+}
+
+/// `$XDG_DATA_HOME/swarm/projects/<id>/memory.md`
+pub fn memory_file(project: i64) -> std::path::PathBuf {
+    crate::paths::project_dir(&project.to_string()).join("memory.md")
+}
+
+pub fn read_memory(project: i64) -> Option<String> {
+    std::fs::read_to_string(memory_file(project)).ok()
+}
+
+/// Replace the project memory with `text`.
+pub fn write_memory(project: i64, text: &str) -> Result<()> {
+    let f = memory_file(project);
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut body = text.trim().to_string();
+    body.push('\n');
+    std::fs::write(&f, body)?;
+    Ok(())
+}
+
+/// `[user named harness: <id>]` lines for every configured harness whose id or name the
+/// user's message contains as a whole word (case-insensitive), in config order.
+pub fn harness_hints(text: &str, cfg: &Config) -> String {
+    let words: Vec<String> =
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let has = |name: &str| {
+        let n: Vec<String> =
+            name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        !n.is_empty() && words.windows(n.len()).any(|w| w == n.as_slice())
+    };
+    cfg.harnesses
+        .iter()
+        .filter(|h| has(&h.id) || has(&h.name))
+        .map(|h| format!("[user named harness: {}]\n", h.id))
+        .collect()
+}
+
+/// "<Name> isn't available: …" — shown as is in the chat.
+#[derive(Debug)]
+struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Harnesses the dropdown offers.
+pub fn choices(cfg: &Config) -> Vec<HarnessChoice> {
+    cfg.harnesses
+        .iter()
+        .filter(|h| h.coordinator)
+        .map(|h| HarnessChoice { id: h.id.clone(), name: h.name.clone(), color: h.color.clone(), available: h.command.first().is_some_and(|c| super::which(c)) })
+        .collect()
+}
+
+#[derive(Default)]
+struct Slot {
+    /// held for the whole of a turn: one turn at a time, FIFO
+    turn: tokio::sync::Mutex<()>,
+    agent: Mutex<Option<Arc<AgentHandle>>>,
+    /// turns running or waiting
+    queued: AtomicUsize,
+    last_used: Mutex<Option<Instant>>,
+    /// thread reports waiting for the next report turn: (chat message id, text)
+    reports: Mutex<Vec<(i64, String)>>,
+    /// a report turn is queued and has not started draining `reports` yet
+    report_turn_queued: AtomicBool,
+    /// the project's one turn worker: turns run strictly in the order they were queued
+    worker: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Turn>>>,
+}
+
+/// What a coordinator turn carries.
+enum Turn {
+    /// an already stored user message
+    User { message_id: i64, text: String },
+    /// every report waiting in `Slot::reports` when the turn starts
+    Reports,
+}
+
+#[derive(Default)]
+pub struct Coordinators {
+    slots: Mutex<HashMap<i64, Arc<Slot>>>,
+}
+
+impl Coordinators {
+    fn slot(&self, project: i64) -> Arc<Slot> {
+        self.slots.lock().unwrap().entry(project).or_default().clone()
+    }
+
+    pub fn busy(&self, project: i64) -> bool {
+        self.slots.lock().unwrap().get(&project).is_some_and(|s| s.queued.load(Ordering::SeqCst) > 0)
+    }
+
+    fn all(&self) -> Vec<Arc<Slot>> {
+        self.slots.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Stop coordinators idle for longer than `IDLE_STOP`.
+    pub async fn stop_idle(&self) {
+        for s in self.all() {
+            let idle = s.last_used.lock().unwrap().is_some_and(|t| t.elapsed() >= IDLE_STOP);
+            if !idle || s.queued.load(Ordering::SeqCst) > 0 {
+                continue;
+            }
+            let Ok(_turn) = s.turn.try_lock() else { continue };
+            let agent = s.agent.lock().unwrap().take();
+            if let Some(a) = agent {
+                a.shutdown().await;
+            }
+        }
+    }
+
+    /// Stop every coordinator agent (daemon exit).
+    pub async fn stop_all(&self) {
+        let agents: Vec<Arc<AgentHandle>> = self.all().iter().filter_map(|s| s.agent.lock().unwrap().take()).collect();
+        // in parallel: each shutdown may wait up to 2 s
+        let tasks: Vec<_> = agents.into_iter().map(|a| tokio::spawn(async move { a.shutdown().await })).collect();
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+}
+
+fn now() -> i64 {
+    super::projects::now()
+}
+
+pub fn insert_message(store: &Store, project: i64, role: Role, body: &str) -> Result<MessageView> {
+    insert_scoped(store, project, None, "chat", role, body)
+}
+
+/// `scope` is "chat" (the project chat; `thread` links a report to its thread) or
+/// "thread" (a thread's own transcript).
+fn insert_scoped(store: &Store, project: i64, thread: Option<i64>, scope: &str, role: Role, body: &str) -> Result<MessageView> {
+    let t = now();
+    store.conn.execute(
+        "INSERT INTO messages(project_id, thread_id, role, body, created_at, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![project, thread, role.as_str(), body, t, scope],
+    )?;
+    let id = store.conn.last_insert_rowid();
+    store.conn.execute("UPDATE projects SET last_active_at = ?1 WHERE id = ?2", params![t, project])?;
+    Ok(MessageView { id, project_id: project, role, thread_id: thread, body: body.to_string(), created_at: t })
+}
+
+/// Store a message in the project chat and push it.
+pub fn post(st: &State, project: i64, thread: Option<i64>, role: Role, body: &str) -> Option<MessageView> {
+    let r = insert_scoped(&st.db(), project, thread, "chat", role, body);
+    match r {
+        Ok(m) => {
+            publish(st, Event::Message(m.clone()));
+            Some(m)
+        }
+        Err(e) => {
+            eprintln!("swarm: storing a chat message for project {project}: {e:#}");
+            None
+        }
+    }
+}
+
+/// Store a line of a thread's own transcript (not shown in the project chat) and push
+/// it as `Event::ThreadMessage`.
+pub fn store_thread_message(st: &State, project: i64, thread: i64, role: Role, body: &str) -> Option<MessageView> {
+    match insert_scoped(&st.db(), project, Some(thread), "thread", role, body) {
+        Ok(m) => {
+            publish(st, Event::ThreadMessage(m.clone()));
+            Some(m)
+        }
+        Err(e) => {
+            eprintln!("swarm: storing a message of thread {thread}: {e:#}");
+            None
+        }
+    }
+}
+
+/// Rewrite a thread transcript message that is still streaming and push it again.
+pub fn update_thread_message(st: &State, id: i64, body: &str) {
+    let r = {
+        let db = st.db();
+        db.conn.execute("UPDATE messages SET body = ?1 WHERE id = ?2", params![body, id]).map_err(anyhow::Error::from).and_then(
+            |_| {
+                Ok(db.conn.query_row(
+                    "SELECT id, project_id, role, thread_id, body, created_at FROM messages WHERE id = ?1",
+                    [id],
+                    row_to_view,
+                )?)
+            },
+        )
+    };
+    match r {
+        Ok(m) => publish(st, Event::ThreadMessage(m)),
+        Err(e) => eprintln!("swarm: updating thread message {id}: {e:#}"),
+    }
+}
+
+/// A thread's own transcript, oldest first.
+pub fn thread_messages(store: &Store, thread: i64) -> Result<Vec<MessageView>> {
+    let mut st = store.conn.prepare(
+        "SELECT id, project_id, role, thread_id, body, created_at FROM messages
+         WHERE thread_id = ?1 AND scope = 'thread' ORDER BY id",
+    )?;
+    let rows = st.query_map([thread], row_to_view)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn row_to_view(r: &rusqlite::Row) -> rusqlite::Result<MessageView> {
+    let role: String = r.get(2)?;
+    Ok(MessageView {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        role: Role::parse(&role).unwrap_or(Role::System),
+        thread_id: r.get(3)?,
+        body: r.get(4)?,
+        created_at: r.get(5)?,
+    })
+}
+
+/// The project's chat, oldest first (thread reports included, thread transcripts not).
+pub fn messages(store: &Store, project: i64) -> Result<Vec<MessageView>> {
+    let mut st = store.conn.prepare(
+        "SELECT id, project_id, role, thread_id, body, created_at FROM messages
+         WHERE project_id = ?1 AND scope = 'chat' ORDER BY id",
+    )?;
+    let rows = st.query_map([project], row_to_view)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Last messages before `before` as a short plain-text transcript ("" when none).
+fn transcript(store: &Store, project: i64, before: i64) -> Result<String> {
+    let mut st = store.conn.prepare(
+        "SELECT id, project_id, role, thread_id, body, created_at FROM messages
+         WHERE project_id = ?1 AND scope = 'chat' AND id < ?2 ORDER BY id DESC LIMIT ?3",
+    )?;
+    let mut rows: Vec<MessageView> =
+        st.query_map(params![project, before, TRANSCRIPT_MESSAGES as i64], row_to_view)?.collect::<rusqlite::Result<_>>()?;
+    rows.reverse();
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|m| {
+            let who = match m.role {
+                Role::User => "User",
+                Role::Coordinator => "Coordinator",
+                Role::Thread => "Thread",
+                Role::System => "Note",
+            };
+            let mut body: String = m.body.chars().take(TRANSCRIPT_CHARS).collect();
+            if m.body.chars().count() > TRANSCRIPT_CHARS {
+                body.push('…');
+            }
+            format!("{who}: {}", body.replace('\n', " "))
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn publish(st: &State, ev: Event) {
+    let _ = st.bus.send(ev);
+}
+
+/// Store a system line in the chat and push it.
+fn note(st: &State, project: i64, text: &str) {
+    post(st, project, None, Role::System, text);
+}
+
+/// Store the user's message, then hand it to the coordinator in the background.
+pub fn send(st: &Arc<State>, project: i64, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the message is empty");
+    }
+    let m = {
+        let db = st.db();
+        db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        insert_message(&db, project, Role::User, text)?
+    };
+    let id = m.id;
+    publish(st, Event::Message(m));
+    start_turn(st, project, id, text.to_string());
+    Ok(())
+}
+
+/// Hand an already stored user message (`message_id`) to the coordinator.
+pub fn start_turn(st: &Arc<State>, project: i64, message_id: i64, text: String) {
+    queue_turn(st, project, Turn::User { message_id, text });
+}
+
+/// A thread report (already in the chat as message `message_id`) for the coordinator.
+/// Reports arriving while a turn runs go together in one turn after it.
+pub fn deliver_report(st: &Arc<State>, project: i64, message_id: i64, text: String) {
+    let slot = st.coordinators.slot(project);
+    slot.reports.lock().unwrap().push((message_id, text));
+    if !slot.report_turn_queued.swap(true, Ordering::SeqCst) {
+        queue_turn(st, project, Turn::Reports);
+    }
+}
+
+fn queue_turn(st: &Arc<State>, project: i64, turn: Turn) {
+    let slot = st.coordinators.slot(project);
+    if slot.queued.fetch_add(1, Ordering::SeqCst) == 0 {
+        publish(st, Event::CoordinatorBusy { project, busy: true });
+    }
+    let mut worker = slot.worker.lock().unwrap();
+    let tx = worker.get_or_insert_with(|| {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(run_worker(st.clone(), slot.clone(), project, rx));
+        tx
+    });
+    if tx.send(turn).is_err() {
+        // the worker is gone (it never exits on its own); undo the count
+        slot.queued.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Run a project's coordinator turns one at a time, in queue order.
+async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio::sync::mpsc::UnboundedReceiver<Turn>) {
+    while let Some(turn) = rx.recv().await {
+        {
+            let _turn = slot.turn.lock().await;
+            let job = match turn {
+                Turn::User { message_id, text } => Some((message_id, text, false)),
+                Turn::Reports => {
+                    slot.report_turn_queued.store(false, Ordering::SeqCst);
+                    let reports = std::mem::take(&mut *slot.reports.lock().unwrap());
+                    let first = reports.first().map(|(id, _)| *id);
+                    first.map(|first| {
+                        let bodies: Vec<String> = reports.into_iter().map(|(_, t)| t).collect();
+                        (first, bodies.join("\n\n"), true)
+                    })
+                }
+            };
+            if let Some((message_id, text, reports)) = job {
+                if let Err(e) = run_turn(&st, &slot, project, message_id, text, reports).await {
+                    // a missing harness is said plainly, not as an internal problem
+                    let text = match e.downcast_ref::<Unavailable>() {
+                        Some(u) => u.0.clone(),
+                        None => format!("The coordinator ran into a problem: {e:#}"),
+                    };
+                    note(&st, project, &text);
+                }
+            }
+            *slot.last_used.lock().unwrap() = Some(Instant::now());
+        }
+        if slot.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
+            publish(&st, Event::CoordinatorBusy { project, busy: false });
+        }
+    }
+}
+
+/// Switch the coordinator harness; the next message starts a session on it.
+pub fn set_coordinator(st: &State, project: i64, harness: &str) -> Result<()> {
+    let Some(def) = st.config.harness(harness).filter(|h| h.coordinator) else {
+        bail!("{harness} can't be a coordinator");
+    };
+    let name = def.name.clone();
+    {
+        let db = st.db();
+        let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        if p.coordinator == harness {
+            return Ok(());
+        }
+        db.conn.execute(
+            "UPDATE projects SET coordinator = ?1, acp_session_id = NULL WHERE id = ?2",
+            params![harness, project],
+        )?;
+    }
+    note(st, project, &format!("Coordinator is now {name}. It takes over from your next message."));
+    Ok(())
+}
+
+/// The streaming coordinator reply: inserted on the first text, rewritten as it grows.
+struct Reply {
+    project: i64,
+    id: Option<i64>,
+    body: String,
+    flushed: Option<Instant>,
+    dirty: bool,
+}
+
+impl Reply {
+    fn push(&mut self, st: &State, text: &str) {
+        self.body.push_str(text);
+        self.dirty = true;
+        if self.flushed.is_none_or(|t| t.elapsed() >= FLUSH_EVERY) {
+            self.flush(st);
+        }
+    }
+
+    fn flush(&mut self, st: &State) {
+        if !self.dirty || self.body.trim().is_empty() {
+            return;
+        }
+        self.dirty = false;
+        self.flushed = Some(Instant::now());
+        let r = {
+            let db = st.db();
+            match self.id {
+                None => insert_message(&db, self.project, Role::Coordinator, &self.body).inspect(|m| self.id = Some(m.id)),
+                Some(id) => db
+                    .conn
+                    .execute(
+                        "UPDATE messages SET body = ?1 WHERE id = ?2",
+                        params![self.body, id],
+                    )
+                    .map_err(Into::into)
+                    .and_then(|_| {
+                        Ok(db.conn.query_row(
+                            "SELECT id, project_id, role, thread_id, body, created_at FROM messages WHERE id = ?1",
+                            [id],
+                            row_to_view,
+                        )?)
+                    }),
+            }
+        };
+        match r {
+            Ok(m) => publish(st, Event::Message(m)),
+            Err(e) => eprintln!("swarm: storing the coordinator reply: {e:#}"),
+        }
+    }
+}
+
+/// `swarm mcp-shim --project <id> --socket <path>`: the coordinator's tools.
+fn shim_spec(project: i64) -> Result<McpServerSpec> {
+    let exe = std::env::current_exe()?;
+    Ok(McpServerSpec {
+        name: "swarm".into(),
+        command: vec![
+            exe.to_string_lossy().into_owned(),
+            "mcp-shim".into(),
+            "--project".into(),
+            project.to_string(),
+            "--socket".into(),
+            crate::paths::socket().to_string_lossy().into_owned(),
+        ],
+        env: vec![],
+    })
+}
+
+/// The project's live agent, started (and its session resumed or created) when needed.
+/// Returns it and whether the session is new (needs the instructions).
+async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<AgentHandle>, bool)> {
+    let current = slot.agent.lock().unwrap().clone();
+    if let Some(a) = current {
+        if !a.has_exited() && a.harness().id == project.coordinator {
+            return Ok((a, false));
+        }
+        slot.agent.lock().unwrap().take();
+        a.shutdown().await;
+    }
+    let def = st
+        .config
+        .harness(&project.coordinator)
+        .ok_or_else(|| anyhow!("unknown coordinator harness `{}`", project.coordinator))?;
+    let cmd = def.command.first().cloned().unwrap_or_default();
+    if !super::which(&cmd) {
+        bail!(Unavailable(format!(
+            "{} isn't available: command not found ({cmd}). Install it, or pick another coordinator from the menu at the top.",
+            def.name
+        )));
+    }
+    // (no read-only session mode: codex's cancels MCP tool calls, so the coordinator
+    // couldn't start threads; its own working folder keeps the project safe instead)
+    let opts = AgentOptions::from_settings(&st.config.acp, Permissions::Coordinator);
+    // the coordinator runs in a folder of its own, not in the project: some agents (codex)
+    // write inside their working folder without asking. It reads the project by absolute path.
+    let home = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
+    std::fs::create_dir_all(&home)?;
+    let agent = AgentHandle::spawn_with(def, &home, vec![shim_spec(project.id)?], opts).await?;
+    let mut fresh = true;
+    if let Some(sid) = project.acp_session_id.clone().filter(|_| agent.supports_load()) {
+        match agent.load_session(sid.clone()).await {
+            Ok(()) => fresh = false,
+            Err(e) => eprintln!("swarm: project {}: resuming coordinator session {sid} failed: {e:#}", project.id),
+        }
+    }
+    if fresh {
+        let sid = agent.new_session().await?;
+        st.db()
+            .conn
+            .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
+    }
+    let agent = Arc::new(agent);
+    *slot.agent.lock().unwrap() = Some(agent.clone());
+    Ok((agent, fresh))
+}
+
+/// The project still carries the slug made from its first message.
+fn has_provisional_name(store: &Store, project: &Project) -> bool {
+    let first: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT body FROM messages WHERE project_id = ?1 AND role = 'user' ORDER BY id LIMIT 1",
+            [project.id],
+            |r| r.get(0),
+        )
+        .ok();
+    first.is_some_and(|f| super::projects::provisional_name(&f) == project.name)
+}
+
+/// `message_id`: the user message, or the first report of a report turn (the
+/// transcript of a new session stops before it).
+async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, text: String, reports: bool) -> Result<()> {
+    let (project, threads, provisional) = {
+        let db = st.db();
+        let p = db.project(project_id)?;
+        let prov = has_provisional_name(&db, &p);
+        (p, db.threads(project_id)?, prov)
+    };
+    let (agent, fresh) = agent_for(st, slot, &project).await?;
+    let body = if reports {
+        let away = if st.watchers.load(Ordering::SeqCst) == 0 {
+            " Right now the user is away (swarm is closed): the user is away, so write a short summary they will \
+             read when they come back, and start or message nothing."
+        } else {
+            ""
+        };
+        format!(
+            "[thread reports]\n{text}\n\n(Relay this to the user in a few plain lines. Do not start or message \
+             threads because of a report.{away})"
+        )
+    } else {
+        format!("{}{text}", harness_hints(&text, &st.config))
+    };
+    let prompt = if fresh {
+        let history = transcript(&st.db(), project_id, message_id)?;
+        let memory = read_memory(project_id);
+        let ctx = PromptContext { threads: &threads, memory: memory.as_deref(), provisional_name: provisional };
+        let mut p = system_prompt(&project, &st.config, &ctx);
+        if !history.is_empty() {
+            p.push_str("\n\nConversation so far (oldest first):\n");
+            p.push_str(&history);
+        }
+        p.push_str(if reports { "\n\nNew thread reports:\n" } else { "\n\nThe user says:\n" });
+        p.push_str(&body);
+        p
+    } else {
+        body
+    };
+
+    let mut rx = agent.events();
+    let mut reply = Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false };
+    let mut problems: Vec<String> = Vec::new();
+    let mut exited = false;
+    let turn = agent.prompt(prompt);
+    tokio::pin!(turn);
+    let mut turn_result: Option<Result<()>> = None;
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(AgentEvent::Text(t)) => reply.push(st, &t),
+                Ok(AgentEvent::Error(e)) => problems.push(e),
+                Ok(AgentEvent::TurnEnded { .. }) => break,
+                Ok(AgentEvent::Exited { error }) => {
+                    exited = true;
+                    problems.extend(error);
+                    break;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
+            // the turn finished but no terminal event arrived (agent died mid-turn)
+            _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+        }
+    }
+    reply.flush(st);
+    if let Some(Err(e)) = turn_result {
+        let e = format!("{e:#}");
+        if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
+            problems.push(e);
+        }
+    }
+    if exited || agent.has_exited() {
+        // the next message starts it again (resuming the session where possible)
+        slot.agent.lock().unwrap().take();
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_has_rules() {
+        let cfg = Config::load_from(std::path::Path::new("/nonexistent")).unwrap();
+        let p = Project {
+            id: 1,
+            name: "demo".into(),
+            folder: "/tmp/demo".into(),
+            coordinator: "claude".into(),
+            acp_session_id: None,
+        };
+        let ctx = PromptContext { threads: &[], memory: Some("this repo is a demo"), provisional_name: true };
+        let s = system_prompt(&p, &cfg, &ctx);
+        assert!(s.contains("never do the real work yourself"));
+        assert!(s.contains("forward it to the thread already working on that subject"));
+        assert!(s.contains("start_thread when the subject is new"));
+        assert!(s.contains("never makes you start or message a thread on your own"));
+        assert!(s.contains("this repo is a demo"));
+        assert!(s.contains("call rename_project"));
+        for t in crate::acp::SWARM_TOOLS {
+            assert!(s.contains(t), "prompt lacks {t}");
+        }
+        assert!(s.contains("never edit"));
+        assert!(s.contains(&cfg.routing_rules));
+        assert!(s.contains("Explicit mentions"));
+        assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
+        let ctx = PromptContext { threads: &[], memory: None, provisional_name: false };
+        assert!(!system_prompt(&p, &cfg, &ctx).contains("rename_project with"));
+    }
+
+    #[test]
+    fn hints() {
+        let cfg = Config::load_from(std::path::Path::new("/nonexistent")).unwrap();
+        assert_eq!(
+            harness_hints("Do two things: with copilot, count; with CLAUDE, suggest.", &cfg),
+            "[user named harness: claude]\n[user named harness: copilot]\n"
+        );
+        assert_eq!(harness_hints("ask antigravity", &cfg), "[user named harness: agy]\n");
+        assert_eq!(harness_hints("the codexes and claudette", &cfg), "");
+    }
+}

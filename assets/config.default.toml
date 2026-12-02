@@ -1,0 +1,49 @@
+# swarm default configuration. User overrides live in $XDG_CONFIG_HOME/swarm/config.toml
+# (harness entries merge by id; other keys override).
+
+routing_rules = "heavy coding → codex; cheap lookups and log reading → copilot; planning and writing → claude; docs and research → agy"
+
+[defaults]
+coordinator = "claude"
+finish_policy = "manual"        # manual | merge-request | { kind = "local-check", command = "..." }
+permission_policy = "auto"      # auto | ask
+ci_fix_attempts = 2
+
+[acp]
+turn_idle_timeout_secs = 300   # a turn with no agent activity this long ends with an error
+startup_timeout_secs = 60      # initialize / session/new / session/load
+
+[[harnesses]]
+id = "claude"
+name = "Claude"
+command = ["claude-code-acp"]
+color = "#d97757"
+coordinator = true
+
+[[harnesses]]
+id = "codex"
+name = "Codex"
+command = ["codex-acp"]
+color = "#10a37f"
+coordinator = true
+
+[[harnesses]]
+id = "copilot"
+name = "Copilot"
+command = ["copilot", "--acp"]
+color = "#8957e5"
+coordinator = true
+
+[[harnesses]]
+id = "agy"
+name = "Antigravity"
+command = ["agy", "acp"]
+color = "#4285f4"
+coordinator = true
+
+[[harnesses]]
+id = "opencode"
+name = "OpenCode"
+command = ["opencode", "acp"]
+color = "#e5c07b"
+coordinator = false  # reaches MCP tools only through its execute tool, which coordinators may not use

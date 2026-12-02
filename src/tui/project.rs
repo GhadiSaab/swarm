@@ -1,0 +1,773 @@
+//! Project screen: header ("← Projects", name, coordinator dropdown), the chat with
+//! the coordinator on the left, thread cards on the right ("THREADS", "+ New thread"),
+//! and the prompt box. Everything clickable is in `hits`, rebuilt every frame.
+use super::theme;
+use super::widgets::{self, barred, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ChatLog, Spans, TextInput};
+use std::collections::HashMap;
+use crate::ipc::{Event, HarnessChoice, MessageView, ProjectSummary, ProjectView};
+use crate::store::{Role, Thread, ThreadStatus};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Modifier;
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
+use ratatui::Frame;
+
+/// Shown at the top of every project chat (four short lines at most).
+pub const EXPLAINER: &str = "Tell the coordinator what you want. It answers small questions itself and \
+hands every real request to a thread: a new one, or the one already on that subject. \
+Threads report back here; open any thread to talk to it directly.";
+
+/// Report lines shown under "✔ Thread … finished" (the rest is on the thread screen).
+const PREVIEW_LINES: usize = 3;
+/// Rows of one thread card (border included).
+const CARD_H: u16 = 5;
+/// Narrower than this, thread cards become a row of chips under the chat.
+const CARDS_MIN_WIDTH: u16 = 100;
+
+pub enum Action {
+    None,
+    Back,
+    Send(String),
+    SetCoordinator(String),
+    /// internal thread id
+    OpenThread(i64),
+    /// bring thread (internal id)'s changes into the project folder
+    Apply(i64),
+    NewThread { harness: String, task: String },
+}
+
+/// Mouse targets of the last frame.
+#[derive(Clone, PartialEq)]
+enum Hit {
+    Back,
+    Picker,
+    Coordinator(String),
+    Card(usize),
+    NewThread,
+    OpenThread(i64),
+    Apply(i64),
+    Harness(usize),
+    CloseForm,
+}
+
+/// "+ New thread": pick an AI, say what it should do.
+struct NewThreadForm {
+    harness: usize,
+    input: TextInput,
+}
+
+pub struct ProjectScreen {
+    pub id: i64,
+    summary: Option<ProjectSummary>,
+    coordinator: String,
+    coordinators: Vec<HarnessChoice>,
+    harnesses: Vec<HarnessChoice>,
+    names: Vec<HarnessChoice>,
+    messages: Vec<MessageView>,
+    threads: Vec<Thread>,
+    busy: bool,
+    loaded: bool,
+    input: TextInput,
+    log: ChatLog,
+    dropdown: bool,
+    form: Option<NewThreadForm>,
+    /// highlighted card (keyboard); `threads.len()` is "+ New thread"
+    selected: Option<usize>,
+    /// first card shown (when they don't all fit)
+    card_top: usize,
+    /// one-line problem report (pink), cleared on the next key
+    pub notice: Option<String>,
+    hits: Vec<(Rect, Hit)>,
+}
+
+impl ProjectScreen {
+    pub fn new(id: i64, summary: Option<ProjectSummary>) -> ProjectScreen {
+        ProjectScreen {
+            id,
+            summary,
+            coordinator: String::new(),
+            coordinators: Vec::new(),
+            harnesses: Vec::new(),
+            names: Vec::new(),
+            messages: Vec::new(),
+            threads: Vec::new(),
+            busy: false,
+            loaded: false,
+            input: TextInput::default(),
+            log: ChatLog::default(),
+            dropdown: false,
+            form: None,
+            selected: None,
+            card_top: 0,
+            notice: None,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Something on screen moves: the coordinator's spinner, a working thread's
+    /// spinner, a pulsing "Waiting for your answer".
+    pub fn animating(&self) -> bool {
+        self.busy || self.threads.iter().any(|t| t.status != ThreadStatus::Done)
+    }
+
+    pub fn name(&self) -> String {
+        self.summary.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+    }
+
+    /// The harness's color from config (cards).
+    pub fn harness_color(&self, id: &str) -> ratatui::style::Color {
+        let c = self.names.iter().chain(&self.harnesses).chain(&self.coordinators).find(|h| h.id == id).map(|h| h.color.as_str());
+        theme::hex(c.unwrap_or(""), theme::MUTE)
+    }
+
+    pub fn harness_name(&self, id: &str) -> String {
+        self.names
+            .iter()
+            .chain(&self.harnesses)
+            .chain(&self.coordinators)
+            .find(|h| h.id == id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// The snapshot from `OpenProject`, merged with anything streamed meanwhile.
+    pub fn loaded(&mut self, v: ProjectView) {
+        let streamed = std::mem::replace(&mut self.messages, v.messages);
+        for m in streamed {
+            self.upsert(m);
+        }
+        let streamed = std::mem::replace(&mut self.threads, v.threads);
+        for t in streamed {
+            self.upsert_thread(t);
+        }
+        self.summary = Some(v.project);
+        self.coordinator = v.coordinator;
+        self.coordinators = v.coordinators;
+        self.harnesses = v.harnesses;
+        self.names = v.names;
+        self.busy = v.busy;
+        self.loaded = true;
+    }
+
+    pub fn coordinator_set(&mut self, harness: String) {
+        self.coordinator = harness;
+    }
+
+    /// Highlight the card of thread `id` (coming back from its screen).
+    pub fn select_thread(&mut self, id: i64) {
+        self.selected = self.threads.iter().position(|t| t.id == id);
+    }
+
+    fn upsert(&mut self, m: MessageView) {
+        match self.messages.iter_mut().find(|x| x.id == m.id) {
+            // streamed bodies only grow: never go back to an older copy
+            Some(x) => {
+                if m.body.len() >= x.body.len() {
+                    *x = m;
+                }
+            }
+            None => {
+                let at = self.messages.partition_point(|x| x.id < m.id);
+                self.messages.insert(at, m);
+            }
+        }
+    }
+
+    fn upsert_thread(&mut self, t: Thread) {
+        match self.threads.iter_mut().find(|x| x.id == t.id) {
+            Some(x) => {
+                if t.updated_at >= x.updated_at {
+                    *x = t;
+                }
+            }
+            None => {
+                let at = self.threads.partition_point(|x| x.id < t.id);
+                if let Some(s) = self.selected.as_mut().filter(|s| **s >= at) {
+                    *s += 1;
+                }
+                self.threads.insert(at, t);
+            }
+        }
+    }
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            // only project-chat messages are published (thread reports included)
+            Event::Message(m) if m.project_id == self.id => self.upsert(m),
+            Event::Thread(t) if t.project_id == self.id => self.upsert_thread(t),
+            Event::ProjectRenamed { project, name } if project == self.id => {
+                if let Some(s) = self.summary.as_mut() {
+                    s.name = name;
+                }
+            }
+            Event::CoordinatorBusy { project, busy } if project == self.id => self.busy = busy,
+            _ => {}
+        }
+    }
+
+    pub fn on_paste(&mut self, s: &str) {
+        match self.form.as_mut() {
+            Some(f) => f.input.insert_str(s),
+            None => self.input.insert_str(s),
+        }
+    }
+
+    fn open_card(&mut self, i: usize) -> Action {
+        self.selected = Some(i);
+        match self.threads.get(i) {
+            Some(t) => Action::OpenThread(t.id),
+            None => {
+                self.open_form();
+                Action::None
+            }
+        }
+    }
+
+    fn open_form(&mut self) {
+        if self.harnesses.is_empty() {
+            self.notice = Some("no AI agent is installed here to run a thread".into());
+            return;
+        }
+        self.dropdown = false;
+        self.form = Some(NewThreadForm { harness: 0, input: TextInput::default() });
+    }
+
+    fn form_key(&mut self, k: KeyEvent) -> Action {
+        let n = self.harnesses.len().max(1);
+        let Some(f) = self.form.as_mut() else { return Action::None };
+        match k.code {
+            KeyCode::Esc => self.form = None,
+            KeyCode::Tab | KeyCode::Down => f.harness = (f.harness + 1) % n,
+            KeyCode::BackTab | KeyCode::Up => f.harness = (f.harness + n - 1) % n,
+            KeyCode::Enter => {
+                let task = f.input.text().trim().to_string();
+                if !task.is_empty() {
+                    let harness = self.harnesses[f.harness.min(n - 1)].id.clone();
+                    self.form = None;
+                    return Action::NewThread { harness, task };
+                }
+            }
+            _ => {
+                f.input.on_key(k);
+            }
+        }
+        Action::None
+    }
+
+    pub fn on_key(&mut self, k: KeyEvent) -> Action {
+        self.notice = None;
+        if self.form.is_some() {
+            return self.form_key(k);
+        }
+        if self.dropdown {
+            self.dropdown = false;
+            if k.code == KeyCode::Esc {
+                return Action::None;
+            }
+        }
+        let cards = self.threads.len() + 1; // + "New thread"
+        match k.code {
+            KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
+            KeyCode::Esc => return Action::Back,
+            KeyCode::Enter => {
+                let text = self.input.text();
+                if !text.trim().is_empty() {
+                    self.input.clear();
+                    self.log.follow();
+                    return Action::Send(text.trim().to_string());
+                }
+                if let Some(i) = self.selected {
+                    return self.open_card(i);
+                }
+            }
+            KeyCode::Down => self.selected = Some(self.selected.map_or(0, |i| (i + 1).min(cards - 1))),
+            KeyCode::Up => self.selected = Some(self.selected.map_or(cards - 1, |i| i.saturating_sub(1))),
+            KeyCode::PageUp => self.log.page_up(),
+            KeyCode::PageDown => self.log.page_down(),
+            _ => {
+                self.input.on_key(k);
+            }
+        }
+        Action::None
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) -> Action {
+        let pos = Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.notice = None;
+                let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
+                let was_open = self.dropdown;
+                self.dropdown = false;
+                if self.form.is_some() {
+                    match hit {
+                        Some(Hit::Harness(i)) => {
+                            if let Some(f) = self.form.as_mut() {
+                                f.harness = i;
+                            }
+                        }
+                        Some(Hit::CloseForm) => self.form = None,
+                        _ => {}
+                    }
+                    return Action::None;
+                }
+                match hit {
+                    Some(Hit::Coordinator(id)) if !self.coordinators.iter().any(|c| c.id == id && c.available) => {
+                        let name = self.harness_name(&id);
+                        self.notice = Some(format!("{name} isn't installed, so it can't be the coordinator yet."));
+                    }
+                    Some(Hit::Coordinator(id)) if id != self.coordinator => return Action::SetCoordinator(id),
+                    Some(Hit::Coordinator(_)) => {}
+                    _ if was_open => {}
+                    Some(Hit::Back) => return Action::Back,
+                    Some(Hit::Picker) => self.dropdown = !self.coordinators.is_empty(),
+                    Some(Hit::Card(i)) => return self.open_card(i),
+                    Some(Hit::NewThread) => {
+                        self.selected = Some(self.threads.len());
+                        self.open_form();
+                    }
+                    Some(Hit::OpenThread(id)) => {
+                        self.select_thread(id);
+                        return Action::OpenThread(id);
+                    }
+                    Some(Hit::Apply(id)) => return Action::Apply(id),
+                    _ => {}
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                // the wheel over the cards scrolls the cards
+                if self.hits.iter().any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread) && r.contains(pos)) {
+                    self.card_top = if up { self.card_top.saturating_sub(1) } else { self.card_top + 1 };
+                } else {
+                    self.log.wheel(up);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub fn thread_row(&self, id: i64) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+
+    fn thread(&self, id: Option<i64>) -> Option<&Thread> {
+        id.and_then(|id| self.threads.iter().find(|t| t.id == id))
+    }
+
+    /// The chat as rows, `w` columns wide.
+    fn chat_lines(&self, w: u16, tick: u64) -> Vec<ChatLine> {
+        let mut out: Vec<ChatLine> = Vec::new();
+        let text_w = w.saturating_sub(3).max(10);
+        // the explainer, like the mockup's empty state
+        let intro_w = text_w.min(76);
+        out.push(ChatLine::new(vec![("◉".into(), theme::bold(theme::GOLD))]));
+        for l in wrap(EXPLAINER, intro_w) {
+            out.push(ChatLine::new(vec![(l, theme::mute())]));
+        }
+        // only a thread's latest result offers Apply (it applies everything so far)
+        let mut latest: HashMap<i64, i64> = HashMap::new();
+        for m in self.messages.iter().filter(|m| m.role == Role::Thread) {
+            if let Some(t) = m.thread_id {
+                latest.insert(t, m.id);
+            }
+        }
+        for m in &self.messages {
+            out.push(ChatLine::blank());
+            if let Some(tid) = m.thread_id.filter(|_| self.thread_message(&mut out, m, text_w)) {
+                let bar = if m.role == Role::Thread { theme::fg(theme::BLUE) } else { theme::fg(theme::PINK) };
+                let mut buttons = ChatLine::new(vec![("▎ ".into(), bar)]);
+                let changes = self.thread(Some(tid)).filter(|t| t.finish.as_deref() != Some("applied")).and_then(|t| t.changes.clone());
+                if let Some(c) = changes.filter(|_| latest.get(&tid) == Some(&m.id)) {
+                    let files: Vec<String> = c.lines().filter_map(change_label).collect();
+                    let text = format!("Changed: {}", files.join(", "));
+                    for l in wrap(&text, text_w) {
+                        out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, theme::fg(theme::GREEN))]));
+                    }
+                    buttons = buttons.with_button("Apply", Btn::Apply(tid));
+                }
+                out.push(buttons.with_button("Open thread", Btn::Open(tid)));
+                continue;
+            }
+            let (label, bar) = match m.role {
+                Role::User => (Some(("You".to_string(), theme::bold(theme::FG))), theme::fg(theme::BORDER)),
+                Role::Coordinator => {
+                    (Some(("◉ Coordinator".to_string(), theme::bold(theme::GOLD))), theme::fg(theme::GOLD_DIM))
+                }
+                Role::Thread => (Some(("◆ Thread".to_string(), theme::bold(theme::BLUE))), theme::fg(theme::BLUE)),
+                Role::System => (None, theme::mute()),
+            };
+            if let Some(l) = label {
+                out.push(ChatLine::new(vec![("▎ ".into(), bar), l]));
+            }
+            let body_style = match m.role {
+                Role::System if m.body.starts_with("The coordinator ran into a problem") => theme::fg(theme::PINK),
+                Role::System => theme::mute().add_modifier(Modifier::ITALIC),
+                _ => theme::fg(theme::FG),
+            };
+            // the user's own words are shown as typed; agents' replies get markdown-lite
+            if matches!(m.role, Role::System | Role::User) {
+                barred(&mut out, m.body.trim_end(), text_w, bar, body_style);
+            } else {
+                widgets::barred_md(&mut out, m.body.trim_end(), text_w, bar, body_style);
+            }
+        }
+        if self.busy {
+            out.push(ChatLine::blank());
+            out.push(ChatLine::new(vec![
+                (widgets::spinner(tick).into(), theme::fg(theme::GOLD)),
+                (" coordinator is working…".into(), theme::mute()),
+            ]));
+        }
+        out
+    }
+
+    /// A thread result, question or failure in compact form (ruling J): the full
+    /// report lives on the thread screen. Returns false for other thread notes.
+    fn thread_message(&self, out: &mut Vec<ChatLine>, m: &MessageView, w: u16) -> bool {
+        let title = self.thread(m.thread_id).map(|t| t.title.clone()).unwrap_or_else(|| {
+            // `Thread #N "title" …`
+            m.body.split('"').nth(1).unwrap_or("thread").to_string()
+        });
+        match m.role {
+            Role::Thread => {
+                let bar = theme::fg(theme::BLUE);
+                let head = format!("✔ Thread \"{title}\" finished");
+                for l in wrap(&head, w) {
+                    out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, theme::bold(theme::BLUE))]));
+                }
+                let report = m.body.split_once('\n').map(|x| x.1).unwrap_or("").trim();
+                // the first lines, with markdown-lite like the rest of the chat
+                let mut rows: Vec<ChatLine> = Vec::new();
+                widgets::barred_md(&mut rows, report, w, bar, theme::fg(theme::FG));
+                rows.retain(|r| r.spans.iter().skip(1).any(|(t, _)| !t.trim().is_empty()));
+                let more = rows.len() > PREVIEW_LINES;
+                rows.truncate(PREVIEW_LINES);
+                if more {
+                    if let Some(last) = rows.last_mut() {
+                        last.spans.push((" …".into(), theme::mute()));
+                    }
+                }
+                out.extend(rows);
+                true
+            }
+            Role::System => {
+                let bar = theme::fg(theme::PINK);
+                let text = if let Some((_, q)) = m.body.split_once(" needs you: ") {
+                    format!("● {title} needs you: {q}")
+                } else if m.body.contains("\" stopped with a problem: ") {
+                    m.body.clone()
+                } else {
+                    return false;
+                };
+                barred(out, text.trim_end(), w, bar, theme::fg(theme::PINK));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn draw(&mut self, f: &mut Frame, tick: u64) {
+        let area = f.area();
+        let buf = f.buffer_mut();
+        buf.set_style(area, theme::base());
+        self.hits.clear();
+        if area.width < 24 || area.height < 8 {
+            put(buf, 1, 0, area.right(), &vec![("✧ swarm ✧", theme::bold(theme::GOLD))]);
+            return;
+        }
+        let right = area.right().saturating_sub(2);
+
+        // header: ← Projects   ✦ name   folder            coordinator: claude ▾
+        let x = put(buf, 2, 1, right, &vec![("← Projects", theme::fg(theme::GOLD))]);
+        self.hits.push((Rect::new(1, 1, x.saturating_sub(1), 1), Hit::Back));
+        let picker_text = format!("coordinator: {} ▾", if self.loaded { self.coordinator.as_str() } else { "…" });
+        let pw = width(&picker_text);
+        let px = right.saturating_sub(pw);
+        let name = self.summary.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "…".into());
+        let name_room = px.saturating_sub(x + 6);
+        let name = fit(&name, name_room);
+        let nx = put(buf, x + 3, 1, px.saturating_sub(2), &vec![("✦ ", theme::fg(theme::GOLD)), (name.as_str(), theme::bold(theme::GOLD))]);
+        if let Some(p) = &self.summary {
+            let folder = tilde(&p.folder);
+            if nx + 3 + width(&folder) + 2 < px {
+                put(buf, nx + 3, 1, px, &vec![(folder.as_str(), theme::mute())]);
+            }
+        }
+        put(buf, px, 1, right + 1, &vec![("coordinator: ", theme::mute()), (&picker_text["coordinator: ".len()..], theme::fg(theme::GOLD))]);
+        self.hits.push((Rect::new(px, 1, pw, 1), Hit::Picker));
+        buf.set_string(1, 2, "─".repeat(area.width.saturating_sub(2) as usize), theme::fg(theme::BORDER));
+
+        // columns: chat (left) and thread cards (right) when there's room
+        let y_keys = widgets::keys_row(area);
+        let box_y = y_keys.saturating_sub(4);
+        // below 100 columns the cards become one row of chips under the chat
+        let cards_w = if area.width >= CARDS_MIN_WIDTH { ((area.width - 4) * 9 / 25).clamp(24, 40) } else { 0 };
+        let left_w = area.width.saturating_sub(2 + if cards_w > 0 { cards_w + 2 } else { 0 });
+        let chips = cards_w == 0;
+
+        // bottom: prompt box, notice, keys
+        let chat_h = box_y.saturating_sub(5).saturating_sub(if chips { 1 } else { 0 });
+        let chat = Rect::new(2, 4, left_w.saturating_sub(2), chat_h);
+        let boxr = Rect::new(1, box_y, left_w, 3);
+        let focus = !self.dropdown && self.form.is_none();
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(if focus { theme::GOLD } else { theme::GOLD_DIM }))
+            .render(boxr, buf);
+        buf.set_string(boxr.x + 2, boxr.y + 1, "›", theme::fg(theme::GOLD));
+        self.input.draw(buf, boxr.x + 4, boxr.y + 1, boxr.width.saturating_sub(6), focus, "Message the coordinator…");
+        if let Some(n) = &self.notice {
+            let msg = fit(n, area.width.saturating_sub(4));
+            widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
+        }
+        if self.form.is_some() {
+            key_hints(buf, area, y_keys, &[("⏎", "start thread"), ("tab", "other AI"), ("esc", "cancel")]);
+        } else {
+            key_hints(buf, area, y_keys, &[("⏎", "send"), ("↑↓", "pick a thread"), ("esc", "back to projects")]);
+        }
+
+        let lines = self.chat_lines(chat.width, tick);
+        for (r, b) in self.log.draw(buf, chat, &lines) {
+            match b {
+                Btn::Open(id) => self.hits.push((r, Hit::OpenThread(id))),
+                Btn::Apply(id) => self.hits.push((r, Hit::Apply(id))),
+                Btn::Answer(_) => {}
+            }
+        }
+
+        if cards_w > 0 {
+            let col = Rect::new(area.width - 1 - cards_w, 4, cards_w, box_y + 3 - 4);
+            self.draw_cards(buf, col, tick);
+        } else if box_y > 5 {
+            self.draw_chips(buf, Rect::new(2, box_y - 1, left_w.saturating_sub(2), 1), tick);
+        }
+        if self.dropdown {
+            self.draw_menu(buf, area, px);
+        }
+        if self.form.is_some() {
+            self.draw_form(buf, area);
+        }
+    }
+
+    /// Narrow screens: each thread as a clickable chip ("⠋ Offline mode"), then "+ New".
+    fn draw_chips(&mut self, buf: &mut Buffer, row: Rect, tick: u64) {
+        let mut x = row.x;
+        let end = row.right();
+        let new_w = width(" + New ");
+        for i in 0..self.threads.len() {
+            let t = &self.threads[i];
+            let (glyph, color) = match t.status {
+                ThreadStatus::Working => (widgets::spinner(tick).to_string(), theme::GREEN),
+                ThreadStatus::Done => ("✔".to_string(), theme::BLUE),
+                ThreadStatus::NeedsYou => ("●".to_string(), theme::PINK),
+            };
+            let label = format!(" {glyph} {} ", t.title);
+            let w = width(&label);
+            if x + w + 1 + new_w > end {
+                put(buf, x, row.y, end, &vec![("…", theme::mute())]);
+                x += 2;
+                break;
+            }
+            let style = if self.selected == Some(i) { theme::fg(theme::GOLD).bg(theme::SELECT_BG) } else { theme::fg(color).bg(theme::SELECT_BG) };
+            put(buf, x, row.y, end, &vec![(label.as_str(), style)]);
+            self.hits.push((Rect::new(x, row.y, w, 1), Hit::Card(i)));
+            x += w + 1;
+        }
+        if x + new_w <= end {
+            let style = if self.selected == Some(self.threads.len()) { theme::fg(theme::GOLD) } else { theme::mute() };
+            put(buf, x, row.y, end, &vec![(" + New ", style)]);
+            self.hits.push((Rect::new(x, row.y, new_w, 1), Hit::NewThread));
+        }
+    }
+
+    fn draw_cards(&mut self, buf: &mut Buffer, col: Rect, tick: u64) {
+        put(buf, col.x + 1, col.y, col.right(), &vec![("THREADS", theme::bold(theme::MUTE))]);
+        let top = col.y + 1;
+        let room = col.bottom().saturating_sub(top);
+        let n = self.threads.len();
+        // cards that fit next to the "+ New thread" card (3 rows)
+        let fit_n = (room.saturating_sub(3) / CARD_H) as usize;
+        if let Some(s) = self.selected.filter(|s| *s < n) {
+            if s < self.card_top {
+                self.card_top = s;
+            } else if fit_n > 0 && s >= self.card_top + fit_n {
+                self.card_top = s + 1 - fit_n;
+            }
+        }
+        self.card_top = self.card_top.min(n.saturating_sub(fit_n));
+        let mut y = top;
+        if n == 0 {
+            put(buf, col.x + 1, y, col.right(), &vec![("No threads yet.", theme::mute())]);
+            y += 2;
+        }
+        if self.card_top > 0 {
+            let more = format!("↑ {} more", self.card_top);
+            put(buf, col.right().saturating_sub(width(&more) + 1), col.y, col.right(), &vec![(more.as_str(), theme::mute())]);
+        }
+        for i in self.card_top..n.min(self.card_top + fit_n) {
+            let t = &self.threads[i];
+            let r = Rect::new(col.x, y, col.width, CARD_H);
+            let selected = self.selected == Some(i);
+            let border = if selected {
+                theme::GOLD
+            } else if t.status == ThreadStatus::NeedsYou {
+                theme::PINK
+            } else {
+                theme::BORDER
+            };
+            Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(border)).render(r, buf);
+            let (ix, iw) = (r.x + 2, r.right().saturating_sub(2));
+            let title = fit(&t.title, iw - ix);
+            put(buf, ix, r.y + 1, iw, &vec![(title.as_str(), theme::bold(theme::FG))]);
+            let mut status = if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("applied") {
+                vec![("✔ Applied".to_string(), theme::fg(theme::GREEN))]
+            } else if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("merged") {
+                vec![("✔ Merged".to_string(), theme::fg(theme::GREEN))]
+            } else {
+                widgets::status_spans(t.status, tick)
+            };
+            if t.status == ThreadStatus::Working {
+                let mins = (now() - t.updated_at).max(0) / 60;
+                if mins > 0 {
+                    status.push((format!("  {mins} min"), theme::mute()));
+                }
+            }
+            let spans: Spans = status.iter().map(|(s, st)| (s.as_str(), *st)).collect();
+            put(buf, ix, r.y + 2, iw, &spans);
+            let on = format!("on {}", self.harness_name(&t.harness));
+            let resolving = match t.finish.as_deref() {
+                Some("resolving") => Some("Resolving conflicts…"),
+                Some("checking") => Some("Running the check…"),
+                Some("ci") => Some("Waiting for CI…"),
+                Some("fixing") => Some("Fixing what failed…"),
+                _ => None,
+            };
+            match t.error.as_deref().filter(|_| t.status == ThreadStatus::NeedsYou).or(resolving) {
+                // why it's waiting, in plain words ("Ghost isn't available: …")
+                Some(e) => {
+                    let line = fit(&format!("{on} · {e}"), iw - ix);
+                    put(buf, ix, r.y + 3, iw, &vec![(line.as_str(), theme::fg(theme::PINK))]);
+                }
+                None => {
+                    put(buf, ix, r.y + 3, iw, &vec![(on.as_str(), theme::fg(self.harness_color(&t.harness)))]);
+                }
+            }
+            self.hits.push((r, Hit::Card(i)));
+            y += CARD_H;
+        }
+        if n > self.card_top + fit_n {
+            let more = format!("↓ {} more", n - self.card_top - fit_n);
+            put(buf, col.x + 2, y, col.right(), &vec![(more.as_str(), theme::mute())]);
+            y += 1;
+        }
+        if y + 3 <= col.bottom() {
+            let r = Rect::new(col.x, y, col.width, 3);
+            let selected = self.selected == Some(n);
+            let border = if selected { theme::GOLD } else { theme::BORDER };
+            Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(border)).render(r, buf);
+            let style = if selected { theme::fg(theme::GOLD) } else { theme::mute() };
+            widgets::put_centered(buf, Rect::new(r.x + 1, r.y + 1, r.width - 2, 1), r.y + 1, &vec![("+ New thread", style)]);
+            self.hits.push((r, Hit::NewThread));
+        }
+    }
+
+    fn draw_menu(&mut self, buf: &mut Buffer, area: Rect, px: u16) {
+        let inner_w = self
+            .coordinators
+            .iter()
+            .map(|c| width(&c.name) + 2 + width(&c.id) + 10)
+            .max()
+            .unwrap_or(10)
+            .max(24);
+        let w = (inner_w + 4).min(area.width.saturating_sub(2));
+        let h = (self.coordinators.len() as u16 + 2).min(area.height.saturating_sub(3));
+        let x = px.min(area.right().saturating_sub(w + 1));
+        let r = Rect::new(x, 2, w, h);
+        Clear.render(r, buf);
+        buf.set_style(r, theme::base());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::GOLD))
+            .render(r, buf);
+        for (i, c) in self.coordinators.iter().enumerate() {
+            let y = r.y + 1 + i as u16;
+            if y + 1 >= r.bottom() {
+                break;
+            }
+            let current = c.id == self.coordinator;
+            let mark = if current { "● " } else { "  " };
+            let name_style = if c.available { theme::bold(theme::FG) } else { theme::mute() };
+            let mut spans: Spans = vec![(mark, theme::fg(theme::GOLD)), (c.name.as_str(), name_style)];
+            if current {
+                spans.push(("  current", theme::mute()));
+            }
+            if !c.available {
+                spans.push(("  not installed", theme::fg(theme::PINK)));
+            }
+            put(buf, r.x + 2, y, r.right() - 1, &spans);
+            self.hits.push((Rect::new(r.x + 1, y, r.width - 2, 1), Hit::Coordinator(c.id.clone())));
+        }
+        // a click anywhere else closes it (handled in on_mouse)
+    }
+
+    fn draw_form(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(f) = &self.form else { return };
+        let w = area.width.saturating_sub(8).min(72);
+        let n = self.harnesses.len() as u16;
+        let h = (n + 8).min(area.height.saturating_sub(4));
+        let r = Rect::new((area.width - w) / 2, (area.height.saturating_sub(h)) / 2, w, h);
+        Clear.render(r, buf);
+        buf.set_style(r, theme::base());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::GOLD))
+            .title(ratatui::text::Span::styled(" New thread ", theme::bold(theme::GOLD)))
+            .render(r, buf);
+        let close = Rect::new(r.right() - 4, r.y, 3, 1);
+        buf.set_string(close.x, close.y, " ✕ ", theme::fg(theme::GOLD));
+        let (ix, iw) = (r.x + 2, r.right() - 2);
+        put(buf, ix, r.y + 1, iw, &vec![("Which AI should do it?", theme::bold(theme::FG))]);
+        let mut hits = vec![(close, Hit::CloseForm)];
+        for (i, hc) in self.harnesses.iter().enumerate() {
+            let y = r.y + 2 + i as u16;
+            if y + 7 > r.bottom() {
+                break;
+            }
+            let on = i == f.harness;
+            let spans: Spans = vec![
+                (if on { "● " } else { "○ " }, theme::fg(if on { theme::GOLD } else { theme::MUTE })),
+                (hc.name.as_str(), if on { theme::bold(theme::GOLD) } else { theme::fg(theme::FG) }),
+            ];
+            put(buf, ix + 1, y, iw, &spans);
+            hits.push((Rect::new(ix, y, iw - ix, 1), Hit::Harness(i)));
+        }
+        let y = r.bottom() - 6;
+        put(buf, ix, y, iw, &vec![("What should it do?", theme::bold(theme::FG))]);
+        let br = Rect::new(ix - 1, y + 1, iw - ix + 2, 3);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::GREEN)).render(br, buf);
+        buf.set_string(br.x + 2, br.y + 1, "›", theme::fg(theme::GREEN));
+        f.input.draw(buf, br.x + 4, br.y + 1, br.width.saturating_sub(6), true, "Describe the task…");
+        self.hits.extend(hits);
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// "README.md\t+1\t-0\tM" → "README.md (+1 −0)"; "x\t+0\t-0\tD" → "x (deleted)"
+fn change_label(line: &str) -> Option<String> {
+    let mut it = line.split('\t');
+    let (path, a, r, kind) = (it.next()?, it.next()?, it.next()?, it.next().unwrap_or("M"));
+    Some(match kind {
+        "D" => format!("{path} (deleted)"),
+        "A" => format!("{path} (new)"),
+        _ => format!("{path} ({a} {})", r.replace('-', "−")),
+    })
+}

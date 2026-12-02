@@ -1,0 +1,948 @@
+//! Threads: background agents a coordinator hands real work to. One ACP agent per
+//! thread (cwd = the project folder until worktrees arrive), permissions auto-approved.
+//!
+//! A thread runs one turn at a time. Messages sent while it works wait in its inbox
+//! and run next, in order. When a turn ends the thread's final text is posted in the
+//! project chat as a `Role::Thread` report and delivered to the coordinator
+//! (`coordinator::deliver_report`). Status is Working while a turn runs or waits,
+//! Done when the inbox is empty, NeedsYou on a failure or `mark_needs_you`.
+use super::{coordinator, finish, projects, worktree, State};
+use crate::acp::{AgentEvent, AgentHandle, AgentOptions, Permissions};
+use crate::ipc::Event;
+use crate::store::{Role, Thread, ThreadStatus};
+use anyhow::{anyhow, bail, Result};
+use rusqlite::params;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+/// A thread agent nobody used for this long is stopped (resumed on the next message).
+const IDLE_STOP: Duration = coordinator::IDLE_STOP;
+/// Reports handed to the coordinator are cut to this many characters (the chat keeps all).
+const REPORT_TO_COORDINATOR: usize = 4000;
+
+#[derive(Default)]
+struct Inbox {
+    /// (text, who sent it: `Role::Coordinator` or `Role::User`)
+    queue: VecDeque<(String, Role)>,
+    /// a runner task is draining the queue
+    running: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    agent: Mutex<Option<Arc<AgentHandle>>>,
+    inbox: Mutex<Inbox>,
+    /// bumped by `stop`: a turn that started under an older generation reports nothing
+    generation: AtomicU64,
+    last_used: Mutex<Option<Instant>>,
+    /// title of the tool call running now (the thread screen's spinner line)
+    activity: Mutex<Option<String>>,
+    /// fix requests sent since the last success (local-check / merge-request)
+    fixes: std::sync::atomic::AtomicU32,
+    /// the permission request waiting for the user ("ask" policy): (request id, title)
+    perm: Mutex<Option<(String, String)>>,
+}
+
+#[derive(Default)]
+pub struct Threads {
+    slots: Mutex<HashMap<i64, Arc<Slot>>>,
+}
+
+impl Threads {
+    fn slot(&self, thread: i64) -> Arc<Slot> {
+        self.slots.lock().unwrap().entry(thread).or_default().clone()
+    }
+
+    fn all(&self) -> Vec<Arc<Slot>> {
+        self.slots.lock().unwrap().values().cloned().collect()
+    }
+
+    /// The tool call thread `id` is running now, if any.
+    pub fn activity(&self, thread: i64) -> Option<String> {
+        self.slots.lock().unwrap().get(&thread).and_then(|s| s.activity.lock().unwrap().clone())
+    }
+
+    /// Messages waiting behind the current turn.
+    pub fn queued(&self, thread: i64) -> usize {
+        self.slots.lock().unwrap().get(&thread).map_or(0, |s| s.inbox.lock().unwrap().queue.len())
+    }
+
+    /// Stop thread agents idle for longer than `IDLE_STOP`.
+    pub async fn stop_idle(&self) {
+        for s in self.all() {
+            let idle = s.last_used.lock().unwrap().is_some_and(|t| t.elapsed() >= IDLE_STOP);
+            if !idle || s.inbox.lock().unwrap().running {
+                continue;
+            }
+            let agent = s.agent.lock().unwrap().take();
+            if let Some(a) = agent {
+                a.shutdown().await;
+            }
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let agents: Vec<Arc<AgentHandle>> = self.all().iter().filter_map(|s| s.agent.lock().unwrap().take()).collect();
+        // in parallel: each shutdown may wait up to 2 s
+        let tasks: Vec<_> = agents.into_iter().map(|a| tokio::spawn(async move { a.shutdown().await })).collect();
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+}
+
+fn now() -> i64 {
+    super::projects::now()
+}
+
+fn publish(st: &State, ev: Event) {
+    let _ = st.bus.send(ev);
+}
+
+/// Push the thread row to subscribers.
+fn changed(st: &State, id: i64) {
+    match st.db().thread(id) {
+        Ok(t) => publish(st, Event::Thread(t)),
+        Err(e) => eprintln!("swarm: reading thread {id}: {e:#}"),
+    }
+}
+
+fn set_status(st: &State, id: i64, status: ThreadStatus, error: Option<&str>) {
+    let r = st.db().conn.execute(
+        "UPDATE threads SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4",
+        params![status.as_str(), error, now(), id],
+    );
+    if let Err(e) = r {
+        eprintln!("swarm: updating thread {id}: {e:#}");
+    }
+    changed(st, id);
+}
+
+/// Thread `#number` of `project` (numbers are per project; ids are internal).
+pub fn get(st: &State, project: i64, number: i64) -> Result<Thread> {
+    st.db().thread_by_number(project, number).map_err(|_| anyhow!("no thread #{number} in this project"))
+}
+
+/// Mark the thread Working unless it already is. Callers hold the slot's inbox lock,
+/// so a status write never races the runner's end-of-turn write.
+fn ensure_working(st: &State, id: i64) {
+    if st.db().thread(id).is_ok_and(|t| t.status != ThreadStatus::Working) {
+        set_status(st, id, ThreadStatus::Working, None);
+    }
+}
+
+/// Find a harness by id or display name (case-insensitive).
+fn harness_id(st: &State, name: &str) -> Result<String> {
+    let n = name.trim().to_lowercase();
+    st.config
+        .harnesses
+        .iter()
+        .find(|h| h.id.to_lowercase() == n || h.name.to_lowercase() == n)
+        .map(|h| h.id.clone())
+        .ok_or_else(|| {
+            let ids: Vec<&str> = st.config.harnesses.iter().map(|h| h.id.as_str()).collect();
+            anyhow!("unknown harness `{name}` (available: {})", ids.join(", "))
+        })
+}
+
+/// Create a thread and start its first turn with `task`, sent by `from` (the
+/// coordinator, or the user through "+ New thread").
+pub fn start(
+    st: &Arc<State>,
+    project: i64,
+    title: &str,
+    harness: &str,
+    task: &str,
+    model: Option<&str>,
+    readonly: bool,
+    from: Role,
+) -> Result<Thread> {
+    let title = title.trim();
+    let task = task.trim();
+    if title.is_empty() {
+        bail!("a thread needs a title");
+    }
+    if task.is_empty() {
+        bail!("a thread needs a task");
+    }
+    let harness = harness_id(st, harness)?;
+    let def = st.config.harness(&harness).expect("harness_id returns configured ids");
+    let first = def.command.first().map(String::as_str).unwrap_or("").to_string();
+    // a harness that isn't installed still gets its card, waiting for the user with the reason
+    let missing = (!super::which(&first)).then(|| format!("{} isn't available: command not found ({first})", def.name));
+    let name = def.name.clone();
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let (id, number) = {
+        let db = st.db();
+        let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        let t = now();
+        let tx = db.conn.unchecked_transaction()?;
+        let number: i64 = tx.query_row(
+            "SELECT coalesce(max(number), 0) + 1 FROM threads WHERE project_id = ?1",
+            [project],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO threads(project_id, number, title, harness, model, status, workdir, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![project, number, title, harness, model, ThreadStatus::Working.as_str(), p.folder.to_string_lossy(), t],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        (id, number)
+    };
+    // its own place to work: a git worktree, a plain copy, or (read-only) the project folder
+    let (project_name, folder) = {
+        let p = st.db().project(project)?;
+        (p.name, p.folder)
+    };
+    let prepared = worktree::prepare(project, &project_name, &folder, number, title, readonly);
+    let missing = match prepared {
+        Ok(wd) => {
+            st.db().conn.execute(
+                "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4 WHERE id = ?5",
+                params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, id],
+            )?;
+            missing
+        }
+        Err(e) => missing.or(Some(format!("couldn't set up a separate copy of the project: {e:#}"))),
+    };
+    changed(st, id);
+    coordinator::post(st, project, Some(id), Role::System, &format!("Started thread #{number} \"{title}\" on {name}."));
+    if let Some(reason) = missing {
+        // keep the task in the thread's transcript so it can run once the harness exists
+        coordinator::store_thread_message(st, project, id, from, task);
+        set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+        coordinator::post(st, project, Some(id), Role::System, &format!("● {title} needs you: {reason}"));
+        coordinator::store_thread_message(st, project, id, Role::System, &reason);
+        return Ok(st.db().thread(id)?);
+    }
+    enqueue(st, id, task.to_string(), from);
+    Ok(st.db().thread(id)?)
+}
+
+/// Hand `text` to the thread: runs now, or after the turns already waiting.
+/// Returns true when it had to wait behind a running turn.
+pub fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> Result<bool> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the message is empty");
+    }
+    let t = get(st, project, number)?;
+    let queued = enqueue(st, t.id, text.to_string(), Role::Coordinator);
+    if queued {
+        coordinator::post(st, project, Some(t.id), Role::System, &queued_note(&t.title));
+    }
+    Ok(queued)
+}
+
+/// What the chat says when a message waits behind a thread's running step.
+fn queued_note(title: &str) -> String {
+    format!("Message queued for \"{title}\": it runs when the current step ends.")
+}
+
+/// The user talks to thread `id` (internal id) from its screen.
+pub fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<bool> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the message is empty");
+    }
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let queued = enqueue(st, id, text.to_string(), Role::User);
+    if queued {
+        coordinator::store_thread_message(st, t.project_id, id, Role::System, &queued_note(&t.title));
+    }
+    Ok(queued)
+}
+
+/// A short title made from the first words of a task.
+pub fn title_from(task: &str) -> String {
+    let words: Vec<&str> = task.split_whitespace().take(5).collect();
+    let mut t: String = words.join(" ").chars().take(40).collect();
+    t = t.trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let mut c = t.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => "New thread".to_string(),
+    }
+}
+
+fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> bool {
+    let slot = st.threads.slot(id);
+    let mut inbox = slot.inbox.lock().unwrap();
+    inbox.queue.push_back((text, from));
+    ensure_working(st, id);
+    if inbox.running {
+        true
+    } else {
+        inbox.running = true;
+        let (st, slot) = (st.clone(), slot.clone());
+        tokio::spawn(async move { run(&st, &slot, id).await });
+        false
+    }
+}
+
+/// Drain the inbox one turn at a time.
+async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
+    loop {
+        let (text, from) = {
+            let mut inbox = slot.inbox.lock().unwrap();
+            match inbox.queue.pop_front() {
+                Some(t) => {
+                    ensure_working(st, id); // e.g. after a failed turn set NeedsYou
+                    t
+                }
+                None => {
+                    inbox.running = false;
+                    return;
+                }
+            }
+        };
+        let generation = slot.generation.load(Ordering::SeqCst);
+        let result = turn(st, slot, id, text, from).await;
+        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        if slot.generation.load(Ordering::SeqCst) != generation {
+            continue; // stopped meanwhile: no report
+        }
+        if result.is_ok() {
+            record_changes(st, id);
+        }
+        let Ok(t) = st.db().thread(id) else { return };
+        // a real report is a `Role::Thread` message (what `last_report` returns);
+        // a failure is a system note
+        let (body, role, error) = match result {
+            Ok(report) => (format!("Thread #{} \"{}\" finished:\n{report}", t.number, t.title), Role::Thread, None),
+            Err(e) => {
+                let e = format!("{e:#}");
+                coordinator::store_thread_message(st, t.project_id, id, Role::System, &format!("Stopped with a problem: {e}"));
+                (format!("Thread #{} \"{}\" stopped with a problem: {e}", t.number, t.title), Role::System, Some(e))
+            }
+        };
+        {
+            // decided under the inbox lock: a message queued meanwhile keeps it Working
+            let inbox = slot.inbox.lock().unwrap();
+            match (&error, inbox.queue.is_empty()) {
+                (Some(e), _) => set_status(st, id, ThreadStatus::NeedsYou, Some(e)),
+                (None, true) => set_status(st, id, ThreadStatus::Done, None),
+                (None, false) => {}
+            }
+        }
+        if let Some(m) = coordinator::post(st, t.project_id, Some(id), role, &body) {
+            let mut for_coordinator: String = body.chars().take(REPORT_TO_COORDINATOR).collect();
+            if body.chars().count() > REPORT_TO_COORDINATOR {
+                for_coordinator.push_str("\n[report cut; read_thread or the chat has the rest]");
+            }
+            coordinator::deliver_report(st, t.project_id, m.id, for_coordinator);
+        }
+        let empty = slot.inbox.lock().unwrap().queue.is_empty();
+        if error.is_none() && empty {
+            if t.finish.as_deref() == Some("resolving") {
+                // it was fixing a conflict so the user's Apply can go through: try again now
+                if let Err(e) = apply(st, id) {
+                    eprintln!("swarm: re-applying thread {id}: {e:#}");
+                }
+            } else {
+                let policy = projects::finish_policy(&st.db(), t.project_id);
+                let edits = worktree::Kind::parse(t.kind.as_deref()) != worktree::Kind::Direct;
+                let pending = t.changes.is_some() || t.finish.as_deref() == Some("fixing");
+                if policy != crate::config::FinishPolicy::Manual && edits && pending {
+                    let (st, slot) = (st.clone(), st.threads.slot(id));
+                    tokio::spawn(async move { auto_finish(&st, &slot, id, policy).await });
+                }
+            }
+        }
+    }
+}
+
+/// local-check / merge-request: land a done thread's changes without a click, or send the
+/// failure back to the same thread to fix (at most `ci_fix_attempts` times).
+async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: crate::config::FinishPolicy) {
+    use crate::config::FinishPolicy as P;
+    let Ok(t) = st.db().thread(id) else { return };
+    let Some(wd) = workdir_of(&t) else { return };
+    let Ok(folder) = st.db().project(t.project_id).map(|p| p.folder) else { return };
+    let (waiting, prefix, what) = match &policy {
+        P::LocalCheck { command } => ("checking", "The check failed, fix it:", format!("The check `{command}`")),
+        P::MergeRequest => ("ci", "CI failed, fix it:", "CI".to_string()),
+        P::Manual => return,
+    };
+    set_finish(st, id, Some(waiting));
+    set_status(st, id, ThreadStatus::Working, None);
+    let body = t.changes.as_deref().map(changes_text).unwrap_or_default();
+    let (p2, wd2, folder2, title) = (policy.clone(), wd.clone(), folder.clone(), t.title.clone());
+    let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<finish::FinishOutcome> {
+        match &p2 {
+            P::LocalCheck { command } => Ok(match finish::check(command, &wd2)? {
+                None => finish::FinishOutcome::Merged { url: None },
+                Some(log) => finish::FinishOutcome::Failed { log },
+            }),
+            _ => finish::merge_request(&wd2, &folder2, &title, &body),
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))
+    .and_then(|r| r);
+    match outcome {
+        Ok(finish::FinishOutcome::Merged { url }) => {
+            slot.fixes.store(0, Ordering::SeqCst);
+            if url.is_some() {
+                // merged on the server: the local folder was updated by merge_request
+                if let Some(sha) = worktree::applied_base(&wd, &folder) {
+                    let _ = st.db().conn.execute("UPDATE threads SET base = ?1 WHERE id = ?2", params![sha, id]);
+                }
+                let _ = st.db().conn.execute("UPDATE threads SET finish = 'merged', changes = NULL WHERE id = ?1", params![id]);
+                set_status(st, id, ThreadStatus::Done, None);
+                let url = url.unwrap_or_default();
+                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("✔ Merged \"{}\": {url}", t.title));
+            } else if let Err(e) = land(st, id, true) {
+                set_finish(st, id, None);
+                set_status(st, id, ThreadStatus::NeedsYou, Some(&format!("{e:#}")));
+            }
+        }
+        Ok(finish::FinishOutcome::Failed { log }) => {
+            let n = slot.fixes.fetch_add(1, Ordering::SeqCst) + 1;
+            let attempts = st.config.defaults.ci_fix_attempts;
+            if n > attempts {
+                slot.fixes.store(0, Ordering::SeqCst);
+                let reason = format!("{what} still fails after {attempts} fixes.");
+                set_finish(st, id, None);
+                set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("● {} needs you: {reason}", t.title));
+            } else {
+                set_finish(st, id, Some("fixing"));
+                enqueue(st, id, format!("{prefix}\n{}", finish::tail(&log, 200)), Role::System);
+            }
+        }
+        Ok(finish::FinishOutcome::NeedsYou(reason)) => {
+            set_finish(st, id, None);
+            set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+            coordinator::post(st, t.project_id, Some(id), Role::System, &format!("● {} needs you: {reason}", t.title));
+        }
+        Err(e) => {
+            let reason = format!("finishing failed: {e:#}");
+            set_finish(st, id, None);
+            set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+            coordinator::post(st, t.project_id, Some(id), Role::System, &format!("● {} needs you: {reason}", t.title));
+        }
+    }
+}
+
+/// The PR description: the changed files, one per line.
+fn changes_text(changes: &str) -> String {
+    changes
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split('\t');
+            let (p, a, r) = (it.next()?, it.next()?, it.next()?);
+            Some(format!("- {p} ({a} {r})"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn workdir_of(t: &Thread) -> Option<worktree::Workdir> {
+    Some(worktree::Workdir {
+        path: std::path::PathBuf::from(t.workdir.as_ref()?),
+        branch: t.branch.clone(),
+        kind: worktree::Kind::parse(t.kind.as_deref()),
+        base: t.base.clone(),
+    })
+}
+
+/// Store which files the thread has changed (shown with the Apply button).
+fn record_changes(st: &State, id: i64) {
+    let Ok(t) = st.db().thread(id) else { return };
+    let Some(wd) = workdir_of(&t).filter(|w| w.kind != worktree::Kind::Direct) else { return };
+    match worktree::diff(&wd) {
+        Ok(files) => {
+            let changes = (!files.is_empty()).then(|| files.iter().map(|f| f.to_line()).collect::<Vec<_>>().join("\n"));
+            // new changes after an Apply need their own Apply
+            let finish = match (&changes, t.finish.as_deref()) {
+                (Some(_), Some("applied" | "merged")) => None,
+                (_, f) => f.map(str::to_string),
+            };
+            let r = st.db().conn.execute(
+                "UPDATE threads SET changes = ?1, finish = ?2 WHERE id = ?3",
+                params![changes, finish, id],
+            );
+            if let Err(e) = r {
+                eprintln!("swarm: saving thread {id} changes: {e:#}");
+            }
+            changed(st, id);
+        }
+        Err(e) => eprintln!("swarm: listing thread {id} changes: {e:#}"),
+    }
+}
+
+fn set_finish(st: &State, id: i64, finish: Option<&str>) {
+    let r = st.db().conn.execute("UPDATE threads SET finish = ?1 WHERE id = ?2", params![finish, id]);
+    if let Err(e) = r {
+        eprintln!("swarm: updating thread {id}: {e:#}");
+    }
+    changed(st, id);
+}
+
+/// "README.md" / "README.md and 2 more"
+fn file_list(files: &[std::path::PathBuf]) -> String {
+    match files {
+        [] => "some files".to_string(),
+        [one] => one.display().to_string(),
+        [first, rest @ ..] => format!("{} and {} more", first.display(), rest.len()),
+    }
+}
+
+/// The user clicked Apply: bring thread `id`'s changes into the project folder.
+/// Returns what happened, in plain words.
+pub fn apply(st: &Arc<State>, id: i64) -> Result<String> {
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no folder", t.number))?;
+    if wd.kind == worktree::Kind::Direct {
+        bail!("\"{}\" works in the project folder itself: there is nothing to apply", t.title);
+    }
+    if t.status == ThreadStatus::Working && t.finish.as_deref() != Some("resolving") {
+        bail!("\"{}\" is still working: Apply when it is done", t.title);
+    }
+    land(st, id, false)
+}
+
+/// Bring the changes in. `auto`: landed by local-check (shown as Merged), not a click.
+fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let folder = st.db().project(t.project_id)?.folder;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no folder", t.number))?;
+    let outcome = worktree::apply(&wd, &folder, &t.title)?;
+    let say = |body: &str| coordinator::post(st, t.project_id, Some(id), Role::System, body);
+    match outcome {
+        worktree::ApplyOutcome::Applied { files } => {
+            // later changes are measured from what was just applied
+            if let Some(sha) = worktree::applied_base(&wd, &folder) {
+                st.db().conn.execute("UPDATE threads SET base = ?1 WHERE id = ?2", params![sha, id])?;
+            }
+            let finish = if auto { "merged" } else { "applied" };
+            st.db().conn.execute("UPDATE threads SET finish = ?1, changes = NULL WHERE id = ?2", params![finish, id])?;
+            if auto || t.status == ThreadStatus::NeedsYou || t.finish.as_deref() == Some("resolving") {
+                set_status(st, id, ThreadStatus::Done, None);
+            } else {
+                changed(st, id);
+            }
+            let n = if files == 1 { "1 file".to_string() } else { format!("{files} files") };
+            let msg = if auto {
+                format!("✔ Check passed, merged \"{}\": {n} changed in the project folder.", t.title)
+            } else {
+                format!("✔ Applied \"{}\": {n} changed in the project folder.", t.title)
+            };
+            say(&msg);
+            Ok(msg)
+        }
+        worktree::ApplyOutcome::Nothing => {
+            set_finish(st, id, None);
+            Ok(format!("\"{}\" has no changes to apply.", t.title))
+        }
+        worktree::ApplyOutcome::Busy(reason) => {
+            set_finish(st, id, None);
+            set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+            say(&format!("● {} needs you: {reason}", t.title));
+            Ok(reason)
+        }
+        worktree::ApplyOutcome::LocalChanges(files) => {
+            let reason = format!(
+                "{} changed in the project folder too: commit or move your change, then click Apply again.",
+                file_list(&files)
+            );
+            set_finish(st, id, None);
+            set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+            say(&format!("● {} needs you: {reason}", t.title));
+            Ok(reason)
+        }
+        worktree::ApplyOutcome::Conflict(files) => {
+            if t.finish.as_deref() == Some("resolving") {
+                // it already tried: the user decides
+                let reason = format!("{} still conflicts with the project after rebasing.", file_list(&files));
+                set_finish(st, id, None);
+                set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
+                say(&format!("● {} needs you: {reason}", t.title));
+                return Ok(reason);
+            }
+            let onto = worktree::current_branch(&folder).unwrap_or_else(|| "the project's current commit".to_string());
+            set_finish(st, id, Some("resolving"));
+            say(&format!(
+                "\"{}\" conflicts with newer changes in {}: it is resolving the conflicts, then it applies.",
+                t.title,
+                file_list(&files)
+            ));
+            let task = format!(
+                "Rebase needed: the project moved on and your changes conflict with it in {}. In this folder run \
+                 `git rebase {onto}`, resolve the conflicts keeping the intent of both sides, make sure everything is \
+                 committed, then reply with one line saying what you did.",
+                file_list(&files)
+            );
+            enqueue(st, id, task, Role::System);
+            Ok(format!("\"{}\" is resolving conflicts first.", t.title))
+        }
+    }
+}
+
+/// The instructions a new thread session starts with.
+fn preamble(t: &Thread, project_name: &str) -> String {
+    format!(
+        "You are a worker thread named \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
+         A coordinator hands you tasks; do the work yourself in this folder.{own} If you commit, write plain \
+         commit messages: no Co-authored-by trailers and no mention of AI tools or assistants. When you are done, end your \
+         reply with a short plain summary of what you did or found: that summary is what the coordinator and the \
+         user read.",
+        title = t.title,
+        dir = t.workdir.as_deref().unwrap_or("."),
+        own = match worktree::Kind::parse(t.kind.as_deref()) {
+            worktree::Kind::Git => format!(
+                " This folder is your own git worktree on branch {}: change files freely, the user reviews and \
+                 applies your changes to the real project. Committing is optional.",
+                t.branch.as_deref().unwrap_or("?")
+            ),
+            worktree::Kind::Copy => " This folder is your own copy of the project: change files freely, the user \
+                 reviews and applies your changes to the real project."
+                .to_string(),
+            worktree::Kind::Direct => " This is the user's real project folder: read and report, do not change files."
+                .to_string(),
+        },
+    )
+}
+
+/// The thread's live agent, started (and its session resumed or created) when needed.
+async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHandle>, bool)> {
+    let current = slot.agent.lock().unwrap().clone();
+    if let Some(a) = current {
+        if !a.has_exited() {
+            return Ok((a, false));
+        }
+        slot.agent.lock().unwrap().take();
+    }
+    let mut def = st.config.harness(&t.harness).ok_or_else(|| anyhow!("unknown harness `{}`", t.harness))?.clone();
+    if t.model.is_some() {
+        def.model = t.model.clone();
+    }
+    let dir = t.workdir.clone().map(std::path::PathBuf::from).ok_or_else(|| anyhow!("thread #{} has no folder", t.id))?;
+    let ask = projects::permission_policy(&st.db(), t.project_id) == crate::config::PermissionPolicy::Ask;
+    // a read-only thread works in the user's real folder: read-only mode + the coordinator's
+    // permission rules (reads and swarm tools only), whatever the project's policy
+    let direct = worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct;
+    let opts = if direct {
+        AgentOptions::from_settings(&st.config.acp, Permissions::Coordinator).read_only()
+    } else {
+        AgentOptions::from_settings(&st.config.acp, if ask { Permissions::Ask } else { Permissions::Allow })
+    };
+    let agent = AgentHandle::spawn_with(&def, &dir, vec![], opts).await?;
+    let mut fresh = true;
+    if let Some(sid) = t.acp_session_id.clone().filter(|_| agent.supports_load()) {
+        match agent.load_session(sid.clone()).await {
+            Ok(()) => fresh = false,
+            Err(e) => eprintln!("swarm: thread {}: resuming session {sid} failed: {e:#}", t.id),
+        }
+    }
+    if fresh {
+        let sid = agent.new_session().await?;
+        st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;
+    }
+    let agent = Arc::new(agent);
+    *slot.agent.lock().unwrap() = Some(agent.clone());
+    Ok((agent, fresh))
+}
+
+/// The last report (a `finished` message) in the chat for thread `id` (internal id).
+pub fn last_report(st: &State, id: i64) -> Option<String> {
+    st.db()
+        .conn
+        .query_row(
+            "SELECT body FROM messages WHERE thread_id = ?1 AND scope = 'chat' AND role = 'thread' ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// The thread's text, stored as it streams: one transcript message per run of text
+/// between tool calls, rewritten at most every `FLUSH_EVERY`.
+struct Segment {
+    project: i64,
+    thread: i64,
+    id: Option<i64>,
+    body: String,
+    flushed: Option<Instant>,
+    dirty: bool,
+}
+
+const FLUSH_EVERY: Duration = Duration::from_millis(150);
+
+impl Segment {
+    fn push(&mut self, st: &State, text: &str) {
+        self.body.push_str(text);
+        self.dirty = true;
+        if self.flushed.is_none_or(|t| t.elapsed() >= FLUSH_EVERY) {
+            self.flush(st);
+        }
+    }
+
+    fn flush(&mut self, st: &State) {
+        let body = self.body.trim();
+        if !self.dirty || body.is_empty() {
+            return;
+        }
+        self.dirty = false;
+        self.flushed = Some(Instant::now());
+        match self.id {
+            None => {
+                self.id = coordinator::store_thread_message(st, self.project, self.thread, Role::Thread, body).map(|m| m.id)
+            }
+            Some(mid) => coordinator::update_thread_message(st, mid, body),
+        }
+    }
+
+    /// Flush and start a new message for the text that follows.
+    fn end(&mut self, st: &State) {
+        self.flush(st);
+        self.id = None;
+        self.body.clear();
+        self.flushed = None;
+    }
+}
+
+fn set_activity(st: &State, slot: &Slot, project: i64, thread: i64, line: Option<String>) {
+    let mut a = slot.activity.lock().unwrap();
+    if *a != line {
+        *a = line.clone();
+        publish(st, Event::ThreadActivity { project, thread, line });
+    }
+}
+
+/// One turn; returns the report: the thread's text for the turn.
+async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role) -> Result<String> {
+    let t = st.db().thread(id)?;
+    let project_name = st.db().project(t.project_id).map(|p| p.name).unwrap_or_default();
+    coordinator::store_thread_message(st, t.project_id, id, from, &text);
+    let (agent, fresh) = agent_for(st, slot, &t).await?;
+    if fresh && t.acp_session_id.is_some() {
+        coordinator::store_thread_message(
+            st,
+            t.project_id,
+            id,
+            Role::System,
+            "This thread continued in a new session: its earlier one could not be resumed, so it starts from its last report.",
+        );
+    }
+    let prompt = if fresh {
+        let mut p = preamble(&t, &project_name);
+        if let Some(r) = last_report(st, id) {
+            // a new session for a thread that already worked (agent restarted)
+            p.push_str("\n\nYour previous report:\n");
+            p.push_str(&r);
+        }
+        p.push_str(if from == Role::User { "\n\nThe user says:\n" } else { "\n\nTask:\n" });
+        p.push_str(&text);
+        p
+    } else {
+        text
+    };
+
+    let mut rx = agent.events();
+    let mut all = String::new();
+    let mut seg = Segment { project: t.project_id, thread: id, id: None, body: String::new(), flushed: None, dirty: false };
+    let mut edits: Vec<(std::path::PathBuf, u32, u32)> = Vec::new();
+    let mut last_tool: Option<String> = None;
+    // a finished tool call's line waits for the next event: when that is the file
+    // edit it made, the `✎` line says it better and the tool line is dropped
+    let mut pending_tool: Option<String> = None;
+    let flush_tool = |pending: &mut Option<String>| {
+        if let Some(line) = pending.take() {
+            coordinator::store_thread_message(st, t.project_id, id, Role::System, &line);
+        }
+    };
+    let mut problems: Vec<String> = Vec::new();
+    let mut exited = false;
+    let turn = agent.prompt(prompt);
+    tokio::pin!(turn);
+    let mut turn_result: Option<Result<()>> = None;
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(AgentEvent::Text(x)) => {
+                    flush_tool(&mut pending_tool);
+                    all.push_str(&x);
+                    seg.push(st, &x);
+                }
+                Ok(AgentEvent::ToolCall { title, status }) => {
+                    // keep narration from running into the next sentence
+                    if !all.is_empty() && !all.ends_with('\n') {
+                        all.push('\n');
+                    }
+                    seg.end(st);
+                    flush_tool(&mut pending_tool);
+                    let title = title.trim().to_string();
+                    match status.as_str() {
+                        "completed" | "failed" => {
+                            set_activity(st, slot, t.project_id, id, None);
+                            if !title.is_empty() && last_tool.as_deref() != Some(title.as_str()) {
+                                let mark = if status == "failed" { "✗" } else { "•" };
+                                pending_tool = Some(format!("{mark} {title}"));
+                                last_tool = Some(title);
+                            }
+                        }
+                        _ if !title.is_empty() => set_activity(st, slot, t.project_id, id, Some(title)),
+                        _ => {}
+                    }
+                }
+                Ok(AgentEvent::FileEdit { path, added, removed }) => {
+                    let e = (path, added, removed);
+                    pending_tool = None;
+                    if !edits.contains(&e) {
+                        seg.end(st);
+                        let shown = e.0.strip_prefix(t.workdir.as_deref().unwrap_or("/nonexistent")).unwrap_or(&e.0);
+                        coordinator::store_thread_message(
+                            st, t.project_id, id, Role::System,
+                            &format!("✎ {} +{} −{}", shown.display(), e.1, e.2),
+                        );
+                        edits.push(e);
+                    }
+                }
+                Ok(AgentEvent::Permission { id: perm_id, title }) => {
+                    // "ask" policy: the thread waits until the user answers on its screen
+                    seg.end(st);
+                    flush_tool(&mut pending_tool);
+                    let ask = format!("{ASKS}{}", title.trim());
+                    // shown live on the thread screen with Allow / Deny; the answer is recorded
+                    *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
+                    set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
+                }
+                Ok(AgentEvent::Error(e)) => problems.push(e),
+                Ok(AgentEvent::TurnEnded { .. }) => break,
+                Ok(AgentEvent::Exited { error }) => {
+                    exited = true;
+                    problems.extend(error);
+                    break;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
+            _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+        }
+    }
+    seg.end(st);
+    flush_tool(&mut pending_tool);
+    set_activity(st, slot, t.project_id, id, None);
+    slot.perm.lock().unwrap().take();
+    if exited || agent.has_exited() {
+        slot.agent.lock().unwrap().take();
+        // say it plainly; the details follow
+        let name = st.config.harness(&t.harness).map(|h| h.name.clone()).unwrap_or_else(|| t.harness.clone());
+        problems.insert(0, format!("{name} stopped unexpectedly"));
+    }
+    if let Some(Err(e)) = turn_result {
+        let e = format!("{e:#}");
+        if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
+            problems.push(e);
+        }
+    }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    let report = all.trim();
+    Ok(if report.is_empty() { "(no text reply)".to_string() } else { report.to_string() })
+}
+
+/// How a waiting permission request reads (thread transcript, card reason).
+pub const ASKS: &str = "Asks for your OK: ";
+
+/// The user answered thread `id`'s waiting permission request.
+pub fn answer_permission(st: &State, id: i64, allow: bool) -> Result<()> {
+    let slot = st.threads.slot(id);
+    let (perm_id, title) = slot.perm.lock().unwrap().take().ok_or_else(|| anyhow!("nothing is waiting for your OK"))?;
+    let agent = slot.agent.lock().unwrap().clone().ok_or_else(|| anyhow!("the thread is not running any more"))?;
+    agent.respond_permission(&perm_id, allow)?;
+    let t = st.db().thread(id)?;
+    let said = if allow { format!("You allowed: {title}") } else { format!("You denied: {title}") };
+    coordinator::store_thread_message(st, t.project_id, id, Role::System, &said);
+    set_status(st, id, ThreadStatus::Working, None);
+    Ok(())
+}
+
+/// The pid of thread `id`'s running agent, if one is running.
+pub fn agent_pid(st: &State, id: i64) -> Option<i32> {
+    let slot = st.threads.slots.lock().unwrap().get(&id).cloned()?;
+    let agent = slot.agent.lock().unwrap().clone()?;
+    (!agent.has_exited()).then(|| agent.pid())
+}
+
+/// Cancel the running turn, drop waiting messages, stop the agent. Status → Done.
+pub async fn stop(st: &Arc<State>, project: i64, number: i64) -> Result<()> {
+    let t = get(st, project, number)?;
+    let id = t.id;
+    let slot = st.threads.slot(id);
+    slot.generation.fetch_add(1, Ordering::SeqCst);
+    slot.inbox.lock().unwrap().queue.clear();
+    let agent = slot.agent.lock().unwrap().take();
+    if let Some(a) = agent {
+        a.cancel();
+        a.shutdown().await;
+    }
+    {
+        let inbox = slot.inbox.lock().unwrap();
+        if inbox.queue.is_empty() {
+            set_status(st, id, ThreadStatus::Done, None);
+        }
+    }
+    coordinator::post(st, project, Some(id), Role::System, &format!("Thread #{number} \"{}\" stopped.", t.title));
+    Ok(())
+}
+
+/// The thread waits for the user: status NeedsYou, the question goes in the chat.
+pub fn mark_needs_you(st: &State, project: i64, number: i64, question: &str) -> Result<()> {
+    let t = get(st, project, number)?;
+    let question = question.trim();
+    if question.is_empty() {
+        bail!("the question is empty");
+    }
+    set_status(st, t.id, ThreadStatus::NeedsYou, None);
+    coordinator::store_thread_message(st, project, t.id, Role::System, &format!("Needs you: {question}"));
+    // a system note, not a `Role::Thread` report: `last_report` must not return it
+    coordinator::post(st, project, Some(t.id), Role::System, &format!("Thread #{number} \"{}\" needs you: {question}", t.title));
+    Ok(())
+}
+
+/// Threads left Working by a previous daemon have no agent any more.
+pub fn mark_interrupted(st: &State) {
+    let r = st.db().conn.execute(
+        "UPDATE threads SET status = ?1, error = 'interrupted: swarm restarted while it was working', updated_at = ?2
+         WHERE status = ?3",
+        params![ThreadStatus::NeedsYou.as_str(), now(), ThreadStatus::Working.as_str()],
+    );
+    if let Err(e) = r {
+        eprintln!("swarm: marking interrupted threads: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_from;
+
+    #[test]
+    fn preamble_forbids_attribution() {
+        let t = crate::store::Thread {
+            id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None,
+            status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
+            error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
+            finish: None, changes: None, agent_pid: None,
+        };
+        let p = super::preamble(&t, "p");
+        assert!(p.contains("no Co-authored-by"));
+    }
+    #[test]
+    fn titles_from_tasks() {
+        assert_eq!(title_from("write the changelog please"), "Write the changelog please");
+        assert_eq!(title_from("fix the login bug on mobile safari today"), "Fix the login bug on");
+        assert_eq!(title_from("  ...  "), "New thread");
+        assert_eq!(title_from("add tests."), "Add tests");
+    }
+}

@@ -1,0 +1,163 @@
+//! The automatic finish policies: what happens to a done thread's changes without a click.
+//!
+//! - local-check: run the project's check command in the thread's worktree; merge when
+//!   it passes.
+//! - merge-request: push the thread's branch to `origin`, open a PR (GitHub, `gh`) or MR
+//!   (GitLab, `glab`), wait for CI, merge, then bring the merge into the local folder.
+//!
+//! These functions block (they run commands and wait for CI); call them off the runtime.
+
+use super::worktree::{self, Workdir};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::Path;
+use std::process::Command;
+
+/// How a finish attempt ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinishOutcome {
+    /// merged; the PR/MR address for merge requests
+    Merged { url: Option<String> },
+    /// the check / CI failed: this log goes back to the thread
+    Failed { log: String },
+    /// the user has to decide (plain words)
+    NeedsYou(String),
+}
+
+/// Keep the end of a log: what a fix usually needs.
+pub fn tail(log: &str, lines: usize) -> String {
+    let all: Vec<&str> = log.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// local-check: run `command` (sh -c) in the thread's folder.
+/// Ok(None) = passed; Ok(Some(log)) = failed with that output.
+pub fn check(command: &str, wd: &Workdir) -> Result<Option<String>> {
+    let out = Command::new("sh").arg("-c").arg(command).current_dir(&wd.path).output().context("running the check")?;
+    if out.status.success() {
+        return Ok(None);
+    }
+    let mut log = String::from_utf8_lossy(&out.stdout).to_string();
+    log.push_str(&String::from_utf8_lossy(&out.stderr));
+    if log.trim().is_empty() {
+        log = format!("`{command}` exited with {}", out.status);
+    }
+    Ok(Some(log))
+}
+
+fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<(bool, String)> {
+    let out = Command::new(prog)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .with_context(|| format!("running {prog} (is it installed?)"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text.trim().to_string()))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    match run(dir, "git", args)? {
+        (true, out) => Ok(out),
+        (false, out) => bail!("git {}: {out}", args.join(" ")),
+    }
+}
+
+/// merge-request: push, open (or reuse) the PR/MR, wait for CI, merge, update the folder.
+/// `body` is the PR description (the changed files); `title` names commit and PR.
+pub fn merge_request(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<FinishOutcome> {
+    let branch = wd.branch.as_deref().ok_or_else(|| anyhow!("this thread has no branch of its own"))?;
+    let Some(base) = worktree::current_branch(folder) else {
+        return Ok(FinishOutcome::NeedsYou("the project folder is not on a branch, so there is nothing to merge into".into()));
+    };
+    let Ok(remote) = git(folder, &["remote", "get-url", "origin"]) else {
+        return Ok(FinishOutcome::NeedsYou("the project has no remote named origin to open a merge request on".into()));
+    };
+    let wt = std::path::PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+    git(&wt, &["add", "-A"])?;
+    if !run(&wt, "git", &["diff", "--cached", "--quiet"])?.0 {
+        git(&wt, &["commit", "-q", "-m", title])?;
+    }
+    if let (false, out) = run(&wt, "git", &["push", "-q", "-u", "origin", branch])? {
+        return Ok(FinishOutcome::NeedsYou(format!("pushing {branch} failed: {}", tail(&out, 5))));
+    }
+    let gitlab = remote.contains("gitlab");
+    let url = if gitlab { glab_flow(&wt, branch, &base, title, body)? } else { gh_flow(&wt, branch, &base, title, body)? };
+    let url = match url {
+        Ok(url) => url,
+        Err(outcome) => return Ok(outcome),
+    };
+    // bring the merge into the local folder when that can't disturb the user's work
+    let _ = git(folder, &["fetch", "-q", "origin", &base]);
+    let clean = git(folder, &["status", "--porcelain"]).map(|s| s.is_empty()).unwrap_or(false);
+    if clean {
+        let _ = git(folder, &["merge", "-q", "--ff-only", &format!("origin/{base}")]);
+    }
+    Ok(FinishOutcome::Merged { url: Some(url) })
+}
+
+/// GitHub: Ok(Ok(url)) merged, Ok(Err(outcome)) stop there.
+fn gh_flow(dir: &Path, branch: &str, base: &str, title: &str, body: &str) -> Result<Result<String, FinishOutcome>> {
+    let url = match run(dir, "gh", &["pr", "view", branch, "--json", "url", "-q", ".url"])? {
+        (true, url) if !url.is_empty() => url.lines().last().unwrap_or_default().to_string(),
+        _ => {
+            let (ok, out) = run(dir, "gh", &["pr", "create", "--head", branch, "--base", base, "--title", title, "--body", body])?;
+            if !ok {
+                return Ok(Err(FinishOutcome::NeedsYou(format!("opening the pull request failed: {}", tail(&out, 5)))));
+            }
+            out.lines().last().unwrap_or_default().to_string()
+        }
+    };
+    let (passed, checks) = run(dir, "gh", &["pr", "checks", &url, "--watch", "--fail-fast"])?;
+    let none = checks.contains("no checks reported");
+    if !passed && !none {
+        let mut log = checks;
+        let id = run(dir, "gh", &["run", "list", "--branch", branch, "--limit", "1", "--json", "databaseId", "-q", ".[0].databaseId"])?;
+        if id.0 && !id.1.is_empty() {
+            if let Ok((_, failed)) = run(dir, "gh", &["run", "view", id.1.trim(), "--log-failed"]) {
+                log.push('\n');
+                log.push_str(&failed);
+            }
+        }
+        return Ok(Err(FinishOutcome::Failed { log }));
+    }
+    let (merged, out) = run(dir, "gh", &["pr", "merge", &url, "--merge"])?;
+    if !merged {
+        return Ok(Err(FinishOutcome::NeedsYou(format!("CI passed but merging failed: {}", tail(&out, 5)))));
+    }
+    Ok(Ok(url))
+}
+
+/// GitLab (not exercised by the test suite: no GitLab stub yet).
+fn glab_flow(dir: &Path, branch: &str, base: &str, title: &str, body: &str) -> Result<Result<String, FinishOutcome>> {
+    let (ok, out) = run(
+        dir,
+        "glab",
+        &["mr", "create", "--source-branch", branch, "--target-branch", base, "--title", title, "--description", body, "--yes"],
+    )?;
+    let url = out.split_whitespace().find(|w| w.starts_with("https://")).map(str::to_string);
+    let url = match (ok, url) {
+        (_, Some(u)) => u,
+        (false, None) => return Ok(Err(FinishOutcome::NeedsYou(format!("opening the merge request failed: {}", tail(&out, 5))))),
+        (true, None) => String::new(),
+    };
+    let (passed, log) = run(dir, "glab", &["ci", "status", "--branch", branch, "--live"])?;
+    if !passed {
+        return Ok(Err(FinishOutcome::Failed { log }));
+    }
+    let (merged, out) = run(dir, "glab", &["mr", "merge", branch, "--yes"])?;
+    if !merged {
+        return Ok(Err(FinishOutcome::NeedsYou(format!("CI passed but merging failed: {}", tail(&out, 5)))));
+    }
+    Ok(Ok(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_the_end() {
+        assert_eq!(tail("a\nb\nc", 2), "b\nc");
+        assert_eq!(tail("a", 5), "a");
+    }
+}
