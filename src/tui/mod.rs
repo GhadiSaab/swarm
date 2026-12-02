@@ -6,7 +6,7 @@ pub mod theme;
 mod thread;
 mod widgets;
 
-use crate::ipc::{self, ProjectSummary, ProjectView, Request, Response, ThreadView};
+use crate::ipc::{self, HomeInfo, ProjectSummary, ProjectView, Request, Response, ThreadView};
 use anyhow::Result;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
@@ -25,18 +25,26 @@ pub enum Screen {
     Thread(i64),
 }
 
+/// Side effect to apply on `ProjectScreen` when a project request succeeds.
+enum ProjectUpdate {
+    None,
+    Coordinator(String),
+    CoordinatorModel(Option<String>),
+}
+
 /// Results of daemon requests made off the UI thread.
 enum Msg {
     /// the event stream came back after the daemon went away: reload what's on screen
     Reconnected,
     Projects(Result<Vec<ProjectSummary>, String>),
+    HomeInfo(Result<HomeInfo, String>),
     Created(Result<ProjectSummary, String>),
     Opened(i64, Result<ProjectView, String>),
     ThreadOpened(i64, Result<ThreadView, String>),
-    /// a reply to a thread request (send) for thread `.0`
+    /// a reply to a thread request (send / model change) for thread `.0`
     ThreadDone(i64, Result<(), String>),
-    /// a reply to a project request (send / switch coordinator) for project `.0`
-    Done(i64, Result<Option<String>, String>),
+    /// a reply to a project request (send / switch coordinator / model) for project `.0`
+    Done(i64, Result<ProjectUpdate, String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -155,7 +163,7 @@ impl App {
     }
 
     /// Run a project request off the UI thread; the reply comes back as `Msg::Done`.
-    fn project_call(&self, id: i64, req: Request, ok: Option<String>) {
+    fn project_call(&self, id: i64, req: Request, ok: ProjectUpdate) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = match ipc::call(&req) {
@@ -186,6 +194,7 @@ impl App {
 
     fn run(mut self, term: &mut DefaultTerminal) -> Result<()> {
         self.refresh();
+        self.fetch_home_info();
         self.subscribe();
         let mut dirty = true;
         let mut drawn_tick = u64::MAX;
@@ -241,7 +250,20 @@ impl App {
         });
     }
 
-    fn create(&mut self, first_message: String) {
+    /// Reload Home's coordinator & model choices in the background.
+    fn fetch_home_info(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::HomeInfo) {
+                Ok(Response::HomeInfo(info)) => Ok(info),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::HomeInfo(r));
+        });
+    }
+
+    fn create(&mut self, first_message: String, coordinator: Option<String>, coordinator_model: Option<String>) {
         if self.home.busy {
             return;
         }
@@ -249,7 +271,12 @@ impl App {
         let tx = self.tx.clone();
         let folder = self.cwd.clone();
         std::thread::spawn(move || {
-            let r = match ipc::call(&Request::CreateProject { folder, first_message }) {
+            let r = match ipc::call(&Request::CreateProject {
+                folder,
+                first_message,
+                coordinator,
+                coordinator_model,
+            }) {
                 Ok(Response::Project(p)) => Ok(p),
                 Ok(_) => Err("unexpected reply from the daemon".to_string()),
                 Err(e) => Err(format!("{e:#}")),
@@ -271,6 +298,11 @@ impl App {
                     Err(e) => self.home.notice = Some(format!("can't reach swarm's background service: {e}")),
                 }
             }
+            Msg::HomeInfo(r) => {
+                if let Ok(info) = r {
+                    self.home.set_home_info(info);
+                }
+            }
             Msg::Created(r) => {
                 self.home.busy = false;
                 match r {
@@ -289,6 +321,7 @@ impl App {
             }
             Msg::Reconnected => {
                 self.refresh();
+                self.fetch_home_info();
                 if let Some(id) = self.project.as_ref().map(|p| p.id) {
                     self.fetch_project(id);
                 }
@@ -320,8 +353,9 @@ impl App {
             Msg::Done(id, r) => {
                 if let Some(p) = self.project.as_mut().filter(|p| p.id == id) {
                     match r {
-                        Ok(Some(harness)) => p.coordinator_set(harness),
-                        Ok(None) => {}
+                        Ok(ProjectUpdate::Coordinator(harness)) => p.coordinator_set(harness),
+                        Ok(ProjectUpdate::CoordinatorModel(model)) => p.coordinator_model_set(model),
+                        Ok(ProjectUpdate::None) => {}
                         Err(e) => p.notice = Some(e),
                     }
                 }
@@ -331,6 +365,9 @@ impl App {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
                         p.name = name.clone();
                     }
+                }
+                if let ipc::Event::ModelsDiscovered { harness, models } = &ev {
+                    self.home.on_models_discovered(harness, models);
                 }
                 if let Some(t) = self.thread.as_mut() {
                     t.on_event(ev.clone());
@@ -399,6 +436,7 @@ impl App {
             }
             if self.screen() == Screen::Home {
                 self.refresh();
+                self.fetch_home_info();
             }
         }
     }
@@ -470,15 +508,26 @@ impl App {
         match a {
             project::Action::None => {}
             project::Action::Back => self.back(),
-            project::Action::Send(text) => self.project_call(id, Request::SendToCoordinator { project: id, text }, None),
-            project::Action::SetCoordinator(h) => {
-                self.project_call(id, Request::SetCoordinator { project: id, harness: h.clone() }, Some(h))
+            project::Action::Send(text) => {
+                self.project_call(id, Request::SendToCoordinator { project: id, text }, ProjectUpdate::None)
             }
+            project::Action::SetCoordinator(h) => self.project_call(
+                id,
+                Request::SetCoordinator { project: id, harness: h.clone(), model: None },
+                ProjectUpdate::Coordinator(h),
+            ),
+            project::Action::SetCoordinatorModel(m) => self.project_call(
+                id,
+                Request::SetCoordinatorModel { project: id, model: m.clone() },
+                ProjectUpdate::CoordinatorModel(m),
+            ),
             project::Action::OpenThread(t) => self.open_thread(t),
-            project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, None),
-            project::Action::NewThread { harness, task } => {
-                self.project_call(id, Request::StartThread { project: id, harness, task, title: None }, None)
-            }
+            project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
+            project::Action::NewThread { harness, task, model } => self.project_call(
+                id,
+                Request::StartThread { project: id, harness, task, title: None, model },
+                ProjectUpdate::None,
+            ),
         }
     }
 
@@ -501,6 +550,13 @@ impl App {
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
+            thread::Action::SetModel(model) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::SetThreadModel { thread: id, model }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::ThreadDone(id, r));
+                });
+            }
         }
     }
 
@@ -508,7 +564,7 @@ impl App {
         match a {
             home::Action::None => {}
             home::Action::Quit => self.quit = true,
-            home::Action::Create(text) => self.create(text),
+            home::Action::Create { text, coordinator, model } => self.create(text, coordinator, model),
             // ignore opens while a create is in flight: it opens its own project
             home::Action::Open(id) if !self.home.busy => self.open(id),
             home::Action::Open(_) => {}

@@ -610,18 +610,43 @@ fn preamble(t: &Thread, project_name: &str) -> String {
     )
 }
 
+/// Change the model of thread `id` (`None` = harness default). Takes effect on its next turn.
+pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let project_id = {
+        let db = st.db();
+        let t = db.thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+        if t.model.as_deref() == model {
+            return Ok(());
+        }
+        db.conn.execute(
+            "UPDATE threads SET model = ?1, updated_at = ?2 WHERE id = ?3",
+            params![model, now(), id],
+        )?;
+        t.project_id
+    };
+    changed(st, id);
+    let note = match model {
+        Some(m) => format!("Model is now {m}. It takes over from the next message."),
+        None => "Model reset to default. It takes over from the next message.".to_string(),
+    };
+    coordinator::store_thread_message(st, project_id, id, Role::System, &note);
+    Ok(())
+}
+
 /// The thread's live agent, started (and its session resumed or created) when needed.
 async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHandle>, bool)> {
-    let current = slot.agent.lock().unwrap().clone();
-    if let Some(a) = current {
-        if !a.has_exited() {
-            return Ok((a, false));
-        }
-        slot.agent.lock().unwrap().take();
-    }
     let mut def = st.config.harness(&t.harness).ok_or_else(|| anyhow!("unknown harness `{}`", t.harness))?.clone();
     if t.model.is_some() {
         def.model = t.model.clone();
+    }
+    let current = slot.agent.lock().unwrap().clone();
+    if let Some(a) = current {
+        if !a.has_exited() && a.harness().model == def.model {
+            return Ok((a, false));
+        }
+        slot.agent.lock().unwrap().take();
+        a.shutdown().await;
     }
     let dir = t.workdir.clone().map(std::path::PathBuf::from).ok_or_else(|| anyhow!("thread #{} has no folder", t.id))?;
     let ask = projects::permission_policy(&st.db(), t.project_id) == crate::config::PermissionPolicy::Ask;
@@ -645,6 +670,7 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         let sid = agent.new_session().await?;
         st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;
     }
+    st.record_models(&t.harness, agent.discovered_models());
     let agent = Arc::new(agent);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))

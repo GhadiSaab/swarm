@@ -158,6 +158,8 @@ def ask_permission(sid, kind, title):
 session_cwd = None
 modes = [m for m in os.environ.get("FAKE_MODES", "").split(",") if m]
 current_mode = modes[0] if modes else None
+models = [m for m in os.environ.get("FAKE_MODELS", "").split(",") if m]
+current_model = models[0] if models else None
 
 
 def tools_turn(mid, sid, text):
@@ -248,10 +250,23 @@ for msg in messages():
             if modes:
                 result["modes"] = {"currentModeId": current_mode,
                                    "availableModes": [{"id": m, "name": m} for m in modes]}
+            if models:
+                result["configOptions"] = [{
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "currentValue": current_model,
+                    "options": [{"value": m, "name": m} for m in models],
+                }]
             send({"jsonrpc": "2.0", "id": mid, "result": result})
     elif method == "session/set_mode":
         current_mode = params.get("modeId")
         note(f"mode={current_mode}")
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            current_model = params.get("value")
+            note(f"model={current_model}")
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt":
         prompts += 1

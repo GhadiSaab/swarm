@@ -68,7 +68,14 @@ pub fn get(store: &Store, id: i64) -> Result<ProjectSummary> {
     Ok(store.conn.query_row(&sql, params![w, n, id], row_to_summary)?)
 }
 
-pub fn create(store: &Store, config: &Config, folder: &Path, first_message: &str) -> Result<ProjectSummary> {
+pub fn create(
+    store: &Store,
+    config: &Config,
+    folder: &Path,
+    first_message: &str,
+    coordinator: Option<&str>,
+    coordinator_model: Option<&str>,
+) -> Result<ProjectSummary> {
     let first_message = first_message.trim();
     if first_message.is_empty() {
         bail!("the first message is empty");
@@ -80,14 +87,25 @@ pub fn create(store: &Store, config: &Config, folder: &Path, first_message: &str
         bail!("folder path is not valid UTF-8: {}", folder.display());
     };
     let d = &config.defaults;
+    let coord = match coordinator.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(id) => {
+            if config.harness(id).is_some_and(|h| h.coordinator) {
+                id.to_string()
+            } else {
+                bail!("{id} can't be a coordinator");
+            }
+        }
+        None => d.coordinator.clone(),
+    };
+    let coord_model = coordinator_model.map(str::trim).filter(|m| !m.is_empty());
     let finish = serde_json::to_string(&d.finish_policy)?;
     let permission = serde_json::to_value(d.permission_policy)?.as_str().unwrap_or("auto").to_string();
     let t = now();
     let tx = store.conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO projects(name, folder, coordinator, finish_policy, permission_policy, created_at, last_active_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-        params![provisional_name(first_message), folder_str, d.coordinator, finish, permission, t],
+        "INSERT INTO projects(name, folder, coordinator, coordinator_model, finish_policy, permission_policy, created_at, last_active_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![provisional_name(first_message), folder_str, coord, coord_model, finish, permission, t],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(

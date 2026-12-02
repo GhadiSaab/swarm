@@ -10,6 +10,9 @@ pub struct HarnessDef {
     pub command: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// selectable models offered in the TUI model picker (merged with live-discovered models)
+    #[serde(default)]
+    pub models: Vec<String>,
     /// hex color, e.g. "#d97757"
     pub color: String,
     /// can act as a project coordinator (from the M0 spike)

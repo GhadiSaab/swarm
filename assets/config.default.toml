@@ -17,6 +17,7 @@ startup_timeout_secs = 60      # initialize / session/new / session/load
 id = "claude"
 name = "Claude"
 command = ["claude-code-acp"]
+models = ["sonnet", "opus", "haiku"]
 color = "#d97757"
 coordinator = true
 
@@ -24,6 +25,7 @@ coordinator = true
 id = "codex"
 name = "Codex"
 command = ["codex-acp"]
+models = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol"]
 color = "#10a37f"
 coordinator = true
 
@@ -31,6 +33,7 @@ coordinator = true
 id = "copilot"
 name = "Copilot"
 command = ["copilot", "--acp"]
+models = ["mai-code-2-flash", "claude-sonnet-4.5", "gpt-5"]
 color = "#8957e5"
 coordinator = true
 
@@ -38,6 +41,7 @@ coordinator = true
 id = "agy"
 name = "Antigravity"
 command = ["agy", "acp"]
+models = ["gemini-4-neon", "gemini-4-hydrogen"]
 color = "#4285f4"
 coordinator = true
 

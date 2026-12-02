@@ -1,7 +1,10 @@
 //! Home: starfield, "What are you working on?", the prompt, your projects.
 use super::theme;
-use super::widgets::{self, fit, fit_left, key_hints, put, put_centered, tilde, width, Spans, Starfield};
-use crate::ipc::ProjectSummary;
+use super::widgets::{
+    self, fit, fit_left, key_hints, put, put_centered, tilde, width, ModelHit, ModelMenu, ModelMenuAction, Spans,
+    Starfield,
+};
+use crate::ipc::{HarnessChoice, HomeInfo, ProjectSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -18,8 +21,21 @@ pub enum Focus {
 pub enum Action {
     None,
     Quit,
-    Create(String),
+    Create {
+        text: String,
+        coordinator: Option<String>,
+        model: Option<String>,
+    },
     Open(i64),
+}
+
+#[derive(Clone, PartialEq)]
+enum Hit {
+    CoordPicker,
+    ModelPicker,
+    Coordinator(String),
+    ModelPick(Option<String>),
+    ModelCustom,
 }
 
 pub struct Home {
@@ -38,8 +54,16 @@ pub struct Home {
     submitted: Vec<char>,
     /// tick of the last key press: the cursor stays solid while typing
     last_key_tick: u64,
+    /// selectable coordinators for a new project
+    coordinators: Vec<HarnessChoice>,
+    coordinator: String,
+    model: Option<String>,
+    coord_menu: bool,
+    coord_selected: usize,
+    model_menu: ModelMenu,
     // hit-testing, filled by `draw`
     rows: Vec<(Rect, i64)>,
+    hits: Vec<(Rect, Hit)>,
     prompt: Rect,
     stars: Option<Starfield>,
 }
@@ -57,9 +81,50 @@ impl Home {
             welcome: None,
             submitted: Vec::new(),
             last_key_tick: 0,
+            coordinators: Vec::new(),
+            coordinator: String::new(),
+            model: None,
+            coord_menu: false,
+            coord_selected: 0,
+            model_menu: ModelMenu::default(),
             rows: Vec::new(),
+            hits: Vec::new(),
             prompt: Rect::default(),
             stars: None,
+        }
+    }
+
+    pub fn set_home_info(&mut self, info: HomeInfo) {
+        self.coordinators = info.coordinators;
+        if self.coordinator.is_empty() || !self.coordinators.iter().any(|c| c.id == self.coordinator) {
+            self.coordinator = info.default_coordinator;
+            self.model = None;
+        }
+    }
+
+    pub fn on_models_discovered(&mut self, harness: &str, models: &[String]) {
+        if let Some(c) = self.coordinators.iter_mut().find(|c| c.id == harness) {
+            c.models = models.to_vec();
+        }
+    }
+
+    fn current_choice(&self) -> Option<&HarnessChoice> {
+        self.coordinators.iter().find(|c| c.id == self.coordinator)
+    }
+
+    fn current_models(&self) -> Vec<String> {
+        self.current_choice().map(|c| c.models.clone()).unwrap_or_default()
+    }
+
+    fn select_coordinator(&mut self, id: String) {
+        let Some(c) = self.coordinators.iter().find(|c| c.id == id) else { return };
+        if !c.available {
+            self.notice = Some(format!("{} isn't installed, so it can't be the coordinator yet.", c.name));
+            return;
+        }
+        if self.coordinator != id {
+            self.coordinator = id;
+            self.model = None;
         }
     }
 
@@ -113,13 +178,48 @@ impl Home {
             return Action::None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if k.code == KeyCode::Char('c') && ctrl {
+            return Action::Quit;
+        }
+        if self.model_menu.open {
+            let models = self.current_models();
+            if let ModelMenuAction::Picked(m) = self.model_menu.on_key(k, &models) {
+                self.model = m;
+            }
+            return Action::None;
+        }
+        if self.coord_menu {
+            let n = self.coordinators.len().max(1);
+            match k.code {
+                KeyCode::Esc => self.coord_menu = false,
+                KeyCode::Up => self.coord_selected = (self.coord_selected + n - 1) % n,
+                KeyCode::Down => self.coord_selected = (self.coord_selected + 1) % n,
+                KeyCode::Enter => {
+                    self.coord_menu = false;
+                    if let Some(c) = self.coordinators.get(self.coord_selected) {
+                        let id = c.id.clone();
+                        self.select_coordinator(id);
+                    }
+                }
+                _ => self.coord_menu = false,
+            }
+            return Action::None;
+        }
         match (k.code, self.focus) {
             (KeyCode::Char('c'), _) if ctrl => return Action::Quit,
+            (KeyCode::Tab, _) if !self.coordinators.is_empty() => {
+                self.coord_selected = self.coordinators.iter().position(|c| c.id == self.coordinator).unwrap_or(0);
+                self.coord_menu = true;
+            }
             (KeyCode::Enter, Focus::Prompt) => {
                 let text: String = self.input.iter().collect();
                 if !text.trim().is_empty() && !self.busy {
                     self.submitted = self.input.clone();
-                    return Action::Create(text.trim().to_string());
+                    return Action::Create {
+                        text: text.trim().to_string(),
+                        coordinator: (!self.coordinator.is_empty()).then(|| self.coordinator.clone()),
+                        model: self.model.clone(),
+                    };
                 }
             }
             (KeyCode::Enter, Focus::List) => {
@@ -182,6 +282,11 @@ impl Home {
     }
 
     pub fn on_paste(&mut self, s: &str) {
+        if self.model_menu.open {
+            let models = self.current_models();
+            self.model_menu.on_paste(s, &models);
+            return;
+        }
         self.focus = Focus::Prompt;
         for c in s.chars().filter(|c| !c.is_control()) {
             self.input.insert(self.cursor, c);
@@ -196,7 +301,48 @@ impl Home {
                 self.notice = None;
                 if self.help {
                     self.help = false;
-                } else if let Some((_, id)) = self.rows.iter().find(|(r, _)| r.contains(pos)) {
+                    return Action::None;
+                }
+                let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
+                let was_coord = self.coord_menu;
+                let was_model = self.model_menu.open;
+                self.coord_menu = false;
+                self.model_menu.close();
+                match hit {
+                    Some(Hit::Coordinator(id)) => {
+                        self.select_coordinator(id);
+                        return Action::None;
+                    }
+                    Some(Hit::ModelPick(m)) => {
+                        self.model = m;
+                        return Action::None;
+                    }
+                    Some(Hit::ModelCustom) => {
+                        let models = self.current_models();
+                        self.model_menu.open = true;
+                        self.model_menu.focus_custom(&models);
+                        return Action::None;
+                    }
+                    _ if was_coord || was_model => return Action::None,
+                    Some(Hit::CoordPicker) => {
+                        if !self.coordinators.is_empty() {
+                            self.coord_selected =
+                                self.coordinators.iter().position(|c| c.id == self.coordinator).unwrap_or(0);
+                            self.coord_menu = true;
+                        }
+                        return Action::None;
+                    }
+                    Some(Hit::ModelPicker) => {
+                        if !self.coordinators.is_empty() {
+                            let models = self.current_models();
+                            let cur = self.model.clone();
+                            self.model_menu.open(cur.as_deref(), &models);
+                        }
+                        return Action::None;
+                    }
+                    None => {}
+                }
+                if let Some((_, id)) = self.rows.iter().find(|(r, _)| r.contains(pos)) {
                     return Action::Open(*id);
                 } else if self.prompt.contains(pos) {
                     self.focus = Focus::Prompt;
@@ -222,6 +368,7 @@ impl Home {
         let area = f.area();
         let buf = f.buffer_mut();
         buf.set_style(area, theme::base());
+        self.hits.clear();
         let (w, h) = (area.width, area.height);
         if w < 20 || h < 8 {
             put_centered(buf, area, h / 2, &vec![("✧ swarm ✧", theme::bold(theme::GOLD))]);
@@ -230,7 +377,7 @@ impl Home {
         }
 
         // vertical rhythm (mockup ①): sky, wordmark, question, prompt, hint, list, keys
-        let top = (h / 4).max(1);
+        let top = (h / 4).max(2);
         let y_mark = top;
         let y_question = top + 2;
         let y_box = top + 3;
@@ -242,6 +389,52 @@ impl Home {
 
         let mut clear: Vec<Rect> = Vec::new();
 
+        // top-right coordinator + model pickers (same language as the project header)
+        let mut coord_px = area.right().saturating_sub(2);
+        let mut model_px = coord_px;
+        if !self.coordinators.is_empty() && h >= 10 {
+            let right = area.right().saturating_sub(2);
+            let shown_model = self
+                .model
+                .as_deref()
+                .or_else(|| self.current_choice().and_then(|c| c.model.as_deref()))
+                .unwrap_or("default");
+            let model_val = fit(shown_model, 22);
+            let model_text = format!("model: {model_val} ▾");
+            let coord_val = if self.coordinator.is_empty() { "…" } else { self.coordinator.as_str() };
+            let coord_text = format!("coordinator: {coord_val} ▾");
+            let mw = width(&model_text);
+            let cw = width(&coord_text);
+            let show_model = w >= cw + mw + 6;
+            let total_w = if show_model { cw + 2 + mw } else { cw };
+            let start_x = right.saturating_sub(total_w);
+            coord_px = start_x;
+            put(
+                buf,
+                start_x,
+                1,
+                right + 1,
+                &vec![
+                    ("coordinator: ", theme::mute()),
+                    (&coord_text["coordinator: ".len()..], theme::fg(theme::GOLD)),
+                ],
+            );
+            self.hits.push((Rect::new(start_x, 1, cw, 1), Hit::CoordPicker));
+            if show_model {
+                model_px = start_x + cw + 2;
+                let m_style = if self.model.is_some() { theme::fg(theme::GOLD) } else { theme::fg(theme::FG) };
+                put(
+                    buf,
+                    model_px,
+                    1,
+                    right + 1,
+                    &vec![("model: ", theme::mute()), (&model_text["model: ".len()..], m_style)],
+                );
+                self.hits.push((Rect::new(model_px, 1, mw, 1), Hit::ModelPicker));
+            }
+            clear.push(widgets::pad(Rect::new(start_x, 1, total_w, 1), 2, 0));
+        }
+
         // wordmark + question
         let mark = put_centered(buf, area, y_mark, &vec![("✧  s w a r m  ✧", theme::bold(theme::GOLD))]);
         clear.push(widgets::pad(mark, 3, 0));
@@ -249,7 +442,7 @@ impl Home {
         clear.push(widgets::pad(q, 2, 0));
 
         // prompt box
-        let focused = self.focus == Focus::Prompt && !self.help;
+        let focused = self.focus == Focus::Prompt && !self.help && !self.coord_menu && !self.model_menu.open;
         let boxr = Rect::new(col.x, y_box, col.width, 3).intersection(area);
         self.prompt = boxr;
         clear.push(widgets::pad(boxr, 2, 0));
@@ -346,8 +539,78 @@ impl Home {
             s.draw(buf, tick, &clear);
         }
 
+        if self.coord_menu {
+            self.draw_coord_menu(buf, area, coord_px);
+        }
+        if self.model_menu.open {
+            let models = self.current_models();
+            let def = self.current_choice().and_then(|c| c.model.as_deref());
+            let (_, mhits) = self.model_menu.draw(
+                buf,
+                area,
+                model_px,
+                2,
+                "model",
+                self.model.as_deref(),
+                def,
+                &models,
+                None,
+            );
+            for (r, h) in mhits {
+                self.hits.push((
+                    r,
+                    match h {
+                        ModelHit::Pick(m) => Hit::ModelPick(m),
+                        ModelHit::Custom => Hit::ModelCustom,
+                    },
+                ));
+            }
+        }
         if self.help {
             draw_help(buf, area);
+        }
+    }
+
+    fn draw_coord_menu(&mut self, buf: &mut ratatui::buffer::Buffer, area: Rect, px: u16) {
+        let inner_w = self
+            .coordinators
+            .iter()
+            .map(|c| width(&c.name) + 2 + width(&c.id) + 10)
+            .max()
+            .unwrap_or(10)
+            .max(24);
+        let w = (inner_w + 4).min(area.width.saturating_sub(2));
+        let h = (self.coordinators.len() as u16 + 2).min(area.height.saturating_sub(3));
+        let x = px.min(area.right().saturating_sub(w + 1));
+        let r = Rect::new(x, 2, w, h);
+        Clear.render(r, buf);
+        buf.set_style(r, theme::base());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::GOLD))
+            .title(ratatui::text::Span::styled(" coordinator ", theme::bold(theme::GOLD)))
+            .render(r, buf);
+        for (i, c) in self.coordinators.iter().enumerate() {
+            let y = r.y + 1 + i as u16;
+            if y + 1 >= r.bottom() {
+                break;
+            }
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            if i == self.coord_selected {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            let current = c.id == self.coordinator;
+            let mark = if current { "● " } else { "  " };
+            let name_style = if c.available { theme::bold(theme::FG) } else { theme::mute() };
+            let mut spans: Spans = vec![(mark, theme::fg(theme::GOLD)), (c.name.as_str(), name_style)];
+            if current {
+                spans.push(("  current", theme::mute()));
+            }
+            if !c.available {
+                spans.push(("  not installed", theme::fg(theme::PINK)));
+            }
+            put(buf, r.x + 2, y, r.right() - 1, &spans);
+            self.hits.push((row, Hit::Coordinator(c.id.clone())));
         }
     }
 
@@ -438,10 +701,11 @@ fn project_star(p: &ProjectSummary, tick: u64) -> (&'static str, Style) {
 }
 
 fn draw_help(buf: &mut ratatui::buffer::Buffer, area: Rect) {
-    let lines: [(&str, &str); 6] = [
+    let lines: [(&str, &str); 7] = [
         ("⏎", "start a new project from what you typed"),
         ("⏎", "open the highlighted project"),
         ("↑↓", "pick a project (or click it)"),
+        ("tab", "pick coordinator (or click coordinator / model at top right)"),
         ("esc", "go back, or clear what you typed"),
         ("q", "quit, while a project is highlighted and nothing is typed"),
         ("ctrl+c", "quit"),

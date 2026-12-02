@@ -71,14 +71,14 @@ pub struct Store {
 }
 
 /// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, folder TEXT NOT NULL,
   coordinator TEXT NOT NULL, finish_policy TEXT NOT NULL, permission_policy TEXT NOT NULL,
   created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, acp_session_id TEXT,
-  seen_message_id INTEGER NOT NULL DEFAULT 0);
+  seen_message_id INTEGER NOT NULL DEFAULT 0, coordinator_model TEXT);
 CREATE TABLE IF NOT EXISTS threads(
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT,
@@ -189,6 +189,15 @@ impl Store {
                  UPDATE projects SET seen_message_id = coalesce((SELECT max(id) FROM messages m WHERE m.project_id = projects.id), 0);",
             )?;
         }
+        // v7: per-project coordinator model override (NULL = harness default)
+        let has_coord_model: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = 'coordinator_model'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_coord_model {
+            conn.execute_batch("ALTER TABLE projects ADD COLUMN coordinator_model TEXT;")?;
+        }
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;")?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
@@ -203,6 +212,8 @@ pub struct Project {
     pub folder: std::path::PathBuf,
     /// harness id of the coordinator
     pub coordinator: String,
+    /// optional model override for the coordinator (None = harness default)
+    pub coordinator_model: Option<String>,
     /// the coordinator's ACP session on that harness, if one was started
     pub acp_session_id: Option<String>,
 }
@@ -274,7 +285,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
 impl Store {
     pub fn project(&self, id: i64) -> Result<Project> {
         Ok(self.conn.query_row(
-            "SELECT id, name, folder, coordinator, acp_session_id FROM projects WHERE id = ?1",
+            "SELECT id, name, folder, coordinator, coordinator_model, acp_session_id FROM projects WHERE id = ?1",
             [id],
             |r| {
                 Ok(Project {
@@ -282,7 +293,8 @@ impl Store {
                     name: r.get(1)?,
                     folder: r.get::<_, String>(2)?.into(),
                     coordinator: r.get(3)?,
-                    acp_session_id: r.get(4)?,
+                    coordinator_model: r.get(4)?,
+                    acp_session_id: r.get(5)?,
                 })
             },
         )?)
@@ -333,7 +345,7 @@ mod tests {
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
         for col in ["kind", "base", "finish", "changes"] {
             let has: bool = s
                 .conn

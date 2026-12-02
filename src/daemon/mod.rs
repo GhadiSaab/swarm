@@ -7,11 +7,12 @@ pub mod tools;
 pub mod worktree;
 
 use crate::acp::{AgentHandle, AgentOptions, Permissions};
-use crate::config::Config;
-use crate::ipc::{Event, ProjectView, Request, Response};
+use crate::config::{Config, HarnessDef};
+use crate::ipc::{Event, HarnessChoice, HomeInfo, ProjectView, Request, Response};
 use crate::{paths, store};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -31,11 +32,71 @@ pub struct State {
     pub threads: threads::Threads,
     /// TUIs connected right now (open `Subscribe` streams): 0 means the user is away
     pub watchers: std::sync::atomic::AtomicUsize,
+    /// Models discovered live from spawned agents (keyed by harness id).
+    pub discovered_models: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl State {
     pub fn db(&self) -> std::sync::MutexGuard<'_, store::Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn record_models(&self, harness: &str, models: Vec<String>) {
+        if models.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut map = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(harness.to_string()).or_default();
+            let mut added = false;
+            for m in models {
+                if !entry.iter().any(|x| x == &m) {
+                    entry.push(m);
+                    added = true;
+                }
+            }
+            added
+        };
+        if changed {
+            let all = self.models_for(harness);
+            let _ = self.bus.send(Event::ModelsDiscovered { harness: harness.to_string(), models: all });
+        }
+    }
+
+    /// Selectable models for a harness: live-discovered models merged with config defaults.
+    pub fn models_for(&self, harness: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |s: &str| {
+            let s = s.trim();
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        };
+        if let Some(live) = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).get(harness) {
+            for m in live {
+                push(m);
+            }
+        }
+        if let Some(def) = self.config.harness(harness) {
+            if let Some(m) = &def.model {
+                push(m);
+            }
+            for m in &def.models {
+                push(m);
+            }
+        }
+        out
+    }
+
+    pub fn harness_choice(&self, h: &HarnessDef) -> HarnessChoice {
+        HarnessChoice {
+            id: h.id.clone(),
+            name: h.name.clone(),
+            color: h.color.clone(),
+            available: h.command.first().is_some_and(|c| which(c)),
+            model: h.model.clone(),
+            models: self.models_for(&h.id),
+        }
     }
 }
 
@@ -67,7 +128,8 @@ fn harnesses(st: &State) -> Value {
             let ok = !first.is_empty() && which(first);
             let mut v = json!({
                 "id": h.id, "name": h.name, "command": h.command, "model": h.model,
-                "color": h.color, "coordinator": h.coordinator, "available": ok,
+                "models": st.models_for(&h.id), "color": h.color, "coordinator": h.coordinator,
+                "available": ok,
             });
             if !ok {
                 v["reason"] = json!(format!("command not found: {first}"));
@@ -107,8 +169,22 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = projects::list(&st.db()).map(Response::Projects);
                 send(&mut w, &reply(r)).await
             }
-            Request::CreateProject { folder, first_message } => {
-                let r = projects::create(&st.db(), &st.config, &folder, &first_message);
+            Request::HomeInfo => {
+                let info = HomeInfo {
+                    default_coordinator: st.config.defaults.coordinator.clone(),
+                    coordinators: coordinator::choices_for(&st),
+                };
+                send(&mut w, &reply(Ok(Response::HomeInfo(info)))).await
+            }
+            Request::CreateProject { folder, first_message, coordinator, coordinator_model } => {
+                let r = projects::create(
+                    &st.db(),
+                    &st.config,
+                    &folder,
+                    &first_message,
+                    coordinator.as_deref(),
+                    coordinator_model.as_deref(),
+                );
                 if let Ok(p) = &r {
                     // the coordinator starts right away with the first message
                     let first: Option<(i64, String)> = st
@@ -131,8 +207,16 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = coordinator::send(&st, project, &text).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
-            Request::SetCoordinator { project, harness } => {
-                let r = coordinator::set_coordinator(&st, project, &harness).map(|_| Response::Ok);
+            Request::SetCoordinator { project, harness, model } => {
+                let r = coordinator::set_coordinator(&st, project, &harness, model.as_deref()).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetCoordinatorModel { project, model } => {
+                let r = coordinator::set_coordinator_model(&st, project, model.as_deref()).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetThreadModel { thread, model } => {
+                let r = threads::set_model(&st, thread, model.as_deref()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::Tool { project, name, args } => {
@@ -176,9 +260,10 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::apply(&st, id).map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
-            Request::StartThread { project, harness, task, title } => {
+            Request::StartThread { project, harness, task, title, model } => {
                 let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| threads::title_from(&task));
-                let r = threads::start(&st, project, &title, &harness, &task, None, false, store::Role::User).map(|_| Response::Ok);
+                let r = threads::start(&st, project, &title, &harness, &task, model.as_deref(), false, store::Role::User)
+                    .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::Chat { harness, text } => {
@@ -225,7 +310,8 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
     Ok(Response::ProjectView(ProjectView {
         project,
         coordinator: p.coordinator,
-        coordinators: coordinator::choices(&st.config),
+        coordinator_model: p.coordinator_model,
+        coordinators: coordinator::choices_for(st),
         messages: coordinator::messages(&db, id)?,
         busy: st.coordinators.busy(id),
         threads: db.threads(id)?,
@@ -234,14 +320,9 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
             .harnesses
             .iter()
             .filter(|h| h.command.first().is_some_and(|c| which(c)))
-            .map(|h| crate::ipc::HarnessChoice { id: h.id.clone(), name: h.name.clone(), color: h.color.clone(), available: h.command.first().is_some_and(|c| which(c)) })
+            .map(|h| st.harness_choice(h))
             .collect(),
-        names: st
-            .config
-            .harnesses
-            .iter()
-            .map(|h| crate::ipc::HarnessChoice { id: h.id.clone(), name: h.name.clone(), color: h.color.clone(), available: h.command.first().is_some_and(|c| which(c)) })
-            .collect(),
+        names: st.config.harnesses.iter().map(|h| st.harness_choice(h)).collect(),
     }))
 }
 
@@ -249,8 +330,11 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
     let db = st.db();
     let thread = db.thread(id).map_err(|_| anyhow::anyhow!("no thread {id}"))?;
     let project_name = db.project(thread.project_id)?.name;
-    let harness_name = st.config.harness(&thread.harness).map(|h| h.name.clone()).unwrap_or_else(|| thread.harness.clone());
-    let harness_color = st.config.harness(&thread.harness).map(|h| h.color.clone()).unwrap_or_default();
+    let harness_def = st.config.harness(&thread.harness);
+    let harness_name = harness_def.map(|h| h.name.clone()).unwrap_or_else(|| thread.harness.clone());
+    let harness_color = harness_def.map(|h| h.color.clone()).unwrap_or_default();
+    let default_model = harness_def.and_then(|h| h.model.clone());
+    let models = st.models_for(&thread.harness);
     Ok(Response::ThreadView(crate::ipc::ThreadView {
         messages: coordinator::thread_messages(&db, id)?,
         activity: st.threads.activity(id),
@@ -258,6 +342,8 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
         project_name,
         harness_name,
         harness_color,
+        default_model,
+        models,
     }))
 }
 
@@ -382,6 +468,7 @@ pub fn run() -> Result<()> {
             coordinators: coordinator::Coordinators::default(),
             threads: threads::Threads::default(),
             watchers: std::sync::atomic::AtomicUsize::new(0),
+            discovered_models: Mutex::new(HashMap::new()),
         });
         threads::mark_interrupted(&st);
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

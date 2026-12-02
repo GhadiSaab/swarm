@@ -74,14 +74,15 @@ wait_for 'hello there coordinator' 5 || fail "first message not in the chat"
 assert_screen 'You' || fail "no 'You' label"
 pid="$(ctl projects | jq -r '.projects[0].id')"
 
-# 2. the first message went to the coordinator (started on create, cwd = project folder);
+# 2. the first message went to the coordinator (started on create, in its own folder);
 #    fake-a hangs on it → busy indicator, then the idle timeout ends the turn with an error
 wait_for 'thinking' 10 || fail "streamed coordinator text not shown"
 assert_screen '◉ Coordinator' || fail "no coordinator label"
 assert_screen 'coordinator is working' || fail "busy indicator not shown"
 wait_for 'no activity from fake-a' 15 || fail "turn error not shown"
-grep -qx "cwd=$work" "$flog" || fail "coordinator session cwd is not the project folder: $(cat "$flog")"
-grep -qx "proc_cwd=$work" "$flog" || fail "coordinator process cwd is not the project folder"
+coord_dir="$XDG_DATA_HOME/swarm/projects/$pid/coordinator"
+grep -qx "cwd=$coord_dir" "$flog" || fail "coordinator session cwd is not its own folder: $(cat "$flog")"
+grep -qx "proc_cwd=$coord_dir" "$flog" || fail "coordinator process cwd is not its own folder"
 
 # 3. the next message reuses the same agent; the stale chunk from the cancelled turn
 #    (sent 1.5 s after the cancel) must not leak into the new turn

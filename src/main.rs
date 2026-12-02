@@ -70,6 +70,17 @@ enum CtlCmd {
     },
     /// Whether a project's threads ask before editing or running commands: auto | ask
     Permissions { project: String, policy: String },
+    /// Change a project's coordinator harness (and optional --model)
+    Coordinator {
+        project: String,
+        harness: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Change a project's coordinator model (pass `default` to reset)
+    Model { project: String, model: String },
+    /// Change thread #<number>'s model (pass `default` to reset)
+    ThreadModel { project: String, number: i64, model: String },
     /// Send one prompt to a harness (fresh temp dir, auto-approve) and stream the reply
     Chat {
         #[arg(long)]
@@ -164,6 +175,18 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             };
             ipc::Request::SetPermissionPolicy { project: project_id(&project)?, policy }
         }
+        CtlCmd::Coordinator { project, harness, model } => {
+            let model = model.filter(|m| !m.eq_ignore_ascii_case("default") && !m.trim().is_empty());
+            ipc::Request::SetCoordinator { project: project_id(&project)?, harness, model }
+        }
+        CtlCmd::Model { project, model } => {
+            let model = (!model.eq_ignore_ascii_case("default") && !model.trim().is_empty()).then_some(model);
+            ipc::Request::SetCoordinatorModel { project: project_id(&project)?, model }
+        }
+        CtlCmd::ThreadModel { project, number, model } => {
+            let model = (!model.eq_ignore_ascii_case("default") && !model.trim().is_empty()).then_some(model);
+            ipc::Request::SetThreadModel { thread: thread_id(project_id(&project)?, number)?, model }
+        }
         CtlCmd::Send { project, text } => ipc::Request::SendToCoordinator { project: project_id(&project)?, text },
         CtlCmd::ThreadSend { project, number, text } => {
             ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text }
@@ -240,7 +263,10 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         ipc::Request::SendToCoordinator { .. }
         | ipc::Request::SendToThread { .. }
         | ipc::Request::SetFinishPolicy { .. }
-        | ipc::Request::SetPermissionPolicy { .. } => {
+        | ipc::Request::SetPermissionPolicy { .. }
+        | ipc::Request::SetCoordinator { .. }
+        | ipc::Request::SetCoordinatorModel { .. }
+        | ipc::Request::SetThreadModel { .. } => {
             typed(resp)?;
             println!("sent");
         }

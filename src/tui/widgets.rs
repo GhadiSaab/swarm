@@ -624,6 +624,217 @@ pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style:
     }
 }
 
+// ---------------------------------------------------------------- model menu
+
+/// Click targets emitted by `ModelMenu::draw`.
+#[derive(Clone, PartialEq)]
+pub enum ModelHit {
+    /// Pick `None` (default) or `Some(model_id)`.
+    Pick(Option<String>),
+    /// Focus the inline custom-model text input.
+    Custom,
+}
+
+/// Outcome of a keypress while `ModelMenu` is open.
+pub enum ModelMenuAction {
+    None,
+    Closed,
+    Picked(Option<String>),
+}
+
+/// Reusable dropdown menu for picking a harness model (default, known/discovered list,
+/// or typing any custom model ID inline).
+#[derive(Default)]
+pub struct ModelMenu {
+    pub open: bool,
+    selected: usize,
+    pub custom: TextInput,
+}
+
+impl ModelMenu {
+    pub fn open(&mut self, current: Option<&str>, choices: &[String]) {
+        self.open = true;
+        self.custom.clear();
+        self.selected = match current {
+            None => 0,
+            Some(cur) => match choices.iter().position(|c| c == cur) {
+                Some(i) => i + 1,
+                None => {
+                    self.custom.insert_str(cur);
+                    choices.len() + 1
+                }
+            },
+        };
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn focus_custom(&mut self, choices: &[String]) {
+        self.selected = choices.len() + 1;
+    }
+
+    pub fn on_paste(&mut self, s: &str, choices: &[String]) {
+        self.selected = choices.len() + 1;
+        self.custom.insert_str(s);
+    }
+
+    pub fn on_key(&mut self, k: ratatui::crossterm::event::KeyEvent, choices: &[String]) -> ModelMenuAction {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let custom_idx = choices.len() + 1;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => {
+                self.open = false;
+                return ModelMenuAction::Closed;
+            }
+            KeyCode::Up => {
+                self.selected = if self.selected == 0 { custom_idx } else { self.selected - 1 };
+            }
+            KeyCode::Down => {
+                self.selected = if self.selected >= custom_idx { 0 } else { self.selected + 1 };
+            }
+            KeyCode::Enter => {
+                let picked = if self.selected == 0 {
+                    Some(None)
+                } else if self.selected <= choices.len() {
+                    Some(Some(choices[self.selected - 1].clone()))
+                } else {
+                    let t = self.custom.text().trim().to_string();
+                    if t.is_empty() { None } else { Some(Some(t)) }
+                };
+                if let Some(p) = picked {
+                    self.open = false;
+                    return ModelMenuAction::Picked(p);
+                }
+            }
+            KeyCode::Char(_) if !ctrl => {
+                self.selected = custom_idx;
+                self.custom.on_key(k);
+            }
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                if self.selected == custom_idx =>
+            {
+                self.custom.on_key(k);
+            }
+            _ => {
+                if self.selected == custom_idx {
+                    self.custom.on_key(k);
+                }
+            }
+        }
+        ModelMenuAction::None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        anchor_x: u16,
+        anchor_y: u16,
+        title: &str,
+        current: Option<&str>,
+        default_model: Option<&str>,
+        choices: &[String],
+        footer: Option<&str>,
+    ) -> (Rect, Vec<(Rect, ModelHit)>) {
+        use ratatui::widgets::{Block, BorderType, Clear, Widget};
+        let custom_idx = choices.len() + 1;
+        let def_label = match default_model {
+            Some(m) => format!("default ({m})"),
+            None => "default".to_string(),
+        };
+        let max_choice = choices.iter().map(|c| width(c)).max().unwrap_or(0);
+        let footer_w = footer.map(width).unwrap_or(0);
+        let inner_w = width(&def_label)
+            .max(max_choice)
+            .max(width(title) + 2)
+            .max(footer_w)
+            .max(24)
+            + 6;
+        let w = (inner_w + 2).min(area.width.saturating_sub(2));
+        // rows: default + choices + custom input + optional footer + 2 borders
+        let extra_footer = u16::from(footer.is_some());
+        let h = (choices.len() as u16 + 2 + extra_footer + 2).min(area.height.saturating_sub(anchor_y + 1));
+        let x = anchor_x.min(area.right().saturating_sub(w + 1));
+        let r = Rect::new(x, anchor_y, w, h);
+        Clear.render(r, buf);
+        buf.set_style(r, theme::base());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::GOLD))
+            .title(ratatui::text::Span::styled(format!(" {title} "), theme::bold(theme::GOLD)))
+            .render(r, buf);
+
+        let mut hits = Vec::new();
+        let inner_x = r.x + 2;
+        let inner_r = r.right().saturating_sub(1);
+        let max_y = r.bottom().saturating_sub(1 + extra_footer);
+
+        // row 0: default
+        let mut y = r.y + 1;
+        if y < max_y {
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            if self.selected == 0 {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            let mark = if current.is_none() { "● " } else { "  " };
+            let spans: Spans = vec![
+                (mark, theme::fg(theme::GOLD)),
+                (def_label.as_str(), if current.is_none() { theme::bold(theme::FG) } else { theme::fg(theme::FG) }),
+            ];
+            put(buf, inner_x, y, inner_r, &spans);
+            hits.push((row, ModelHit::Pick(None)));
+            y += 1;
+        }
+
+        // rows 1..=choices.len()
+        for (i, m) in choices.iter().enumerate() {
+            if y + 1 >= max_y {
+                break; // keep last row for custom input
+            }
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            if self.selected == i + 1 {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            let is_cur = current == Some(m.as_str());
+            let mark = if is_cur { "● " } else { "  " };
+            let spans: Spans = vec![
+                (mark, theme::fg(theme::GOLD)),
+                (m.as_str(), if is_cur { theme::bold(theme::FG) } else { theme::fg(theme::FG) }),
+            ];
+            put(buf, inner_x, y, inner_r, &spans);
+            hits.push((row, ModelHit::Pick(Some(m.clone()))));
+            y += 1;
+        }
+
+        // custom input row
+        if y < max_y {
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            let focused = self.selected == custom_idx;
+            if focused {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            buf.set_string(inner_x, y, "›", theme::fg(if focused { theme::GOLD } else { theme::MUTE }));
+            let tx = inner_x + 2;
+            let tw = inner_r.saturating_sub(tx);
+            self.custom.draw(buf, tx, y, tw, focused, "custom model…");
+            hits.push((row, ModelHit::Custom));
+        }
+
+        if let Some(foot) = footer {
+            let fy = r.bottom().saturating_sub(2);
+            if fy > r.y {
+                let s = fit(foot, r.width.saturating_sub(4));
+                put(buf, inner_x, fy, inner_r, &vec![(s.as_str(), theme::mute())]);
+            }
+        }
+        (r, hits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::wrap;

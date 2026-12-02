@@ -21,16 +21,34 @@ pub enum Request {
     },
     /// All projects, most recently active first → `Response::Projects`.
     ListProjects,
+    /// Home screen bootstrap: default coordinator + coordinator choices with models → `Response::HomeInfo`.
+    HomeInfo,
     /// New project in `folder`; `first_message` is stored as its first user message
-    /// → `Response::Project`.
-    CreateProject { folder: PathBuf, first_message: String },
+    /// → `Response::Project`. Optional `coordinator` / `coordinator_model` override defaults.
+    CreateProject {
+        folder: PathBuf,
+        first_message: String,
+        #[serde(default)]
+        coordinator: Option<String>,
+        #[serde(default)]
+        coordinator_model: Option<String>,
+    },
     /// Everything the project screen shows → `Response::ProjectView`. Does not start a turn.
     OpenProject { id: i64 },
     /// Store `text` as a user message and hand it to the project's coordinator
     /// (started on demand) → `Response::Ok`; the reply streams as `Event::Message`.
     SendToCoordinator { project: i64, text: String },
-    /// Switch the project's coordinator harness; takes effect with the next message.
-    SetCoordinator { project: i64, harness: String },
+    /// Switch the project's coordinator harness (and optional model); takes effect with the next message.
+    SetCoordinator {
+        project: i64,
+        harness: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Switch the project's coordinator model (`None` = harness default); preserves session.
+    SetCoordinatorModel { project: i64, model: Option<String> },
+    /// Switch a thread's model (`None` = harness default); preserves session.
+    SetThreadModel { thread: i64, model: Option<String> },
     /// A coordinator tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
     Tool {
         project: i64,
@@ -64,6 +82,8 @@ pub enum Request {
         task: String,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
 }
 
@@ -74,6 +94,7 @@ pub enum Response {
     Ok,
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
+    HomeInfo(HomeInfo),
     ProjectView(ProjectView),
     Threads(Vec<crate::store::Thread>),
     Messages(Vec<MessageView>),
@@ -81,6 +102,13 @@ pub enum Response {
     ThreadView(ThreadView),
     /// what an action did, in plain words
     Note(String),
+}
+
+/// Home screen coordinator defaults and choices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeInfo {
+    pub default_coordinator: String,
+    pub coordinators: Vec<HarnessChoice>,
 }
 
 /// The thread screen's initial state.
@@ -97,6 +125,12 @@ pub struct ThreadView {
     pub messages: Vec<MessageView>,
     /// the tool call running right now, if any ("Running tests…")
     pub activity: Option<String>,
+    /// configured default model of the thread's harness (when thread.model is None)
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// selectable models for the thread's harness (config + live-discovered)
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 /// The project screen's initial state.
@@ -105,6 +139,9 @@ pub struct ProjectView {
     pub project: ProjectSummary,
     /// harness id of the current coordinator
     pub coordinator: String,
+    /// optional model override for the coordinator (None = harness default)
+    #[serde(default)]
+    pub coordinator_model: Option<String>,
     /// harnesses that can coordinate (the header dropdown)
     pub coordinators: Vec<HarnessChoice>,
     /// oldest first
@@ -132,6 +169,12 @@ pub struct HarnessChoice {
     /// its command is installed (the coordinator dropdown greys out the rest)
     #[serde(default = "yes")]
     pub available: bool,
+    /// configured default model for this harness (if any)
+    #[serde(default)]
+    pub model: Option<String>,
+    /// selectable models (configured + live-discovered)
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -202,6 +245,10 @@ pub enum Event {
     Thread(crate::store::Thread),
     /// The coordinator renamed the project.
     ProjectRenamed { project: i64, name: String },
+    /// The project's coordinator harness or model changed.
+    CoordinatorChanged { project: i64, harness: String, model: Option<String> },
+    /// Live-discovered models for a harness (broadcast so open pickers update immediately).
+    ModelsDiscovered { harness: String, models: Vec<String> },
     /// A line of a thread's own transcript was added or grew (streaming text, file
     /// edits, finished tool calls). Same `id` = same message, body so far.
     ThreadMessage(MessageView),
@@ -222,6 +269,7 @@ impl Event {
             Event::CoordinatorBusy { project, .. } => Some(*project),
             Event::Thread(t) => Some(t.project_id),
             Event::ProjectRenamed { project, .. } => Some(*project),
+            Event::CoordinatorChanged { project, .. } => Some(*project),
             Event::ThreadMessage(m) => Some(m.project_id),
             Event::ThreadActivity { project, .. } => Some(*project),
             _ => None,

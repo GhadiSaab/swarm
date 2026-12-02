@@ -375,6 +375,8 @@ pub struct AgentHandle {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     session: Mutex<Option<SessionId>>,
     load_supported: bool,
+    /// Model IDs advertised by the agent in `session/new` / `session/load`.
+    discovered_models: Mutex<Vec<String>>,
     /// The unanswered prompt of a turn that ended on the idle timeout. The next turn
     /// waits for it so the cancelled turn's late updates can't land in the new one.
     stale_turn: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -564,6 +566,7 @@ impl AgentHandle {
             stop: Mutex::new(Some(stop_tx)),
             session: Mutex::new(None),
             load_supported: false,
+            discovered_models: Mutex::new(Vec::new()),
             stale_turn: Mutex::new(None),
         };
         let init = h
@@ -590,6 +593,18 @@ impl AgentHandle {
         &self.def
     }
 
+    /// Model IDs advertised by this agent during `session/new` / `session/load`.
+    pub fn discovered_models(&self) -> Vec<String> {
+        self.discovered_models.lock().unwrap().clone()
+    }
+
+    fn record_models(&self, resp: &Value) {
+        let found = extract_models(resp);
+        if !found.is_empty() {
+            *self.discovered_models.lock().unwrap() = found;
+        }
+    }
+
     /// The agent process is gone (crashed, killed, or shut down).
     /// The agent's process id (its process group leader).
     pub fn pid(&self) -> i32 {
@@ -614,6 +629,7 @@ impl AgentHandle {
 
     pub async fn new_session(&self) -> Result<SessionId> {
         let resp = self.session_new().await?;
+        self.record_models(&resp);
         let mut sid = resp["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
         if let Some(m) = self.def.model.clone() {
             match self.apply_model(&sid, &m, &resp).await {
@@ -681,6 +697,7 @@ impl AgentHandle {
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.shared.replaying.store(false, Ordering::Relaxed);
         let resp = r?;
+        self.record_models(&resp);
         if let Some(m) = self.def.model.clone() {
             if let Err(e) = self.apply_model(&id, &m, &resp).await {
                 if !(self.kind == Kind::Claude && self.cwd.join(".claude/settings.json").is_file()) {
@@ -907,6 +924,39 @@ fn tail_suffix(s: &str) -> String {
     }
 }
 
+/// Model IDs advertised in an ACP `session/new` or `session/load` response:
+/// `models.availableModels[*].modelId` (Claude-style) or `configOptions[id="model"].options[*].value`.
+fn extract_models(resp: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(arr) = resp["models"]["availableModels"].as_array() {
+        for m in arr {
+            if let Some(id) = m["modelId"].as_str() {
+                push(id);
+            }
+        }
+    }
+    if let Some(opts) = resp["configOptions"].as_array() {
+        for o in opts {
+            if o["id"].as_str() == Some("model") {
+                if let Some(vals) = o["options"].as_array() {
+                    for v in vals {
+                        if let Some(id) = v["value"].as_str().or_else(|| v["id"].as_str()) {
+                            push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +967,7 @@ mod tests {
             name: "Fake".into(),
             command: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e/fake-acp-agent.py").into()],
             model: None,
+            models: Vec::new(),
             color: "#000000".into(),
             coordinator: false,
             env: [("FAKE_MODE".to_string(), mode.to_string())].into_iter().collect(),

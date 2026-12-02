@@ -162,13 +162,26 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
-/// Harnesses the dropdown offers.
+/// Harnesses the dropdown offers (unit tests).
+#[cfg(test)]
 pub fn choices(cfg: &Config) -> Vec<HarnessChoice> {
     cfg.harnesses
         .iter()
         .filter(|h| h.coordinator)
-        .map(|h| HarnessChoice { id: h.id.clone(), name: h.name.clone(), color: h.color.clone(), available: h.command.first().is_some_and(|c| super::which(c)) })
+        .map(|h| HarnessChoice {
+            id: h.id.clone(),
+            name: h.name.clone(),
+            color: h.color.clone(),
+            available: h.command.first().is_some_and(|c| super::which(c)),
+            model: h.model.clone(),
+            models: h.models.clone(),
+        })
         .collect()
+}
+
+/// Harnesses the dropdown offers, enriched with live-discovered models.
+pub fn choices_for(st: &State) -> Vec<HarnessChoice> {
+    st.config.harnesses.iter().filter(|h| h.coordinator).map(|h| st.harness_choice(h)).collect()
 }
 
 #[derive(Default)]
@@ -463,24 +476,75 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
     }
 }
 
-/// Switch the coordinator harness; the next message starts a session on it.
-pub fn set_coordinator(st: &State, project: i64, harness: &str) -> Result<()> {
+/// Switch the coordinator harness (and optional model); the next message starts a session on it.
+pub fn set_coordinator(st: &State, project: i64, harness: &str, model: Option<&str>) -> Result<()> {
     let Some(def) = st.config.harness(harness).filter(|h| h.coordinator) else {
         bail!("{harness} can't be a coordinator");
     };
     let name = def.name.clone();
-    {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let harness_changed = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
         if p.coordinator == harness {
+            if p.coordinator_model.as_deref() == model {
+                return Ok(());
+            }
+            drop(db);
+            return set_coordinator_model(st, project, model);
+        }
+        db.conn.execute(
+            "UPDATE projects SET coordinator = ?1, coordinator_model = ?2, acp_session_id = NULL WHERE id = ?3",
+            params![harness, model, project],
+        )?;
+        true
+    };
+    if harness_changed {
+        publish(
+            st,
+            Event::CoordinatorChanged {
+                project,
+                harness: harness.to_string(),
+                model: model.map(str::to_string),
+            },
+        );
+        let msg = match model {
+            Some(m) => format!("Coordinator is now {name} ({m}). It takes over from your next message."),
+            None => format!("Coordinator is now {name}. It takes over from your next message."),
+        };
+        note(st, project, &msg);
+    }
+    Ok(())
+}
+
+/// Switch the project's coordinator model (`None` = harness default); preserves the session.
+pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> Result<()> {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let harness = {
+        let db = st.db();
+        let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        if p.coordinator_model.as_deref() == model {
             return Ok(());
         }
         db.conn.execute(
-            "UPDATE projects SET coordinator = ?1, acp_session_id = NULL WHERE id = ?2",
-            params![harness, project],
+            "UPDATE projects SET coordinator_model = ?1 WHERE id = ?2",
+            params![model, project],
         )?;
-    }
-    note(st, project, &format!("Coordinator is now {name}. It takes over from your next message."));
+        p.coordinator
+    };
+    publish(
+        st,
+        Event::CoordinatorChanged {
+            project,
+            harness,
+            model: model.map(str::to_string),
+        },
+    );
+    let msg = match model {
+        Some(m) => format!("Coordinator model is now {m}. It takes over from your next message."),
+        None => "Coordinator model reset to default. It takes over from your next message.".to_string(),
+    };
+    note(st, project, &msg);
     Ok(())
 }
 
@@ -555,18 +619,22 @@ fn shim_spec(project: i64) -> Result<McpServerSpec> {
 /// The project's live agent, started (and its session resumed or created) when needed.
 /// Returns it and whether the session is new (needs the instructions).
 async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<AgentHandle>, bool)> {
+    let mut def = st
+        .config
+        .harness(&project.coordinator)
+        .ok_or_else(|| anyhow!("unknown coordinator harness `{}`", project.coordinator))?
+        .clone();
+    if project.coordinator_model.is_some() {
+        def.model = project.coordinator_model.clone();
+    }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
-        if !a.has_exited() && a.harness().id == project.coordinator {
+        if !a.has_exited() && a.harness().id == project.coordinator && a.harness().model == def.model {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
         a.shutdown().await;
     }
-    let def = st
-        .config
-        .harness(&project.coordinator)
-        .ok_or_else(|| anyhow!("unknown coordinator harness `{}`", project.coordinator))?;
     let cmd = def.command.first().cloned().unwrap_or_default();
     if !super::which(&cmd) {
         bail!(Unavailable(format!(
@@ -581,7 +649,7 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     // write inside their working folder without asking. It reads the project by absolute path.
     let home = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
     std::fs::create_dir_all(&home)?;
-    let agent = AgentHandle::spawn_with(def, &home, vec![shim_spec(project.id)?], opts).await?;
+    let agent = AgentHandle::spawn_with(&def, &home, vec![shim_spec(project.id)?], opts).await?;
     let mut fresh = true;
     if let Some(sid) = project.acp_session_id.clone().filter(|_| agent.supports_load()) {
         match agent.load_session(sid.clone()).await {
@@ -595,6 +663,7 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
             .conn
             .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
     }
+    st.record_models(&project.coordinator, agent.discovered_models());
     let agent = Arc::new(agent);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))
@@ -709,6 +778,7 @@ mod tests {
             name: "demo".into(),
             folder: "/tmp/demo".into(),
             coordinator: "claude".into(),
+            coordinator_model: None,
             acp_session_id: None,
         };
         let ctx = PromptContext { threads: &[], memory: Some("this repo is a demo"), provisional_name: true };

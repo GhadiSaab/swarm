@@ -3,7 +3,10 @@
 //! what the coordinator asked, then the harness's stream (text, `✎ path +a −r` file
 //! edits, tool lines, a spinner on the running tool).
 use super::theme;
-use super::widgets::{self, barred, fit, key_hints, put, width, Btn, ChatLine, ChatLog, Spans, TextInput};
+use super::widgets::{
+    self, barred, fit, key_hints, put, width, Btn, ChatLine, ChatLog, ModelHit, ModelMenu, ModelMenuAction, Spans,
+    TextInput,
+};
 use crate::ipc::{Event, MessageView, ThreadView};
 use crate::store::{Role, Thread, ThreadStatus};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -17,13 +20,17 @@ pub enum Action {
     Send(String),
     /// allow (true) or deny the waiting permission request
     Answer(bool),
+    /// change the model used by this thread (`None` = harness default)
+    SetModel(Option<String>),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Hit {
     Back,
     Harness,
     Answer(bool),
+    ModelPick(Option<String>),
+    ModelCustom,
 }
 
 pub struct ThreadScreen {
@@ -33,6 +40,9 @@ pub struct ThreadScreen {
     project_name: String,
     harness_name: String,
     harness_color: String,
+    default_model: Option<String>,
+    models: Vec<String>,
+    model_menu: ModelMenu,
     messages: Vec<MessageView>,
     activity: Option<String>,
     input: TextInput,
@@ -51,6 +61,9 @@ impl ThreadScreen {
             project_name,
             harness_name,
             harness_color: String::new(),
+            default_model: None,
+            models: Vec::new(),
+            model_menu: ModelMenu::default(),
             messages: Vec::new(),
             activity: None,
             input: TextInput::default(),
@@ -75,6 +88,8 @@ impl ThreadScreen {
         self.project_name = v.project_name;
         self.harness_name = v.harness_name;
         self.harness_color = v.harness_color;
+        self.default_model = v.default_model;
+        self.models = v.models;
         self.activity = v.activity;
     }
 
@@ -104,16 +119,31 @@ impl ThreadScreen {
             Event::ProjectRenamed { project, name } if self.thread.as_ref().is_some_and(|t| t.project_id == project) => {
                 self.project_name = name;
             }
+            Event::ModelsDiscovered { harness, models } if self.thread.as_ref().is_some_and(|t| t.harness == harness) => {
+                self.models = models;
+            }
             _ => {}
         }
     }
 
     pub fn on_paste(&mut self, s: &str) {
+        if self.model_menu.open {
+            let models = self.models.clone();
+            self.model_menu.on_paste(s, &models);
+            return;
+        }
         self.input.insert_str(s);
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
         self.notice = None;
+        if self.model_menu.open {
+            let models = self.models.clone();
+            if let ModelMenuAction::Picked(m) = self.model_menu.on_key(k, &models) {
+                return Action::SetModel(m);
+            }
+            return Action::None;
+        }
         match k.code {
             KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
             KeyCode::Esc => return Action::Back,
@@ -141,14 +171,23 @@ impl ThreadScreen {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
-                match self.hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, h)| *h) {
+                let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
+                let was_open = self.model_menu.open;
+                self.model_menu.close();
+                match hit {
+                    Some(Hit::ModelPick(m)) => return Action::SetModel(m),
+                    Some(Hit::ModelCustom) => {
+                        let models = self.models.clone();
+                        self.model_menu.open = true;
+                        self.model_menu.focus_custom(&models);
+                    }
+                    _ if was_open => {}
                     Some(Hit::Back) => return Action::Back,
                     Some(Hit::Answer(allow)) => return Action::Answer(allow),
                     Some(Hit::Harness) => {
-                        self.notice = Some(format!(
-                            "This thread stays on {}. To use another AI, start a new thread from the project.",
-                            self.harness_name
-                        ))
+                        let cur = self.thread.as_ref().and_then(|t| t.model.clone());
+                        let models = self.models.clone();
+                        self.model_menu.open(cur.as_deref(), &models);
                     }
                     None => {}
                 }
@@ -255,12 +294,15 @@ impl ThreadScreen {
         }
         let right = area.right().saturating_sub(2);
 
-        // header: ← project   ◆ title            ⠋ Working…  on Codex ▾
+        // header: ← project   ◆ title            ⠋ Working…  on Codex [· model] ▾
         let back = format!("← {}", if self.project_name.is_empty() { "Back" } else { self.project_name.as_str() });
         let back = fit(&back, area.width / 3);
         let x = put(buf, 2, 1, right, &vec![(back.as_str(), theme::fg(theme::GOLD))]);
         self.hits.push((Rect::new(1, 1, x.saturating_sub(1), 1), Hit::Back));
-        let on = format!("on {} ▾", self.harness_name);
+        let on = match self.thread.as_ref().and_then(|t| t.model.as_deref()) {
+            Some(m) => format!("on {} · {} ▾", self.harness_name, fit(m, 20)),
+            None => format!("on {} ▾", self.harness_name),
+        };
         let mut status: Vec<(String, ratatui::style::Style)> =
             self.thread.as_ref().map(|t| widgets::status_spans(t.status, tick)).unwrap_or_default();
         status.push(("  ".into(), theme::base()));
@@ -270,7 +312,12 @@ impl ThreadScreen {
             let spans: Spans = status.iter().map(|(s, st)| (s.as_str(), *st)).collect();
             put(buf, sx, 1, right + 1, &spans)
         };
-        put(buf, ex, 1, right + 1, &vec![(on.as_str(), theme::mute())]);
+        let on_style = if self.thread.as_ref().and_then(|t| t.model.as_ref()).is_some() {
+            theme::fg(theme::GOLD)
+        } else {
+            theme::mute()
+        };
+        put(buf, ex, 1, right + 1, &vec![(on.as_str(), on_style)]);
         self.hits.push((Rect::new(ex, 1, width(&on), 1), Hit::Harness));
         let title = self.thread.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "…".into());
         let title = fit(&title, sx.saturating_sub(x + 6));
@@ -281,13 +328,14 @@ impl ThreadScreen {
         let box_y = y_keys.saturating_sub(4);
         let chat = Rect::new(2, 4, area.width.saturating_sub(4), box_y.saturating_sub(5));
         let boxr = Rect::new(1, box_y, area.width.saturating_sub(2), 3);
+        let focus = !self.model_menu.open;
         Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::GREEN))
+            .border_style(theme::fg(if focus { theme::GREEN } else { theme::BORDER }))
             .render(boxr, buf);
         buf.set_string(boxr.x + 2, boxr.y + 1, "›", theme::fg(theme::GREEN));
         let placeholder = format!("Message {} in this thread…", self.harness_name);
-        self.input.draw(buf, boxr.x + 4, boxr.y + 1, boxr.width.saturating_sub(6), true, &placeholder);
+        self.input.draw(buf, boxr.x + 4, boxr.y + 1, boxr.width.saturating_sub(6), focus, &placeholder);
         if let Some(n) = &self.notice {
             let msg = fit(n, area.width.saturating_sub(4));
             widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
@@ -298,6 +346,30 @@ impl ThreadScreen {
         for (r, b) in self.log.draw(buf, chat, &lines) {
             if let Btn::Answer(allow) = b {
                 self.hits.push((r, Hit::Answer(allow)));
+            }
+        }
+        if self.model_menu.open {
+            let cur = self.thread.as_ref().and_then(|t| t.model.as_deref());
+            let title = format!("{} model", self.harness_name);
+            let (_, mhits) = self.model_menu.draw(
+                buf,
+                area,
+                ex,
+                2,
+                &title,
+                cur,
+                self.default_model.as_deref(),
+                &self.models,
+                Some("harness stays fixed per thread"),
+            );
+            for (r, h) in mhits {
+                self.hits.push((
+                    r,
+                    match h {
+                        ModelHit::Pick(m) => Hit::ModelPick(m),
+                        ModelHit::Custom => Hit::ModelCustom,
+                    },
+                ));
             }
         }
     }
