@@ -301,6 +301,15 @@ pub fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<bool> {
     Ok(queued)
 }
 
+/// One-line summary of a direct user message to a thread, attached to the coordinator report.
+fn user_steering_summary(text: &str) -> String {
+    const MAX: usize = 160;
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() { format!("{head}…") } else { head }
+}
+
 /// A short title made from the first words of a task.
 pub fn title_from(task: &str) -> String {
     let words: Vec<&str> = task.split_whitespace().take(5).collect();
@@ -345,6 +354,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         };
         let generation = slot.generation.load(Ordering::SeqCst);
+        let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
         let result = turn(st, slot, id, text, from).await;
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         if slot.generation.load(Ordering::SeqCst) != generation {
@@ -374,7 +384,14 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         }
         if let Some(m) = coordinator::post(st, t.project_id, Some(id), role, &body) {
-            let mut for_coordinator: String = body.chars().take(REPORT_TO_COORDINATOR).collect();
+            let mut for_coordinator = String::new();
+            if let Some(note) = &user_prompt {
+                for_coordinator.push_str(&format!(
+                    "[User directly told thread #{} \"{}\": {note}]\n",
+                    t.number, t.title
+                ));
+            }
+            for_coordinator.extend(body.chars().take(REPORT_TO_COORDINATOR));
             if body.chars().count() > REPORT_TO_COORDINATOR {
                 for_coordinator.push_str("\n[report cut; read_thread or the chat has the rest]");
             }
@@ -1042,5 +1059,14 @@ mod tests {
         assert_eq!(title_from("fix the login bug on mobile safari today"), "Fix the login bug on");
         assert_eq!(title_from("  ...  "), "New thread");
         assert_eq!(title_from("add tests."), "Add tests");
+    }
+
+    #[test]
+    fn steering_summary_collapses_and_truncates() {
+        assert_eq!(super::user_steering_summary("  also check\n\tdark mode  "), "also check dark mode");
+        let long = "a".repeat(200);
+        let s = super::user_steering_summary(&long);
+        assert!(s.ends_with('…'));
+        assert_eq!(s.chars().count(), 161);
     }
 }

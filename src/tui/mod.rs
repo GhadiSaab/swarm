@@ -1,6 +1,7 @@
 //! The TUI: terminal setup, event loop, screen stack, mouse hit-testing.
 //! Talks to the daemon only over its socket (started on demand).
 mod home;
+mod palette;
 mod project;
 pub mod theme;
 mod thread;
@@ -66,6 +67,8 @@ struct App {
     project: Option<project::ProjectScreen>,
     /// the open thread screen (on top of `project`)
     thread: Option<thread::ThreadScreen>,
+    /// Spotlight-style command palette (`Ctrl+K`)
+    palette: palette::CommandPalette,
     quit: bool,
 }
 
@@ -129,6 +132,7 @@ impl App {
             last_refresh: None,
             project: None,
             thread: None,
+            palette: palette::CommandPalette::default(),
             quit: false,
         }
     }
@@ -441,12 +445,179 @@ impl App {
         }
     }
 
+    fn open_palette(&mut self) {
+        if self.palette.open {
+            self.palette.close();
+            return;
+        }
+        use palette::{PaletteAction as A, PaletteItem};
+        let mut items = Vec::new();
+        let cur_project = self.project.as_ref().map(|p| p.id);
+        match self.screen() {
+            Screen::Project(_) => {
+                if let Some(p) = &self.project {
+                    items.push(PaletteItem {
+                        label: "New thread".into(),
+                        detail: "Start a background AI thread".into(),
+                        category: "Action",
+                        action: A::NewThread,
+                    });
+                    items.push(PaletteItem {
+                        label: if p.sidebar_open() { "Hide sidebar".into() } else { "Show sidebar".into() },
+                        detail: "Ctrl+B".into(),
+                        category: "View",
+                        action: A::ToggleSidebar,
+                    });
+                    items.push(PaletteItem {
+                        label: "Switch Active / Done threads".into(),
+                        detail: "Tab".into(),
+                        category: "View",
+                        action: A::ToggleTab,
+                    });
+                    items.push(PaletteItem {
+                        label: "Switch coordinator".into(),
+                        detail: "Change project lead AI".into(),
+                        category: "Settings",
+                        action: A::SwitchCoordinator,
+                    });
+                    items.push(PaletteItem {
+                        label: "Switch coordinator model".into(),
+                        detail: "Pick or type model ID".into(),
+                        category: "Settings",
+                        action: A::SwitchModel,
+                    });
+                    for t in p.threads() {
+                        items.push(PaletteItem {
+                            label: format!("Thread #{} · {}", t.number, t.title),
+                            detail: format!("{} · {}", t.status.label(), p.harness_name(&t.harness)),
+                            category: "Thread",
+                            action: A::OpenThread(t.id),
+                        });
+                    }
+                }
+                items.push(PaletteItem {
+                    label: "Back to projects".into(),
+                    detail: "Home".into(),
+                    category: "Navigate",
+                    action: A::BackToProjects,
+                });
+            }
+            Screen::Thread(_) => {
+                items.push(PaletteItem {
+                    label: "Switch thread model".into(),
+                    detail: "Pick or type model ID".into(),
+                    category: "Settings",
+                    action: A::SwitchModel,
+                });
+                items.push(PaletteItem {
+                    label: "Back to project".into(),
+                    detail: "Esc".into(),
+                    category: "Navigate",
+                    action: A::BackToProject,
+                });
+                items.push(PaletteItem {
+                    label: "Back to projects".into(),
+                    detail: "Home".into(),
+                    category: "Navigate",
+                    action: A::BackToProjects,
+                });
+            }
+            Screen::Home => {}
+        }
+        for p in &self.projects {
+            if Some(p.id) == cur_project && matches!(self.screen(), Screen::Project(_)) {
+                continue;
+            }
+            items.push(PaletteItem {
+                label: format!("Project · {}", p.name),
+                detail: widgets::tilde(&p.folder),
+                category: "Project",
+                action: A::OpenProject(p.id),
+            });
+        }
+        items.push(PaletteItem {
+            label: "Quit swarm".into(),
+            detail: "Ctrl+C".into(),
+            category: "App",
+            action: A::Quit,
+        });
+        self.palette.open(items);
+    }
+
+    fn run_palette_action(&mut self, act: palette::PaletteAction) {
+        use palette::PaletteAction as A;
+        match act {
+            A::NewThread => {
+                if let Some(p) = self.project.as_mut() {
+                    p.open_new_thread_form();
+                }
+            }
+            A::ToggleSidebar => {
+                if let Some(p) = self.project.as_mut() {
+                    p.toggle_sidebar();
+                }
+            }
+            A::ToggleTab => {
+                if let Some(p) = self.project.as_mut() {
+                    p.toggle_tab();
+                }
+            }
+            A::SwitchCoordinator => {
+                if let Some(p) = self.project.as_mut() {
+                    p.open_coordinator_picker();
+                }
+            }
+            A::SwitchModel => match self.screen() {
+                Screen::Project(_) => {
+                    if let Some(p) = self.project.as_mut() {
+                        p.open_model_picker();
+                    }
+                }
+                Screen::Thread(_) => {
+                    if let Some(t) = self.thread.as_mut() {
+                        t.open_model_picker();
+                    }
+                }
+                Screen::Home => {}
+            },
+            A::OpenThread(tid) => self.open_thread(tid),
+            A::OpenProject(pid) => {
+                self.thread = None;
+                self.stack.truncate(1);
+                self.open(pid);
+            }
+            A::BackToProject => self.back(),
+            A::BackToProjects => {
+                let prev_proj = self.project.as_ref().map(|p| p.id);
+                self.thread = None;
+                self.project = None;
+                self.stack.truncate(1);
+                if let Some(id) = prev_proj {
+                    self.home.highlight(id, &self.projects);
+                }
+                self.refresh();
+                self.fetch_home_info();
+            }
+            A::Quit => self.quit = true,
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         let tick = self.tick();
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                     self.quit = true;
+                    return;
+                }
+                if k.code == KeyCode::Char('k') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.open_palette();
+                    return;
+                }
+                if self.palette.open {
+                    if let palette::PaletteEvent::Run(act) = self.palette.on_key(k) {
+                        self.run_palette_action(act);
+                    }
                     return;
                 }
                 match self.screen() {
@@ -468,37 +639,51 @@ impl App {
                     }
                 }
             }
-            Event::Mouse(m) => match self.screen() {
-                Screen::Home => {
-                    let a = self.home.on_mouse(m, &self.projects);
-                    self.act(a);
+            Event::Mouse(m) => {
+                if self.palette.open {
+                    if let palette::PaletteEvent::Run(act) = self.palette.on_mouse(m) {
+                        self.run_palette_action(act);
+                    }
+                    return;
                 }
-                Screen::Project(_) => {
-                    if let Some(p) = self.project.as_mut() {
-                        let a = p.on_mouse(m);
-                        self.project_act(a);
+                match self.screen() {
+                    Screen::Home => {
+                        let a = self.home.on_mouse(m, &self.projects);
+                        self.act(a);
+                    }
+                    Screen::Project(_) => {
+                        if let Some(p) = self.project.as_mut() {
+                            let a = p.on_mouse(m);
+                            self.project_act(a);
+                        }
+                    }
+                    Screen::Thread(_) => {
+                        if let Some(t) = self.thread.as_mut() {
+                            let a = t.on_mouse(m);
+                            self.thread_act(a);
+                        }
                     }
                 }
-                Screen::Thread(_) => {
-                    if let Some(t) = self.thread.as_mut() {
-                        let a = t.on_mouse(m);
-                        self.thread_act(a);
+            }
+            Event::Paste(s) => {
+                if self.palette.open {
+                    self.palette.on_paste(&s);
+                    return;
+                }
+                match self.screen() {
+                    Screen::Home => self.home.on_paste(&s),
+                    Screen::Project(_) => {
+                        if let Some(p) = self.project.as_mut() {
+                            p.on_paste(&s);
+                        }
+                    }
+                    Screen::Thread(_) => {
+                        if let Some(t) = self.thread.as_mut() {
+                            t.on_paste(&s);
+                        }
                     }
                 }
-            },
-            Event::Paste(s) => match self.screen() {
-                Screen::Home => self.home.on_paste(&s),
-                Screen::Project(_) => {
-                    if let Some(p) = self.project.as_mut() {
-                        p.on_paste(&s);
-                    }
-                }
-                Screen::Thread(_) => {
-                    if let Some(t) = self.thread.as_mut() {
-                        t.on_paste(&s);
-                    }
-                }
-            },
+            }
             _ => {}
         }
     }
@@ -584,6 +769,10 @@ impl App {
                     t.draw(f, tick);
                 }
             }
+        }
+        if self.palette.open {
+            let area = f.area();
+            self.palette.draw(f.buffer_mut(), area);
         }
     }
 }

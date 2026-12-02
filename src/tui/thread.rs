@@ -8,7 +8,7 @@ use super::widgets::{
 };
 use crate::ipc::{Event, MessageView, ThreadView};
 use crate::store::{Role, Thread, ThreadStatus};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::Frame;
@@ -68,7 +68,7 @@ impl ThreadScreen {
             model_menu: ModelMenu::default(),
             messages: Vec::new(),
             activity: None,
-            input: TextInput::default(),
+            input: TextInput::multiline(),
             log: ChatLog::default(),
             notice: None,
             hits: Vec::new(),
@@ -137,6 +137,12 @@ impl ThreadScreen {
         self.input.insert_str(s);
     }
 
+    pub fn open_model_picker(&mut self) {
+        let cur = self.thread.as_ref().and_then(|t| t.model.clone());
+        let models = self.models.clone();
+        self.model_menu.open(cur.as_deref(), &models);
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
         self.notice = None;
         if self.model_menu.open {
@@ -144,6 +150,12 @@ impl ThreadScreen {
             if let ModelMenuAction::Picked(m) = self.model_menu.on_key(k, &models) {
                 return Action::SetModel(m);
             }
+            return Action::None;
+        }
+        let newline_key = (k.code == KeyCode::Enter && k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+            || (k.code == KeyCode::Char('j') && k.modifiers.contains(KeyModifiers::CONTROL));
+        if newline_key {
+            self.input.on_key(k);
             return Action::None;
         }
         match k.code {
@@ -159,8 +171,8 @@ impl ThreadScreen {
             }
             KeyCode::PageUp => self.log.page_up(),
             KeyCode::PageDown => self.log.page_down(),
-            KeyCode::Up => self.log.wheel(true),
-            KeyCode::Down => self.log.wheel(false),
+            KeyCode::Up if !self.input.has_newline() => self.log.wheel(true),
+            KeyCode::Down if !self.input.has_newline() => self.log.wheel(false),
             _ => {
                 self.input.on_key(k);
             }
@@ -331,13 +343,14 @@ impl ThreadScreen {
         buf.set_string(0, 2, "─".repeat(area.width as usize), theme::fg(theme::BORDER));
 
         let y_keys = widgets::keys_row(area);
-        let box_y = y_keys.saturating_sub(4);
         let margin = if area.width >= 80 { 4 } else { 2 };
         let content_w = area.width.saturating_sub(margin * 2).clamp(1, MAX_MEASURE);
         let content_x = (area.width.saturating_sub(content_w)) / 2;
+        let box_h = self.input.composer_height(content_w);
+        let box_y = y_keys.saturating_sub(box_h + 1);
 
         let chat = Rect::new(content_x, 4, content_w, box_y.saturating_sub(5));
-        let boxr = Rect::new(content_x, box_y, content_w, 3);
+        let boxr = Rect::new(content_x, box_y, content_w, box_h);
         let focus = !self.model_menu.open;
         let placeholder = format!("Message {} in this thread…", self.harness_name);
         widgets::draw_composer(buf, boxr, &self.input, focus, theme::GREEN, &placeholder);

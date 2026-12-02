@@ -61,6 +61,7 @@ enum Hit {
     ModelCustom,
     ToggleSidebar,
     Tab(SidebarTab),
+    Mention(usize),
     Card(usize),
     NewThread,
     OpenThread(i64),
@@ -103,6 +104,9 @@ pub struct ProjectScreen {
     sidebar_open: bool,
     /// explicit sidebar tab (`None` = auto: Active when any active thread exists, else Done if any done)
     tab: Option<SidebarTab>,
+    /// `@thread` mention autocomplete selection & dismissed `@` position
+    mention_selected: usize,
+    mention_dismissed: Option<usize>,
     /// one-line problem report (pink), cleared on the next key
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
@@ -122,7 +126,7 @@ impl ProjectScreen {
             threads: Vec::new(),
             busy: false,
             loaded: false,
-            input: TextInput::default(),
+            input: TextInput::multiline(),
             log: ChatLog::default(),
             dropdown: false,
             model_menu: ModelMenu::default(),
@@ -131,6 +135,8 @@ impl ProjectScreen {
             card_top: 0,
             sidebar_open: true,
             tab: None,
+            mention_selected: 0,
+            mention_dismissed: None,
             notice: None,
             hits: Vec::new(),
         }
@@ -227,6 +233,89 @@ impl ProjectScreen {
         self.tab = Some(tab);
         self.selected = None;
         self.card_top = 0;
+    }
+
+    pub fn threads(&self) -> &[Thread] {
+        &self.threads
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+    }
+
+    pub fn toggle_tab(&mut self) {
+        let next = match self.active_tab() {
+            SidebarTab::Active => SidebarTab::Done,
+            SidebarTab::Done => SidebarTab::Active,
+        };
+        self.switch_tab(next);
+    }
+
+    pub fn open_new_thread_form(&mut self) {
+        self.open_form();
+    }
+
+    pub fn open_coordinator_picker(&mut self) {
+        self.model_menu.close();
+        self.form = None;
+        self.dropdown = !self.coordinators.is_empty();
+    }
+
+    pub fn open_model_picker(&mut self) {
+        self.dropdown = false;
+        self.form = None;
+        if self.loaded {
+            let models = self.coordinator_models();
+            let cur = self.coordinator_model.clone();
+            self.model_menu.open(cur.as_deref(), &models);
+        }
+    }
+
+    /// Active `@query` mention matches `(at_char_idx, thread_indices)` when the composer is focused.
+    fn mention_matches(&self) -> Option<(usize, Vec<usize>)> {
+        if self.dropdown || self.model_menu.open || self.form.is_some() || self.threads.is_empty() {
+            return None;
+        }
+        let (at, query) = self.input.active_mention()?;
+        if self.mention_dismissed == Some(at) {
+            return None;
+        }
+        let q = query.trim_start_matches('#').to_lowercase();
+        let hits: Vec<usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                q.is_empty()
+                    || t.title.to_lowercase().contains(&q)
+                    || t.number.to_string().starts_with(&q)
+                    || t.harness.to_lowercase().contains(&q)
+                    || self.harness_name(&t.harness).to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        (!hits.is_empty()).then_some((at, hits))
+    }
+
+    fn accept_mention(&mut self, at: usize, thread_idx: usize) {
+        if let Some(t) = self.threads.get(thread_idx) {
+            let rep = format!("thread #{} (\"{}\") ", t.number, t.title);
+            let end = self.input.cursor;
+            self.input.replace_range(at, end, &rep);
+        }
+        self.mention_selected = 0;
+        self.mention_dismissed = None;
+    }
+
+    fn sync_mention_state(&mut self) {
+        if self.input.active_mention().map(|(at, _)| at) != self.mention_dismissed {
+            self.mention_dismissed = None;
+        }
+        self.mention_selected = 0;
     }
 
     /// Highlight the card of thread `id` (coming back from its screen).
@@ -397,23 +486,55 @@ impl ProjectScreen {
                 return Action::None;
             }
         }
+        if let Some((at, matches)) = self.mention_matches() {
+            let n = matches.len();
+            let plain_enter = k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+            match k.code {
+                KeyCode::Esc => {
+                    self.mention_dismissed = Some(at);
+                    return Action::None;
+                }
+                KeyCode::Up => {
+                    self.mention_selected = (self.mention_selected + n - 1) % n;
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    self.mention_selected = (self.mention_selected + 1) % n;
+                    return Action::None;
+                }
+                KeyCode::Tab => {
+                    self.accept_mention(at, matches[self.mention_selected.min(n - 1)]);
+                    return Action::None;
+                }
+                _ if plain_enter => {
+                    self.accept_mention(at, matches[self.mention_selected.min(n - 1)]);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        let newline_key = (k.code == KeyCode::Enter && k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+            || (k.code == KeyCode::Char('j') && k.modifiers.contains(KeyModifiers::CONTROL));
+        if newline_key {
+            self.input.on_key(k);
+            self.sync_mention_state();
+            return Action::None;
+        }
         let cards = self.visible_indices().len() + 1; // + "New thread"
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('b') if ctrl => self.sidebar_open = !self.sidebar_open,
-            KeyCode::Tab => {
-                let next = match self.active_tab() {
-                    SidebarTab::Active => SidebarTab::Done,
-                    SidebarTab::Done => SidebarTab::Active,
-                };
-                self.switch_tab(next);
+            KeyCode::Tab => self.toggle_tab(),
+            KeyCode::Esc if !self.input.is_empty() => {
+                self.input.clear();
+                self.sync_mention_state();
             }
-            KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
             KeyCode::Esc => return Action::Back,
             KeyCode::Enter => {
                 let text = self.input.text();
                 if !text.trim().is_empty() {
                     self.input.clear();
+                    self.sync_mention_state();
                     self.log.follow();
                     return Action::Send(text.trim().to_string());
                 }
@@ -421,12 +542,17 @@ impl ProjectScreen {
                     return self.open_card(i);
                 }
             }
-            KeyCode::Down => self.selected = Some(self.selected.map_or(0, |i| (i + 1).min(cards - 1))),
-            KeyCode::Up => self.selected = Some(self.selected.map_or(cards - 1, |i| i.saturating_sub(1))),
+            KeyCode::Down if !self.input.has_newline() => {
+                self.selected = Some(self.selected.map_or(0, |i| (i + 1).min(cards - 1)));
+            }
+            KeyCode::Up if !self.input.has_newline() => {
+                self.selected = Some(self.selected.map_or(cards - 1, |i| i.saturating_sub(1)));
+            }
             KeyCode::PageUp => self.log.page_up(),
             KeyCode::PageDown => self.log.page_down(),
             _ => {
                 self.input.on_key(k);
+                self.sync_mention_state();
             }
         }
         Action::None
@@ -489,6 +615,11 @@ impl ProjectScreen {
                     }
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
                     Some(Hit::Tab(tab)) => self.switch_tab(tab),
+                    Some(Hit::Mention(ti)) => {
+                        if let Some((at, _)) = self.input.active_mention() {
+                            self.accept_mention(at, ti);
+                        }
+                    }
                     Some(Hit::Card(i)) => return self.open_card(i),
                     Some(Hit::NewThread) => {
                         self.selected = Some(self.visible_indices().len());
@@ -713,16 +844,17 @@ impl ProjectScreen {
         let chips = !show_sidebar && (!can_sidebar || !self.threads.is_empty());
 
         let y_keys = widgets::keys_row(area);
-        let box_y = y_keys.saturating_sub(4);
         let margin = if pane_w >= 70 { 3 } else { 2 };
         let avail = pane_w.saturating_sub(margin * 2).max(1);
         let content_w = avail.min(MAX_MEASURE);
         let content_x = (pane_w.saturating_sub(content_w)) / 2;
+        let box_h = self.input.composer_height(content_w);
+        let box_y = y_keys.saturating_sub(box_h + 1);
 
         // chat + floating borderless surface composer
         let chat_h = box_y.saturating_sub(4).saturating_sub(if chips { 2 } else { 1 });
         let chat = Rect::new(content_x, 4, content_w, chat_h);
-        let boxr = Rect::new(content_x, box_y, content_w, 3);
+        let boxr = Rect::new(content_x, box_y, content_w, box_h);
         let focus = !self.dropdown && !self.model_menu.open && self.form.is_none();
         widgets::draw_composer(buf, boxr, &self.input, focus, theme::GOLD, "Message the coordinator…");
         if let Some(n) = &self.notice {
@@ -783,8 +915,71 @@ impl ProjectScreen {
                 ));
             }
         }
+        if let Some((_, matches)) = self.mention_matches() {
+            self.draw_mentions(buf, boxr, &matches, tick);
+        }
         if self.form.is_some() {
             self.draw_form(buf, area);
+        }
+    }
+
+    /// Floating `@thread` mention picker directly above the composer.
+    fn draw_mentions(&mut self, buf: &mut Buffer, boxr: Rect, matches: &[usize], tick: u64) {
+        let shown = matches.len().min(6);
+        let h = (shown as u16 + 2).min(boxr.y.saturating_sub(3));
+        if h < 3 || boxr.width < 20 {
+            return;
+        }
+        let w = boxr.width.min(58);
+        let r = Rect::new(boxr.x, boxr.y.saturating_sub(h), w, h);
+        Clear.render(r, buf);
+        buf.set_style(r, theme::surface());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::BORDER))
+            .title(ratatui::text::Span::styled(" Mention thread ", theme::mute()))
+            .render(r, buf);
+        let sel = self.mention_selected.min(matches.len().saturating_sub(1));
+        let top = if sel >= shown { sel + 1 - shown } else { 0 };
+        for (vi, &ti) in matches.iter().skip(top).take(shown).enumerate() {
+            let y = r.y + 1 + vi as u16;
+            if y + 1 >= r.bottom() {
+                break;
+            }
+            let t = &self.threads[ti];
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            let is_sel = top + vi == sel;
+            if is_sel {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+                buf.set_string(row.x, y, "▎", Style::new().fg(theme::GOLD).bg(theme::SELECT_BG));
+            }
+            let hname = self.harness_name(&t.harness);
+            let hcolor = self.harness_color(&t.harness);
+            let (glyph, gcolor) = match t.status {
+                ThreadStatus::Working => (widgets::spinner(tick), theme::GREEN),
+                ThreadStatus::Done => ("✔", theme::BLUE),
+                ThreadStatus::NeedsYou => ("●", theme::PINK),
+            };
+            let num = format!("#{} ", t.number);
+            let right_meta = format!("{glyph} {hname}");
+            let mw = width(&right_meta);
+            let left_room = row.width.saturating_sub(mw + width(&num) + 4);
+            let title = fit(&t.title, left_room);
+            put(
+                buf,
+                row.x + 2,
+                y,
+                row.right().saturating_sub(mw + 2),
+                &vec![
+                    (num.as_str(), theme::fg(theme::GOLD)),
+                    (title.as_str(), if is_sel { theme::bold(theme::FG) } else { theme::fg(theme::FG) }),
+                ],
+            );
+            let mx = row.right().saturating_sub(mw + 1);
+            if mx > row.x + 4 {
+                put(buf, mx, y, row.right(), &vec![(glyph, theme::fg(gcolor)), (" ", Style::default()), (hname.as_str(), theme::fg(hcolor))]);
+            }
+            self.hits.push((row, Hit::Mention(ti)));
         }
     }
 

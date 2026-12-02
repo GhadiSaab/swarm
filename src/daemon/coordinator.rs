@@ -70,7 +70,8 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            back to you here as a message starting with \"Thread #N\".\n\
          - When thread reports arrive, relay them in a few plain lines. A report never makes you start or message \
            a thread on your own: if a thread finished while nobody is watching, summarize and stop; follow-up \
-           work waits until the user asks for it.\n\
+           work waits until the user asks for it. When a report begins with \"[User directly told thread #N: …]\", \
+           the user messaged that thread directly on its screen — treat that follow-up as requested by the user.\n\
          - To answer a question about something a thread already did, use its report (read_thread) instead of \
            starting a new thread. Threads can also inspect and talk to each other directly with their own swarm \
            tools (`list_threads`, `read_thread`, `message_thread`) — when asking one thread to review or build on \
