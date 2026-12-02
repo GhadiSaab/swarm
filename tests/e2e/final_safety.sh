@@ -105,5 +105,18 @@ click_apply || fail "I3: Apply not clickable"
 wait_cmd 10 '[ -e "$fresh/app.txt" ]' || fail "I3: app.txt not applied"
 git -C "$fresh" status --porcelain >/dev/null 2>&1 || fail "I3: the repo is broken after Apply"
 
+press Escape; wait_for 'your projects' 10; press C-c; sleep 0.5
+
+# ---- a folder inside some other repo that doesn't track it (e.g. ~/code/repo/tmp/x)
+outer="$E2E_TMP/outer"; mkrepo "$outer"; printf 'x\n' > "$outer/tracked.txt"; git -C "$outer" add -A; git -C "$outer" commit -qm init
+inner="$outer/tmp/play"; mkdir -p "$inner"; printf 'hi\n' > "$inner/notes.txt"
+newproj "$inner" 'CALL start_thread {"title":"Play","harness":"fake-dev","task":"APPEND notes.txt more"}'
+wait_cmd 20 '[ "$(status_of 1 status)" = done ]' || fail "untracked folder: thread did not run: $(ctl threads $pid)"
+[ "$(status_of 1 kind)" = copy ] || fail "untracked folder: expected a plain copy, got $(status_of 1 kind)"
+git -C "$outer" branch --list 'swarm/*' | grep -q . && fail "untracked folder: a branch was left in the outer repo"
+wait_for ' Apply ' 10 || fail "untracked folder: no Apply"
+click_apply || fail "untracked folder: Apply not clickable"
+wait_cmd 10 'grep -qx more "$inner/notes.txt"' || fail "untracked folder: not applied"
+
 press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
 echo "PASS final_safety"

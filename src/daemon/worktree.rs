@@ -130,7 +130,13 @@ pub fn prepare(project_id: i64, project_name: &str, folder: &Path, number: i64, 
     }
     let top = git(folder, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from);
     let head = top.as_ref().and_then(|t| git(t, &["rev-parse", "--verify", "HEAD"]).ok());
-    match (top, head) {
+    // a folder the repo doesn't track (e.g. ~/code/repo/tmp/play) wouldn't exist in a
+    // worktree: treat it like any non-git folder
+    let tracked = top.as_ref().is_some_and(|t| {
+        let rel = rel_to(folder, t);
+        rel.as_os_str().is_empty() || git(t, &["ls-files", "--", &rel.to_string_lossy()]).is_ok_and(|o| !o.is_empty())
+    });
+    match (top.filter(|_| tracked), head) {
         (Some(top), Some(head)) => {
             let mut branch = format!("swarm/{}/{}", slug(project_name), slug(title));
             if git_ok(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) {
@@ -139,7 +145,7 @@ pub fn prepare(project_id: i64, project_name: &str, folder: &Path, number: i64, 
             let d = dest.to_string_lossy().to_string();
             git(&top, &["worktree", "add", "-q", "-b", &branch, &d, &head])?;
             // a project folder below the repo root runs at the same place in the worktree
-            let rel = folder.canonicalize()?.strip_prefix(top.canonicalize()?).map(Path::to_path_buf).unwrap_or_default();
+            let rel = rel_to(folder, &top);
             Ok(Workdir { path: dest.join(rel), branch: Some(branch), kind: Kind::Git, base: Some(head) })
         }
         _ => {
@@ -157,6 +163,14 @@ pub fn prepare(project_id: i64, project_name: &str, folder: &Path, number: i64, 
             write_manifest(&dest, &manifest(&dest)?)?;
             Ok(Workdir { path: dest, branch: None, kind: Kind::Copy, base: None })
         }
+    }
+}
+
+/// `folder` relative to the repo root `top` ("" when it is the root).
+fn rel_to(folder: &Path, top: &Path) -> PathBuf {
+    match (folder.canonicalize(), top.canonicalize()) {
+        (Ok(f), Ok(t)) => f.strip_prefix(&t).map(Path::to_path_buf).unwrap_or_default(),
+        _ => PathBuf::new(),
     }
 }
 
