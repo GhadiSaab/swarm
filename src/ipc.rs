@@ -308,6 +308,7 @@ pub enum Event {
     ToolCall { title: String, status: String },
     FileEdit { path: PathBuf, added: u32, removed: u32 },
     Permission { id: String, title: String },
+    Usage { total_tokens: u64, output_tokens: u64, cost_usd: f64 },
     TurnEnded { stop_reason: String },
     Exited { error: Option<String> },
     Error { message: String },
@@ -362,6 +363,9 @@ impl From<crate::agent::AgentEvent> for Event {
             A::ToolCall { title, status } => Event::ToolCall { title, status },
             A::FileEdit { path, added, removed } => Event::FileEdit { path, added, removed },
             A::Permission { id, title } => Event::Permission { id, title },
+            A::Usage { total_tokens, output_tokens, cost_usd, .. } => {
+                Event::Usage { total_tokens, output_tokens, cost_usd }
+            }
             A::Error(message) => Event::Error { message },
             A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason },
             A::Exited { error } => Event::Exited { error },

@@ -23,6 +23,8 @@ pub enum AgentEvent {
     FileEdit { path: PathBuf, added: u32, removed: u32 },
     /// Emitted for every permission request. With `Allow` it is already answered.
     Permission { id: String, title: String },
+    /// Token usage / cost reported by the harness (turn delta or session cumulative).
+    Usage { total_tokens: u64, output_tokens: u64, cost_usd: f64, cumulative: bool },
     /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.
     Error(String),
     TurnEnded { stop_reason: String },

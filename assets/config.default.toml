@@ -18,6 +18,7 @@ id = "claude"
 name = "Claude"
 protocol = "claude"
 command = ["claude"]
+model = "sonnet"
 models = ["sonnet", "opus", "haiku"]
 color = "#d97757"
 coordinator = true

@@ -69,6 +69,8 @@ struct Slot {
     perm: Mutex<Option<(String, String)>>,
     /// direct user messages injected live mid-turn (attached to the coordinator report)
     steered_user_notes: Mutex<Vec<String>>,
+    /// last cumulative (total_tokens, output_tokens) reported by the current live agent session
+    last_cum_usage: Mutex<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -868,7 +870,9 @@ fn preamble(t: &Thread, project_name: &str) -> String {
          A coordinator hands you tasks; do the work yourself in this folder.{own} \
          You have swarm peer tools on the `swarm` MCP server (`list_threads`, `read_thread`, `message_thread`) to see \
          other threads in this project, read their reports and changed files, or message another thread directly \
-         (always use these swarm tools for peer threads, never harness-internal agent lists). \
+         (always use these swarm tools for peer threads, never harness-internal agent lists or subagents). \
+         For long-running builds or tests, wait in a single command (with a timeout) instead of polling in repeated \
+         short sleep/check tool loops. \
          If you commit, write plain commit messages: no Co-authored-by trailers and no mention of AI tools or \
          assistants. When you are done, end your reply with a short plain summary of what you did or found: that \
          summary is what the coordinator and the user read.",
@@ -995,9 +999,38 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         }
     }
     st.record_models(&t.harness, agent.discovered_models());
+    *slot.last_cum_usage.lock().unwrap() = (0, 0);
     let agent = Arc::new(agent);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))
+}
+
+fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, out: u64, cost: f64, cumulative: bool) {
+    let (dtot, dout) = if cumulative {
+        let mut prev = slot.last_cum_usage.lock().unwrap();
+        let dt = total.saturating_sub(prev.0);
+        let do_ = out.saturating_sub(prev.1);
+        if total >= prev.0 {
+            prev.0 = total;
+        }
+        if out >= prev.1 {
+            prev.1 = out;
+        }
+        (dt, do_)
+    } else {
+        (total, out)
+    };
+    if dtot == 0 && dout == 0 && cost <= 0.0 {
+        return;
+    }
+    let r = st.db().conn.execute(
+        "UPDATE threads SET tokens_total = tokens_total + ?1, tokens_out = tokens_out + ?2, cost_usd = cost_usd + ?3 WHERE id = ?4",
+        params![dtot as i64, dout as i64, cost.max(0.0), id],
+    );
+    if let Err(e) = r {
+        eprintln!("swarm: saving thread {id} usage: {e:#}");
+    }
+    changed(st, id);
 }
 
 /// The last report (a `finished` message) in the chat for thread `id` (internal id).
@@ -1176,6 +1209,9 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                     *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
                     set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
                 }
+                Ok(AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative }) => {
+                    record_usage(st, slot, id, total_tokens, output_tokens, cost_usd, cumulative);
+                }
                 Ok(AgentEvent::Error(e)) => problems.push(e),
                 Ok(AgentEvent::TurnEnded { .. }) => break,
                 Ok(AgentEvent::Exited { error }) => {
@@ -1321,7 +1357,7 @@ mod tests {
             id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None,
             status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
             error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
-            finish: None, changes: None, agent_pid: None,
+            finish: None, changes: None, tokens_total: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,
         };
         let p = super::preamble(&t, "p");
         assert!(p.contains("no Co-authored-by"));

@@ -232,6 +232,39 @@ impl AcpDriver {
                 _ => {}
             }
         }
+        // Coordinator lean mode: strip heavy built-in MCPs/customizations and lower reasoning
+        // effort across ACP harnesses so coordinators don't burn startup tokens on routing.
+        if opts.permissions == Permissions::Coordinator {
+            match kind {
+                Kind::Copilot => {
+                    for flag in ["--disable-builtin-mcps", "--no-custom-instructions"] {
+                        if !args.iter().any(|a| a == flag) {
+                            args.push(flag.into());
+                        }
+                    }
+                    if !args.iter().any(|a| a == "--reasoning-effort") {
+                        args.extend(["--reasoning-effort".into(), "low".into()]);
+                    }
+                }
+                Kind::Agy => {
+                    if !args.iter().any(|a| a.starts_with("--include-default-customizations")) {
+                        args.push("--include-default-customizations=false".into());
+                    }
+                }
+                Kind::Codex => {
+                    args.extend([
+                        "-c".into(),
+                        "model_reasoning_effort=\"low\"".into(),
+                        "-c".into(),
+                        "model_auto_compact_token_limit=100000".into(),
+                    ]);
+                }
+                _ => {}
+            }
+        } else if kind == Kind::Codex {
+            args.extend(["-c".into(), "model_auto_compact_token_limit=120000".into()]);
+        }
+
         // Normal worker threads in `auto` mode run in their own git worktree: lift per-harness
         // path/tool/sandbox restrictions so builds, sockets, Nix, git push, and gh all work.
         if !opts.read_only && opts.permissions == Permissions::Allow {
@@ -487,8 +520,36 @@ impl AcpDriver {
             }
         }
         self.apply_read_only(&sid, &resp).await?;
+        self.apply_coordinator_effort(&sid, &resp).await;
         *self.session.lock().unwrap() = Some(sid.clone());
         Ok(sid)
+    }
+
+    async fn apply_coordinator_effort(&self, sid: &str, resp: &Value) {
+        if self.opts.permissions != Permissions::Coordinator {
+            return;
+        }
+        // Best-effort: lower thought_level to "low" for coordinators when offered (e.g. agy).
+        let Some(opt) = resp["configOptions"].as_array().and_then(|arr| {
+            arr.iter().find(|o| o["id"].as_str() == Some("thought_level"))
+        }) else {
+            return;
+        };
+        if opt["currentValue"].as_str() == Some("low") {
+            return;
+        }
+        let has_low = opt["options"]
+            .as_array()
+            .is_some_and(|vals| vals.iter().any(|v| v["value"].as_str().or_else(|| v["id"].as_str()) == Some("low")));
+        if !has_low {
+            return;
+        }
+        if let Ok(req) = UntypedMessage::new(
+            "session/set_config_option",
+            json!({ "sessionId": sid, "configId": "thought_level", "value": "low" }),
+        ) {
+            let _ = self.call_typed(req, Some(Duration::from_secs(10)), "session/set_config_option").await;
+        }
     }
 
     async fn apply_read_only(&self, sid: &str, resp: &Value) -> Result<()> {
@@ -634,6 +695,24 @@ impl AcpDriver {
                 r = &mut fut => {
                     return match r {
                         Ok(resp) => {
+                            if let Ok(v) = serde_json::to_value(&resp) {
+                                let u = v.get("usage").or_else(|| v.pointer("/_meta/usage"));
+                                if let Some(u) = u.and_then(Value::as_object) {
+                                    let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                                    let cr = u.get("cachedInputTokens").or_else(|| u.get("cache_read_input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                                    let out = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                                    let total = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(inp + cr + out);
+                                    let cost = u.get("costUsd").or_else(|| u.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+                                    if total > 0 || cost > 0.0 {
+                                        self.shared.emit(AgentEvent::Usage {
+                                            total_tokens: total,
+                                            output_tokens: out,
+                                            cost_usd: cost,
+                                            cumulative: false,
+                                        });
+                                    }
+                                }
+                            }
                             self.shared.emit(AgentEvent::TurnEnded { stop_reason: enum_str(&resp.stop_reason) });
                             Ok(())
                         }

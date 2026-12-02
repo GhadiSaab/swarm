@@ -137,24 +137,60 @@ impl ClaudeDriver {
             }
         }
 
-        if matches!(opts.permissions, Permissions::Coordinator | Permissions::Deny) {
+        // Strip user plugin/skill startup bloat (~25-30k tokens per session) while keeping OAuth intact.
+        args.extend([
+            "--disable-slash-commands".into(),
+            "--settings".into(),
+            r#"{"enabledPlugins":{}}"#.into(),
+        ]);
+
+        if opts.permissions == Permissions::Coordinator {
+            args.extend([
+                "--permission-mode".into(),
+                "default".into(),
+                "--tools".into(),
+                "Read,Glob,Grep".into(),
+                "--disallowedTools".into(),
+                "Bash,Edit,Write,NotebookEdit,Agent".into(),
+                "--effort".into(),
+                "low".into(),
+                "--autocompact".into(),
+                "100000".into(),
+            ]);
+        } else if opts.permissions == Permissions::Deny {
             args.extend([
                 "--permission-mode".into(),
                 "default".into(),
                 "--disallowedTools".into(),
-                "Bash,Edit,Write,NotebookEdit".into(),
+                "Bash,Edit,Write,NotebookEdit,Agent".into(),
             ]);
         } else if opts.read_only || opts.permissions == Permissions::ReadOnly {
             args.extend([
                 "--permission-mode".into(),
                 "default".into(),
                 "--disallowedTools".into(),
-                "Edit,Write,NotebookEdit".into(),
+                "Edit,Write,NotebookEdit,Agent".into(),
+                "--autocompact".into(),
+                "120000".into(),
             ]);
         } else if opts.permissions == Permissions::Allow {
-            args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+            args.extend([
+                "--permission-mode".into(),
+                "bypassPermissions".into(),
+                "--disallowedTools".into(),
+                "Agent".into(),
+                "--autocompact".into(),
+                "120000".into(),
+            ]);
         } else {
-            args.extend(["--permission-mode".into(), "default".into()]);
+            args.extend([
+                "--permission-mode".into(),
+                "default".into(),
+                "--disallowedTools".into(),
+                "Agent".into(),
+                "--autocompact".into(),
+                "120000".into(),
+            ]);
         }
 
         let empty_env = std::collections::BTreeMap::new();
@@ -677,6 +713,22 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
             }
         }
         Some("result") => {
+            if let Some(u) = v.get("usage").and_then(Value::as_object) {
+                let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cw = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cr = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let total = inp + cw + cr + out;
+                let cost = v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                if total > 0 || cost > 0.0 {
+                    sh.emit(AgentEvent::Usage {
+                        total_tokens: total,
+                        output_tokens: out,
+                        cost_usd: cost,
+                        cumulative: false,
+                    });
+                }
+            }
             let subtype = v["subtype"].as_str().unwrap_or("end_turn").to_string();
             let is_err = v["is_error"].as_bool().unwrap_or(false) || subtype.starts_with("error");
             let result_text = v["result"].as_str().unwrap_or("").trim();
@@ -760,7 +812,7 @@ for line in sys.stdin:
         r2 = json.loads(sys.stdin.readline())
         ok_deny = ((r2.get("response") or {}).get("response") or {}).get("behavior") == "deny"
         print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"mcp={ok_mcp} deny={ok_deny}"}}}), flush=True)
-        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "cl-sess-99"}), flush=True)
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "cl-sess-99", "total_cost_usd": 0.12, "usage": {"input_tokens": 100, "cache_creation_input_tokens": 400, "cache_read_input_tokens": 2000, "output_tokens": 50}}), flush=True)
 "#;
         let def = HarnessDef {
             id: "fake-claude-native".into(),
@@ -785,12 +837,18 @@ for line in sys.stdin:
         h.prompt("go".into()).await.unwrap();
         assert_eq!(h.session_id().as_deref(), Some("cl-sess-99"));
         let mut text = String::new();
+        let mut usage = None;
         while let Ok(ev) = rx.try_recv() {
-            if let AgentEvent::Text(t) = ev {
-                text.push_str(&t);
+            match ev {
+                AgentEvent::Text(t) => text.push_str(&t),
+                AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative } => {
+                    usage = Some((total_tokens, output_tokens, cost_usd, cumulative));
+                }
+                _ => {}
             }
         }
         assert_eq!(text, "mcp=True deny=True");
+        assert_eq!(usage, Some((2550, 50, 0.12, false)));
         // Quota error with subtype="success" and is_error=true must return Err!
         let err = h.prompt("quota".into()).await.unwrap_err().to_string();
         assert!(err.contains("5-hour limit"), "unexpected error: {err}");

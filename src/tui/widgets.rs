@@ -116,6 +116,36 @@ pub fn keys_row(area: Rect) -> u16 {
     area.bottom().saturating_sub(if area.height >= 20 { 2 } else { 1 })
 }
 
+/// Compact token/cost badge for a thread (e.g. `"48k tok"` or `"48k tok · $0.42"`).
+/// Highlighted in gold at >= 1M tokens and pink at >= 5M tokens so runaway loops stand out.
+pub fn token_badge(total_tokens: u64, cost_usd: f64) -> Option<(String, Style)> {
+    if total_tokens == 0 && cost_usd < 0.005 {
+        return None;
+    }
+    let tok = if total_tokens >= 1_000_000 {
+        format!("{:.1}M tok", total_tokens as f64 / 1_000_000.0)
+    } else if total_tokens >= 100_000 {
+        format!("{}k tok", total_tokens / 1_000)
+    } else if total_tokens >= 1_000 {
+        format!("{:.1}k tok", total_tokens as f64 / 1_000.0)
+    } else {
+        format!("{total_tokens} tok")
+    };
+    let label = if cost_usd >= 0.01 {
+        format!("{tok} · ${cost_usd:.2}")
+    } else {
+        tok
+    };
+    let style = if total_tokens >= 5_000_000 {
+        theme::fg(theme::PINK)
+    } else if total_tokens >= 1_000_000 {
+        theme::fg(theme::GOLD)
+    } else {
+        theme::faint()
+    };
+    Some((label, style))
+}
+
 /// Braille spinner frame for animation tick `t`.
 pub fn spinner(t: u64) -> &'static str {
     const F: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -1504,6 +1534,20 @@ mod tests {
         // Up moves cursor from line 2 back to line 1
         inp.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert!(inp.cursor <= 8);
+    }
+
+    #[test]
+    fn token_badge_formats_and_highlights() {
+        assert!(super::token_badge(0, 0.0).is_none());
+        let (lbl, _) = super::token_badge(850, 0.0).unwrap();
+        assert_eq!(lbl, "850 tok");
+        let (lbl, _) = super::token_badge(48_200, 0.42).unwrap();
+        assert_eq!(lbl, "48.2k tok · $0.42");
+        let (lbl, st) = super::token_badge(2_300_000, 0.0).unwrap();
+        assert_eq!(lbl, "2.3M tok");
+        assert_eq!(st, crate::tui::theme::fg(crate::tui::theme::GOLD));
+        let (_, st_hi) = super::token_badge(6_000_000, 1.5).unwrap();
+        assert_eq!(st_hi, crate::tui::theme::fg(crate::tui::theme::PINK));
     }
 
     #[test]

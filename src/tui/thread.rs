@@ -336,6 +336,9 @@ impl ThreadScreen {
         };
         let mut status: Vec<(String, ratatui::style::Style)> =
             self.thread.as_ref().map(|t| widgets::status_spans(t.status, tick)).unwrap_or_default();
+        if let Some((tok, st)) = self.thread.as_ref().and_then(|t| widgets::token_badge(t.tokens_total, t.cost_usd)) {
+            status.push((format!("  {tok}"), st));
+        }
         status.push(("  ".into(), Style::default()));
         let sw: u16 = status.iter().map(|(s, _)| width(s)).sum::<u16>() + width(&on);
         let sx = right.saturating_sub(sw);

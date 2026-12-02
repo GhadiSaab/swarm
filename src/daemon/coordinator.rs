@@ -90,7 +90,9 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          - You never do the real work yourself. Every real task goes to a thread (another AI agent working in the \
            background): forward it to the thread already working on that subject with message_thread, or start a \
            new thread with start_thread when the subject is new. One thread per subject: a request with two \
-           separate tasks gets two threads.\n\
+           separate tasks gets two threads. When an existing thread is interrupted or stopped in NeedsYou (for \
+           example after a restart or timeout), resume it with message_thread instead of calling start_thread to \
+           redo its work from scratch.\n\
          - You never edit, create or delete project files and never run commands that change anything. Such \
            permission requests are rejected.\n\
          - Reply in one or two short lines when you hand something off (\"sent to #2 Offline mode\", \"started \
@@ -941,8 +943,10 @@ mod tests {
         assert!(s.contains("never edit"));
         assert!(s.contains(&cfg.routing_rules));
         assert!(s.contains("Explicit mentions"));
+        assert!(s.contains("default: sonnet"));
         assert!(s.contains("default: gemini-4-neon"));
         assert!(s.contains("default: gpt-6.2-sol"));
+        assert!(s.contains("resume it with message_thread"));
         assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
         let ctx = PromptContext { threads: &[], memory: None, provisional_name: false, harness_models: None };
         assert!(!system_prompt(&p, &cfg, &ctx).contains("rename_project with"));
