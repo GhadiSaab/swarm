@@ -252,6 +252,19 @@ impl ThreadScreen {
                     widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
                 Role::System => {
+                    let is_delivery_note = m.body.starts_with("Message queued for ")
+                        || m.body == crate::daemon::threads::STEERED_NOTE;
+                    if is_delivery_note {
+                        let style = if m.body == crate::daemon::threads::STEERED_NOTE {
+                            theme::fg(theme::GREEN)
+                        } else {
+                            theme::fg(theme::GOLD_DIM)
+                        };
+                        for line in widgets::wrap(m.body.trim(), w.saturating_sub(2)) {
+                            out.push(ChatLine::new(vec![("  ".into(), Style::default()), (line, style)]));
+                        }
+                        continue; // keep `prev` so the agent's next output still shows its header
+                    }
                     if !matches!(prev, Some(Role::Thread | Role::System)) {
                         if !out.is_empty() {
                             out.push(ChatLine::blank());

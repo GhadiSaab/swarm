@@ -671,6 +671,14 @@ impl AcpDriver {
         }
     }
 
+    pub fn supports_steer(&self) -> bool {
+        false
+    }
+
+    pub async fn steer(&self, _text: &str) -> Result<()> {
+        bail!("mid-turn steering is not supported over ACP")
+    }
+
     pub fn cancel(&self) {
         if let Some(sid) = self.session_id() {
             let _ = self.conn.send_notification(CancelNotification::new(agent_client_protocol::v1::schema::SessionId::from(sid)));

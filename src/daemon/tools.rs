@@ -54,11 +54,15 @@ pub async fn call(
         "message_thread" => {
             let target = id_arg(args, "thread_id")?;
             let text = str_arg(args, "text")?;
-            let queued = match from_thread {
-                Some(src_id) => threads::message_from_thread(st, project, src_id, target, text)?,
-                None => threads::message(st, project, target, text)?,
+            let delivery = match from_thread {
+                Some(src_id) => threads::message_from_thread(st, project, src_id, target, text).await?,
+                None => threads::message(st, project, target, text).await?,
             };
-            Ok(json!({ "queued": queued }))
+            match delivery {
+                threads::Delivery::Steered => Ok(json!({ "queued": false, "steered": true })),
+                threads::Delivery::Queued => Ok(json!({ "queued": true })),
+                threads::Delivery::Started => Ok(json!({ "queued": false })),
+            }
         }
         "list_threads" => {
             let list: Vec<Value> = st

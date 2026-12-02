@@ -539,7 +539,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
             }
             Request::OpenThread { id } => send(&mut w, &reply(open_thread(&st, id))).await,
             Request::SendToThread { thread, text } => {
-                let r = threads::message_from_user(&st, thread, &text).map(|_| Response::Ok);
+                let r = threads::message_from_user(&st, thread, &text).await.map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::SetFinishPolicy { project, policy } => {

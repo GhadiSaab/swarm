@@ -413,6 +413,36 @@ impl CodexDriver {
         }
     }
 
+    pub fn supports_steer(&self) -> bool {
+        true
+    }
+
+    pub async fn steer(&self, text: &str) -> Result<()> {
+        if !self.shared.in_turn.load(Ordering::SeqCst) || self.has_exited() {
+            bail!("no active turn to steer");
+        }
+        let tid = self.session_id().ok_or_else(|| anyhow!("no active session"))?;
+        let turn_id = self
+            .shared
+            .active_turn_id
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("no active turn id"))?;
+        self.call(
+            "turn/steer",
+            json!({
+                "threadId": tid,
+                "expectedTurnId": turn_id,
+                "input": [{ "type": "text", "text": text }],
+            }),
+            Duration::from_secs(10),
+        )
+        .await?;
+        self.shared.touch();
+        Ok(())
+    }
+
     pub fn cancel(&self) {
         let Some(tid) = self.session_id() else { return };
         let Some(turn_id) = self.shared.active_turn_id.lock().unwrap().clone() else { return };
@@ -751,6 +781,76 @@ fn emit_file_changes(sh: &Shared, item: &Value) {
 mod tests {
     use super::super::*;
     use crate::config::{HarnessDef, Protocol};
+
+    /// Deterministic fake `codex app-server` mid-turn `turn/steer` contract test.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_native_mid_turn_steer() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({"id": mid, "result": {"userAgent": "fake-codex"}}), flush=True)
+    elif meth == "model/list":
+        print(json.dumps({"id": mid, "result": {"data": []}}), flush=True)
+    elif meth == "thread/start":
+        print(json.dumps({"id": mid, "result": {"thread": {"id": "th-99"}}}), flush=True)
+    elif meth == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turn": {"id": "tu-7"}}}), flush=True)
+        # Wait for turn/steer before completing the turn
+    elif meth == "turn/steer":
+        p = m.get("params") or {}
+        ok = (p.get("threadId") == "th-99" and p.get("expectedTurnId") == "tu-7"
+              and p.get("input") == [{"type": "text", "text": "also check dark mode"}])
+        print(json.dumps({"id": mid, "result": {"turnId": "tu-7"}}), flush=True)
+        print(json.dumps({"method": "item/started", "params": {"item": {"id": "m1", "type": "agentMessage"}}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": f"steered={ok}"}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage"}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "tu-7", "status": "completed"}}}), flush=True)
+"#;
+        let def = HarnessDef {
+            id: "fake-codex-steer".into(),
+            name: "Fake Codex".into(),
+            protocol: Some(Protocol::Codex),
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+            model: None,
+            models: vec![],
+            color: "#10a37f".into(),
+            coordinator: false,
+            env: Default::default(),
+            base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
+        };
+        let (h, _) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], AgentOptions::default(), None).await.unwrap();
+        let h = std::sync::Arc::new(h);
+        assert!(h.supports_steer());
+        let mut rx = h.events();
+        let h2 = h.clone();
+        let turn_task = tokio::spawn(async move { h2.prompt("initial work".into()).await });
+        // Poll briefly until the turn is active and steer succeeds
+        let mut steered = false;
+        for _ in 0..40 {
+            if h.steer("also check dark mode").await.is_ok() {
+                steered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(steered, "turn/steer did not succeed");
+        turn_task.await.unwrap().unwrap();
+        let mut text = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "steered=True");
+        h.shutdown().await;
+    }
 
     #[test]
     fn sandbox_policy_matches_permission_mode() {

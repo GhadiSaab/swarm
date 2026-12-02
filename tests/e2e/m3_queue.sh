@@ -51,8 +51,12 @@ swarm ctl send "$pid" 'SLEEP 1 ;; SAY coord one' >/dev/null || fail "ctl send 1"
 swarm ctl send "$pid" 'SAY coord two ;; CALL message_thread {"thread_id":1,"text":"forwarded job"}' >/dev/null || fail "ctl send 2"
 swarm ctl thread-send "$pid" 1 'direct job' >/dev/null || fail "ctl thread-send"
 
-# 3. the forwarded message is shown as queued for that thread
+# 3. queued messages are immediately visible in the thread transcript (and chat)
+ctl thread-messages "$pid" 1 | jq -e '.messages | any(.role == "user" and .body == "direct job")' >/dev/null \
+  || fail "direct queued message not shown immediately in thread transcript"
 wait_for 'queued for "Slow job"' 15 || fail "no 'queued for \"Slow job\"' in the chat"
+ctl thread-messages "$pid" 1 | jq -e '.messages | any(.role == "coordinator" and .body == "forwarded job")' >/dev/null \
+  || fail "coordinator queued message not shown immediately in thread transcript"
 
 # 4. everything is answered, in send order
 wait_cmd 40 'msgs | grep -q "fake-slow heard: direct job"' || fail "direct thread message never answered"
@@ -66,6 +70,11 @@ t="$(ctl thread-messages "$pid" 1 | jq -r '.messages[] | select(.role == "thread
 # order of arrival at the thread: the direct message lands at once, the forwarded one
 # only when the coordinator reaches message 2 (after message 1's SLEEP 1)
 [ "$t" = "list every file,direct job,forwarded job," ] || fail "thread answers out of order: $t"
+# queued prompts were shown immediately and must not be duplicated when they later run
+[ "$(ctl thread-messages "$pid" 1 | jq '[.messages[] | select(.role == "coordinator" and .body == "forwarded job")] | length')" = 1 ] \
+  || fail "forwarded job was duplicated in thread transcript"
+[ "$(ctl thread-messages "$pid" 1 | jq '[.messages[] | select(.role == "user" and .body == "direct job")] | length')" = 1 ] \
+  || fail "direct job was duplicated in thread transcript"
 
 # 5. a burst of coordinator messages keeps its order
 for i in 1 2 3 4 5 6; do swarm ctl send "$pid" "SAY burst $i" >/dev/null || fail "ctl send burst $i"; done

@@ -399,6 +399,24 @@ impl ClaudeDriver {
         }
     }
 
+    pub fn supports_steer(&self) -> bool {
+        true
+    }
+
+    pub async fn steer(&self, text: &str) -> Result<()> {
+        if !self.shared.in_turn.load(Ordering::SeqCst) || self.has_exited() {
+            bail!("no active turn to steer");
+        }
+        write_json(
+            &self.stdin,
+            &json!({ "type": "user", "message": { "role": "user", "content": text } }),
+        )
+        .await
+        .context("steering active claude turn")?;
+        self.shared.touch();
+        Ok(())
+    }
+
     pub fn cancel(&self) {
         let rid = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let stdin = self.stdin.clone();

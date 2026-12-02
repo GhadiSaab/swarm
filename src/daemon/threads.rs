@@ -23,10 +23,27 @@ const IDLE_STOP: Duration = coordinator::IDLE_STOP;
 /// Reports handed to the coordinator are kept up to this many characters (the chat keeps all).
 const REPORT_TO_COORDINATOR: usize = 32_000;
 
+struct QueuedTurn {
+    text: String,
+    from: Role,
+    /// Already stored in the thread's transcript when delivered/queued so `turn()` won't duplicate it.
+    recorded: bool,
+}
+
+/// How an incoming message to a thread was handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Thread was idle; started a new turn right away.
+    Started,
+    /// Thread was busy and accepted the message live mid-turn (Codex `turn/steer` / Claude stream-json).
+    Steered,
+    /// Thread was busy; queued behind the active turn (shown immediately in the thread transcript).
+    Queued,
+}
+
 #[derive(Default)]
 struct Inbox {
-    /// (text, who sent it: `Role::Coordinator` or `Role::User`)
-    queue: VecDeque<(String, Role)>,
+    queue: VecDeque<QueuedTurn>,
     /// a runner task is draining the queue
     running: bool,
 }
@@ -50,6 +67,8 @@ struct Slot {
     peer_hops: std::sync::atomic::AtomicU32,
     /// the permission request waiting for the user ("ask" policy): (request id, title)
     perm: Mutex<Option<(String, String)>>,
+    /// direct user messages injected live mid-turn (attached to the coordinator report)
+    steered_user_notes: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -269,24 +288,36 @@ pub fn start(
     Ok(st.db().thread(id)?)
 }
 
-/// Hand `text` to the thread: runs now, or after the turns already waiting.
-/// Returns true when it had to wait behind a running turn.
-pub fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> Result<bool> {
+/// Hand `text` to the thread: steers live mid-turn when supported, starts now if idle,
+/// or queues behind the active turn (always shown immediately in the thread transcript).
+pub async fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> Result<Delivery> {
     let text = text.trim();
     if text.is_empty() {
         bail!("the message is empty");
     }
     let t = get(st, project, number)?;
     st.threads.slot(t.id).peer_hops.store(0, Ordering::SeqCst);
-    let queued = enqueue(st, t.id, text.to_string(), Role::Coordinator);
-    if queued {
-        coordinator::post(st, project, Some(t.id), Role::System, &queued_note(&t.title));
+    let d = deliver(st, t.project_id, t.id, &t.title, text.to_string(), Role::Coordinator).await;
+    match d {
+        Delivery::Queued => {
+            coordinator::post(st, project, Some(t.id), Role::System, &queued_note(&t.title));
+        }
+        Delivery::Steered => {
+            coordinator::post(st, project, Some(t.id), Role::System, &format!("Sent mid-turn to \"{}\".", t.title));
+        }
+        Delivery::Started => {}
     }
-    Ok(queued)
+    Ok(d)
 }
 
 /// Another thread (`from_thread_id`) sends `text` directly to thread `#number` in `project`.
-pub fn message_from_thread(st: &Arc<State>, project: i64, from_thread_id: i64, number: i64, text: &str) -> Result<bool> {
+pub async fn message_from_thread(
+    st: &Arc<State>,
+    project: i64,
+    from_thread_id: i64,
+    number: i64,
+    text: &str,
+) -> Result<Delivery> {
     let text = text.trim();
     if text.is_empty() {
         bail!("the message is empty");
@@ -309,35 +340,39 @@ pub fn message_from_thread(st: &Arc<State>, project: i64, from_thread_id: i64, n
         "From thread #{} \"{}\":\n{text}\n\n(Reply to them with message_thread({}, ...) if they asked a question.)",
         src.number, src.title, src.number
     );
-    let queued = enqueue(st, dst.id, body, Role::Coordinator);
+    let d = deliver(st, project, dst.id, &dst.title, body, Role::Coordinator).await;
+    let suffix = match d {
+        Delivery::Steered => " (mid-turn).",
+        Delivery::Queued => " (queued).",
+        Delivery::Started => ".",
+    };
     coordinator::post(
         st,
         project,
         Some(dst.id),
         Role::System,
-        &format!("Thread #{} \"{}\" messaged #{} \"{}\".", src.number, src.title, dst.number, dst.title),
+        &format!("Thread #{} \"{}\" messaged #{} \"{}\"{suffix}", src.number, src.title, dst.number, dst.title),
     );
-    Ok(queued)
+    Ok(d)
 }
 
-/// What the chat says when a message waits behind a thread's running step.
+/// What the chat and thread transcript say when a message waits behind a running step.
 fn queued_note(title: &str) -> String {
     format!("Message queued for \"{title}\": it runs when the current step ends.")
 }
 
+/// What the thread transcript shows when a message was injected live into the running turn.
+pub const STEERED_NOTE: &str = "↳ Delivered mid-turn.";
+
 /// The user talks to thread `id` (internal id) from its screen.
-pub fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<bool> {
+pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<Delivery> {
     let text = text.trim();
     if text.is_empty() {
         bail!("the message is empty");
     }
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
     st.threads.slot(id).peer_hops.store(0, Ordering::SeqCst);
-    let queued = enqueue(st, id, text.to_string(), Role::User);
-    if queued {
-        coordinator::store_thread_message(st, t.project_id, id, Role::System, &queued_note(&t.title));
-    }
-    Ok(queued)
+    Ok(deliver(st, t.project_id, id, &t.title, text.to_string(), Role::User).await)
 }
 
 /// Keep the coordinator's copy of a report within `max_chars`. When a huge report exceeds the
@@ -377,10 +412,53 @@ pub fn title_from(task: &str) -> String {
     }
 }
 
+/// Deliver a message to thread `id`:
+/// - Always writes the message into the thread's transcript immediately so it is visible right away.
+/// - If a turn is running on a harness supporting live steering (Codex `turn/steer` or Claude
+///   `stream-json`) and nothing else is queued ahead of it, injects it live mid-turn.
+/// - Otherwise queues it behind the active turn (with a visible queued note) or starts a new turn.
+async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: String, from: Role) -> Delivery {
+    let slot = st.threads.slot(id);
+    // Try live mid-turn steering when a turn is active and nothing is queued ahead of it.
+    let steer_agent = {
+        let inbox = slot.inbox.lock().unwrap();
+        if inbox.running && inbox.queue.is_empty() {
+            slot.agent.lock().unwrap().clone().filter(|a| a.supports_steer() && !a.has_exited())
+        } else {
+            None
+        }
+    };
+    if let Some(agent) = steer_agent {
+        if agent.steer(&text).await.is_ok() {
+            coordinator::store_thread_message(st, project_id, id, from, &text);
+            coordinator::store_thread_message(st, project_id, id, Role::System, STEERED_NOTE);
+            if from == Role::User {
+                slot.steered_user_notes.lock().unwrap().push(user_steering_summary(&text));
+            }
+            return Delivery::Steered;
+        }
+    }
+
+    // Store the message immediately before enqueueing so it always precedes the turn's output
+    // and is visible right away in the thread view even while queued behind an active turn.
+    coordinator::store_thread_message(st, project_id, id, from, &text);
+    let queued = enqueue_item(st, id, QueuedTurn { text, from, recorded: true });
+    if queued {
+        coordinator::store_thread_message(st, project_id, id, Role::System, &queued_note(title));
+        Delivery::Queued
+    } else {
+        Delivery::Started
+    }
+}
+
 fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> bool {
+    enqueue_item(st, id, QueuedTurn { text, from, recorded: false })
+}
+
+fn enqueue_item(st: &Arc<State>, id: i64, item: QueuedTurn) -> bool {
     let slot = st.threads.slot(id);
     let mut inbox = slot.inbox.lock().unwrap();
-    inbox.queue.push_back((text, from));
+    inbox.queue.push_back(item);
     ensure_working(st, id);
     if inbox.running {
         true
@@ -395,7 +473,7 @@ fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> bool {
 /// Drain the inbox one turn at a time.
 async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
     loop {
-        let (text, from) = {
+        let QueuedTurn { text, from, recorded } = {
             let mut inbox = slot.inbox.lock().unwrap();
             match inbox.queue.pop_front() {
                 Some(t) => {
@@ -409,9 +487,10 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         };
         let generation = slot.generation.load(Ordering::SeqCst);
+        slot.steered_user_notes.lock().unwrap().clear();
         let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut first_attempt = true;
+        let mut first_attempt = !recorded;
         let result = loop {
             let cur_harness = st.db().thread(id).map(|t| t.harness).unwrap_or_default();
             tried.insert(cur_harness.clone());
@@ -520,7 +599,12 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         }
         if let Some(m) = coordinator::post(st, t.project_id, Some(id), role, &body) {
             let mut for_coordinator = String::new();
+            let mut direct_notes: Vec<String> = Vec::new();
             if let Some(note) = &user_prompt {
+                direct_notes.push(note.clone());
+            }
+            direct_notes.extend(std::mem::take(&mut *slot.steered_user_notes.lock().unwrap()));
+            for note in &direct_notes {
                 for_coordinator.push_str(&format!(
                     "[User directly told thread #{} \"{}\": {note}]\n",
                     t.number, t.title
@@ -1172,7 +1256,20 @@ pub async fn stop(st: &Arc<State>, project: i64, number: i64) -> Result<()> {
     let id = t.id;
     let slot = st.threads.slot(id);
     slot.generation.fetch_add(1, Ordering::SeqCst);
-    slot.inbox.lock().unwrap().queue.clear();
+    let dropped = {
+        let mut inbox = slot.inbox.lock().unwrap();
+        let n = inbox.queue.len();
+        inbox.queue.clear();
+        n
+    };
+    if dropped > 0 {
+        let msg = if dropped == 1 {
+            "Stopped (dropped 1 queued message).".to_string()
+        } else {
+            format!("Stopped (dropped {dropped} queued messages).")
+        };
+        coordinator::store_thread_message(st, project, id, Role::System, &msg);
+    }
     let agent = slot.agent.lock().unwrap().take();
     if let Some(a) = agent {
         a.cancel();

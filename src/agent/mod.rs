@@ -650,6 +650,22 @@ impl AgentHandle {
         }
     }
 
+    pub fn supports_steer(&self) -> bool {
+        match &self.driver {
+            Driver::Acp(d) => d.supports_steer(),
+            Driver::Codex(d) => d.supports_steer(),
+            Driver::Claude(d) => d.supports_steer(),
+        }
+    }
+
+    pub async fn steer(&self, text: &str) -> Result<()> {
+        match &self.driver {
+            Driver::Acp(d) => d.steer(text).await,
+            Driver::Codex(d) => d.steer(text).await,
+            Driver::Claude(d) => d.steer(text).await,
+        }
+    }
+
     pub fn cancel(&self) {
         match &self.driver {
             Driver::Acp(d) => d.cancel(),
