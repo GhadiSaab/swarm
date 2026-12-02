@@ -624,7 +624,7 @@ fn handle_server_request(
             .or_else(|| params["parsedCmd"].as_str())
             .unwrap_or("run command");
         let ro_ok = is_safe_readonly_command(cmd);
-        (cmd.to_string(), false, ro_ok)
+        (cmd.to_string(), ro_ok, ro_ok)
     } else if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         let title = params["reason"].as_str().unwrap_or("edit files").to_string();
         (title, false, false)

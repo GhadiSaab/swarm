@@ -97,14 +97,13 @@ fn swarm_tool_title(title: &str) -> Option<bool> {
     None
 }
 
-/// Permission policy of the coordinator (ruling G): calls of swarm's own MCP tools
-/// and read-only tools pass; edits, deletes, moves and commands are rejected. A title
-/// counts as a swarm tool call only when it starts with the tool's MCP name.
+/// Permission policy of the coordinator (ruling G): calls of swarm's own MCP tools,
+/// read-only tools, and strictly verified read-only inspection commands pass; edits,
+/// deletes, moves, and mutating commands are rejected.
 pub fn coordinator_allows(kind: Option<&str>, title: &str) -> bool {
     match kind {
         Some("edit" | "delete" | "move") => false,
-        // a command is allowed only when the "command" is exactly a swarm tool call
-        Some("execute") => swarm_tool_title(title) == Some(true),
+        Some("execute") => swarm_tool_title(title) == Some(true) || is_safe_readonly_command(title),
         Some("read" | "search" | "think" | "fetch") => true,
         _ => swarm_tool_title(title).is_some(),
     }
@@ -827,9 +826,13 @@ mod tests {
         assert!(!readonly_allows(Some("execute"), "./evil.sh"));
         assert!(!readonly_allows(Some("execute"), "/bin/zsh -lc 'git log && rm -rf /'"));
 
-        // Coordinator remains strict: does not allow shell commands even when read-only
-        assert!(!coordinator_allows(Some("execute"), "gh issue view 6"));
-        assert!(!coordinator_allows(Some("execute"), "find . -type f | sort"));
+        // Coordinator also allows strictly verified read-only inspection (e.g. agy running `ls -la`)
+        // while keeping every mutating command, edit, and redirect strictly blocked.
+        assert!(coordinator_allows(Some("execute"), "ls -la /home/ghadi/perso/video-edit"));
+        assert!(coordinator_allows(Some("execute"), "gh issue view 6"));
+        assert!(coordinator_allows(Some("execute"), "find . -type f | sort"));
+        assert!(!coordinator_allows(Some("execute"), "ls -la && rm -rf /"));
+        assert!(!coordinator_allows(Some("execute"), "cat README.md > out.txt"));
     }
 
     #[test]

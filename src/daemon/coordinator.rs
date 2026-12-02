@@ -859,6 +859,8 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     let mut rx = agent.events();
     let mut reply = Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false };
     let mut problems: Vec<String> = Vec::new();
+    let mut failed_tools: Vec<String> = Vec::new();
+    let mut ran_tool = false;
     let mut exited = false;
     let turn = agent.prompt(prompt);
     tokio::pin!(turn);
@@ -867,6 +869,13 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
         tokio::select! {
             ev = rx.recv() => match ev {
                 Ok(AgentEvent::Text(t)) => reply.push(st, &t),
+                Ok(AgentEvent::ToolCall { title, status }) => {
+                    ran_tool = true;
+                    let title = title.trim().to_string();
+                    if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
+                        failed_tools.push(title);
+                    }
+                }
                 Ok(AgentEvent::Error(e)) => problems.push(e),
                 Ok(AgentEvent::TurnEnded { .. }) => break,
                 Ok(AgentEvent::Exited { error }) => {
@@ -905,6 +914,19 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     }
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
+    }
+    if reply.body.trim().is_empty() {
+        if !failed_tools.is_empty() {
+            let detail = if failed_tools.len() == 1 {
+                format!("tool call failed: {}", failed_tools[0])
+            } else {
+                format!("{} tool calls failed (e.g. {})", failed_tools.len(), failed_tools[0])
+            };
+            bail!("ended without a reply after {detail}");
+        }
+        if !ran_tool {
+            post(st, project_id, None, Role::System, "Coordinator finished without a text reply.");
+        }
     }
     Ok(())
 }
