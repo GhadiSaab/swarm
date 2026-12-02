@@ -93,8 +93,7 @@ impl State {
             if coordinator_only && !sib.coordinator {
                 continue;
             }
-            let cmd = sib.command.first().map(String::as_str).unwrap_or("");
-            if cmd.is_empty() || !which(cmd) {
+            if !harness_available(sib) {
                 continue;
             }
             if self.quota_limited(&sib.id).is_some() {
@@ -175,10 +174,20 @@ impl State {
             id: h.id.clone(),
             name: h.name.clone(),
             color: h.color.clone(),
-            available: h.command.first().is_some_and(|c| which(c)),
+            available: harness_available(h),
             model: h.model.clone(),
             models: self.models_for(&h.id),
+            host: h.host.clone(),
         }
+    }
+}
+
+/// True when `h` can be launched from this machine (local binary on PATH, or `ssh` for remotes).
+pub(crate) fn harness_available(h: &HarnessDef) -> bool {
+    if h.is_remote() {
+        which(&crate::remote::ssh_bin())
+    } else {
+        h.command.first().is_some_and(|c| !c.is_empty() && which(c))
     }
 }
 
@@ -207,12 +216,13 @@ fn harnesses(st: &State) -> Value {
         .iter()
         .map(|h| {
             let first = h.command.first().map(String::as_str).unwrap_or("");
-            let ok = !first.is_empty() && which(first);
+            let ok = harness_available(h);
             let mut v = json!({
                 "id": h.id, "name": h.name, "command": h.command, "model": h.model,
                 "models": st.models_for(&h.id), "color": h.color, "coordinator": h.coordinator,
                 "available": ok,
                 "base_harness": h.base_harness,
+                "host": h.host,
             });
             if !ok {
                 v["reason"] = json!(format!("command not found: {first}"));
@@ -221,6 +231,97 @@ fn harnesses(st: &State) -> Value {
         })
         .collect();
     json!({"harnesses": list})
+}
+
+fn remote_info_basic(cfg: &Config, h: &HarnessDef) -> crate::remote::RemoteInfo {
+    let from_config = cfg.config_remote_ids.iter().any(|x| x == &h.id)
+        && !crate::remote::load_managed().unwrap_or_default().iter().any(|x| x.id == h.id);
+    crate::remote::RemoteInfo {
+        id: h.id.clone(),
+        name: h.name.clone(),
+        host: h.host.clone().unwrap_or_default(),
+        command: h.command.clone(),
+        protocol: h.effective_protocol(),
+        color: h.color.clone(),
+        remote_dir: h.remote_dir.clone(),
+        remote_path: h.remote_path.clone(),
+        coordinator: h.coordinator,
+        status: crate::remote::RemoteStatus::Unknown,
+        detail: None,
+        has_remote_swarm: false,
+        from_config,
+    }
+}
+
+async fn probe_remote(st: &Arc<State>, id: &str) -> Result<crate::remote::RemoteInfo> {
+    let (def, acp_settings, mut info) = {
+        let cfg = st.cfg();
+        let def = cfg
+            .harness(id)
+            .filter(|h| h.is_remote())
+            .cloned()
+            .ok_or_else(|| anyhow!("no remote harness `{id}`"))?;
+        let info = remote_info_basic(&cfg, &def);
+        (def, cfg.acp.clone(), info)
+    };
+    let host = def.host.clone().unwrap_or_default();
+    let cli = def.command.first().cloned().unwrap_or_default();
+    let h2 = host.clone();
+    let c2 = cli.clone();
+    let probe = tokio::task::spawn_blocking(move || crate::remote::probe_host(&h2, &c2))
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    match probe {
+        Err(e) => {
+            info.status = crate::remote::RemoteStatus::Unreachable;
+            info.detail = Some(format!("{e:#}"));
+            return Ok(info);
+        }
+        Ok(hp) => {
+            info.has_remote_swarm = hp.has_swarm;
+            if hp.cli_path.is_none() {
+                info.status = crate::remote::RemoteStatus::MissingCli;
+                info.detail = Some(format!("`{cli}` not found on {} ({} {})", host, hp.os, hp.arch));
+                return Ok(info);
+            }
+            // Live agent session probe on the remote host
+            let remote_tmp = format!("/tmp/swarm-probe-{}-{}", std::process::id(), st.chat_seq.fetch_add(1, Ordering::Relaxed));
+            let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
+            let res = async {
+                let agent = AgentHandle::spawn_with(&def, std::path::Path::new(&remote_tmp), vec![], opts).await?;
+                st.record_models(&def.id, agent.discovered_models());
+                agent.new_session().await?;
+                st.record_models(&def.id, agent.discovered_models());
+                agent.shutdown().await;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            let h3 = host.clone();
+            let rt3 = remote_tmp.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::remote::run_remote_sh(&h3, &format!("rm -rf {}", crate::remote::shell_quote(&rt3)));
+            })
+            .await;
+            match res {
+                Ok(()) => {
+                    info.status = crate::remote::RemoteStatus::Ready;
+                    let mut bits = vec![format!("{} {}", hp.os, hp.arch)];
+                    if hp.has_rsync {
+                        bits.push("rsync".into());
+                    }
+                    if hp.has_swarm {
+                        bits.push("swarm daemon ready".into());
+                    }
+                    info.detail = Some(bits.join(" · "));
+                }
+                Err(e) => {
+                    info.status = crate::remote::RemoteStatus::Unreachable;
+                    info.detail = Some(format!("SSH ok, agent failed: {e:#}"));
+                }
+            }
+            Ok(info)
+        }
+    }
 }
 
 fn account_info_for(st: &State, acct: &crate::config::AccountDef) -> AccountInfo {
@@ -524,6 +625,67 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = st.reload_config().map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
+            Request::ListRemotes => {
+                let list: Vec<crate::remote::RemoteInfo> = {
+                    let cfg = st.cfg();
+                    cfg.harnesses
+                        .iter()
+                        .filter(|h| h.is_remote() && h.base_harness.is_none())
+                        .map(|h| remote_info_basic(&cfg, h))
+                        .collect()
+                };
+                send(&mut w, &reply(Ok(Response::Remotes(list)))).await
+            }
+            Request::AddRemote {
+                host,
+                harness,
+                id,
+                name,
+                protocol,
+                command,
+                remote_dir,
+                remote_path,
+                color,
+                model,
+                coordinator,
+            } => {
+                let r = (|| {
+                    let def = {
+                        let cfg = st.cfg();
+                        crate::remote::add_remote(
+                            &cfg,
+                            &host,
+                            &harness,
+                            id.as_deref(),
+                            name.as_deref(),
+                            protocol,
+                            command,
+                            remote_dir,
+                            remote_path,
+                            color,
+                            model,
+                            coordinator,
+                        )?
+                    };
+                    st.reload_config()?;
+                    let cfg = st.cfg();
+                    let h = cfg
+                        .harness(&def.id)
+                        .ok_or_else(|| anyhow!("failed to load added remote `{}`", def.id))?;
+                    Ok(remote_info_basic(&cfg, h))
+                })();
+                send(&mut w, &reply(r.map(Response::Remote))).await
+            }
+            Request::RemoveRemote { id } => {
+                let r = crate::remote::remove_remote(&id)
+                    .and_then(|_| st.reload_config())
+                    .map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ProbeRemote { id } => {
+                let r = probe_remote(&st, &id).await.map(Response::Remote);
+                send(&mut w, &reply(r)).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection
@@ -577,7 +739,7 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         harnesses: cfg
             .harnesses
             .iter()
-            .filter(|h| h.command.first().is_some_and(|c| which(c)))
+            .filter(|h| harness_available(h))
             .map(|h| st.harness_choice(h))
             .collect(),
         names: cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect(),
@@ -626,11 +788,20 @@ async fn chat(st: &State, harness: &str, text: String, w: &mut OwnedWriteHalf) {
         let _ = accounts::ensure_account_dir(&def.id);
     }
     let n = st.chat_seq.fetch_add(1, Ordering::Relaxed);
-    let dir = paths::data_dir().join("chat").join(format!("{}-{n}", std::process::id()));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        send(w, &json!({"error": format!("creating {}: {e}", dir.display())})).await;
-        return;
-    }
+    let (dir, cleanup_local) = if def.is_remote() {
+        let rdir = def
+            .remote_path
+            .clone()
+            .unwrap_or_else(|| format!("/tmp/swarm-chat-{}-{n}", std::process::id()));
+        (std::path::PathBuf::from(rdir), false)
+    } else {
+        let dir = paths::data_dir().join("chat").join(format!("{}-{n}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            send(w, &json!({"error": format!("creating {}: {e}", dir.display())})).await;
+            return;
+        }
+        (dir, true)
+    };
     let opts = AgentOptions::from_settings(&acp_settings, Permissions::Allow);
     match AgentHandle::spawn_with(&def, &dir, vec![], opts).await {
         Err(e) => {
@@ -645,7 +816,15 @@ async fn chat(st: &State, harness: &str, text: String, w: &mut OwnedWriteHalf) {
             agent.shutdown().await;
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    if cleanup_local {
+        let _ = std::fs::remove_dir_all(&dir);
+    } else if let Some(host) = def.host.clone().filter(|_| def.remote_path.is_none()) {
+        let rd = dir.to_string_lossy().into_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::remote::run_remote_sh(&host, &format!("rm -rf {}", crate::remote::shell_quote(&rd)));
+        })
+        .await;
+    }
 }
 
 async fn run_chat_turn(st: &State, agent: &AgentHandle, text: String, w: &mut OwnedWriteHalf) {

@@ -4,6 +4,7 @@ mod accounts_modal;
 mod home;
 mod palette;
 mod project;
+mod remotes_modal;
 pub mod theme;
 mod thread;
 mod widgets;
@@ -52,6 +53,11 @@ enum Msg {
     AccountAdded(Result<crate::accounts::AccountInfo, String>),
     AccountUpdated(Result<crate::accounts::AccountInfo, String>, String),
     AccountRemoved(Result<String, String>),
+    /// Remote harnesses list / action replies
+    Remotes(Result<Vec<crate::remote::RemoteInfo>, String>),
+    RemoteAdded(Result<crate::remote::RemoteInfo, String>),
+    RemoteProbed(Result<crate::remote::RemoteInfo, String>),
+    RemoteRemoved(Result<String, String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -77,7 +83,9 @@ struct App {
     palette: palette::CommandPalette,
     /// Multi-account management modal (`Ctrl+K` → Manage accounts)
     accounts: accounts_modal::AccountsModal,
-    /// Base harnesses from `HomeInfo` (for "Add account")
+    /// Remote SSH / cloud / homelab harnesses modal (`Ctrl+K` → Manage remotes)
+    remotes: remotes_modal::RemotesModal,
+    /// Base harnesses from `HomeInfo` (for "Add account" / "Add remote")
     base_harnesses: Vec<ipc::HarnessChoice>,
     /// Account id queued for interactive terminal-handoff vendor login on the main loop
     pending_login: Option<String>,
@@ -146,6 +154,7 @@ impl App {
             thread: None,
             palette: palette::CommandPalette::default(),
             accounts: accounts_modal::AccountsModal::default(),
+            remotes: remotes_modal::RemotesModal::default(),
             base_harnesses: Vec::new(),
             pending_login: None,
             quit: false,
@@ -431,6 +440,48 @@ impl App {
                 }
                 Err(e) => self.accounts.set_notice(e, true),
             },
+            Msg::Remotes(r) => match r {
+                Ok(list) => self.remotes.set_remotes(list),
+                Err(e) => self.remotes.set_notice(format!("couldn't load remotes: {e}"), true),
+            },
+            Msg::RemoteAdded(r) => match r {
+                Ok(info) => {
+                    let id = info.id.clone();
+                    let name = info.name.clone();
+                    self.remotes.upsert_remote(info);
+                    self.remotes.busy = Some(format!("Added {name} — probing SSH…"));
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                    self.probe_remote(id);
+                }
+                Err(e) => self.remotes.set_notice(e, true),
+            },
+            Msg::RemoteProbed(r) => match r {
+                Ok(info) => {
+                    let msg = format!("{} ({})", info.name, info.status.label());
+                    let is_err = info.status != crate::remote::RemoteStatus::Ready;
+                    self.remotes.upsert_remote(info);
+                    self.remotes.set_notice(msg, is_err);
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                }
+                Err(e) => self.remotes.set_notice(e, true),
+            },
+            Msg::RemoteRemoved(r) => match r {
+                Ok(id) => {
+                    self.remotes.set_notice(format!("Removed {id}"), false);
+                    self.fetch_remotes();
+                    self.fetch_home_info();
+                    if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                        self.fetch_project(pid);
+                    }
+                }
+                Err(e) => self.remotes.set_notice(e, true),
+            },
             Msg::Daemon(ev) => {
                 if let ipc::Event::ProjectRenamed { project, name } = &ev {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
@@ -447,6 +498,9 @@ impl App {
                     }
                     if self.accounts.open {
                         self.fetch_accounts();
+                    }
+                    if self.remotes.open {
+                        self.fetch_remotes();
                     }
                 }
                 if let Some(t) = self.thread.as_mut() {
@@ -648,6 +702,71 @@ impl App {
         }
     }
 
+    fn fetch_remotes(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ListRemotes) {
+                Ok(Response::Remotes(list)) => Ok(list),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Remotes(r));
+        });
+    }
+
+    fn probe_remote(&self, id: String) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ProbeRemote { id }) {
+                Ok(Response::Remote(info)) => Ok(info),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::RemoteProbed(r));
+        });
+    }
+
+    fn remotes_act(&mut self, a: remotes_modal::RemotesAction) {
+        use remotes_modal::RemotesAction as A;
+        match a {
+            A::None | A::Close => {}
+            A::Add { host, harness, remote_path } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::AddRemote {
+                        host,
+                        harness,
+                        id: None,
+                        name: None,
+                        protocol: None,
+                        command: None,
+                        remote_dir: None,
+                        remote_path,
+                        color: None,
+                        model: None,
+                        coordinator: None,
+                    }) {
+                        Ok(Response::Remote(info)) => Ok(info),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::RemoteAdded(r));
+                });
+            }
+            A::Probe(id) => self.probe_remote(id),
+            A::Remove(id) => {
+                let tx = self.tx.clone();
+                let id2 = id.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::RemoveRemote { id: id2 })
+                        .map(|_| id)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::RemoteRemoved(r));
+                });
+            }
+        }
+    }
+
     fn open_palette(&mut self) {
         if self.palette.open {
             self.palette.close();
@@ -751,6 +870,18 @@ impl App {
             action: A::AddAccount,
         });
         items.push(PaletteItem {
+            label: "Manage remotes".into(),
+            detail: "Homelab / cloud SSH harnesses".into(),
+            category: "Remotes",
+            action: A::ManageRemotes,
+        });
+        items.push(PaletteItem {
+            label: "Add remote harness".into(),
+            detail: "Connect an SSH server (e.g. homelab-vpn)".into(),
+            category: "Remotes",
+            action: A::AddRemote,
+        });
+        items.push(PaletteItem {
             label: "Quit swarm".into(),
             detail: "Ctrl+C".into(),
             category: "App",
@@ -809,6 +940,14 @@ impl App {
                 self.accounts.open_add(self.base_harnesses.clone());
                 self.fetch_accounts();
             }
+            A::ManageRemotes => {
+                self.remotes.open_list(self.base_harnesses.clone());
+                self.fetch_remotes();
+            }
+            A::AddRemote => {
+                self.remotes.open_add(self.base_harnesses.clone());
+                self.fetch_remotes();
+            }
             A::BackToProject => self.back(),
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);
@@ -848,6 +987,11 @@ impl App {
                     self.accounts_act(act);
                     return;
                 }
+                if self.remotes.open {
+                    let act = self.remotes.on_key(k);
+                    self.remotes_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_key(k, &self.projects, tick);
@@ -879,6 +1023,11 @@ impl App {
                     self.accounts_act(act);
                     return;
                 }
+                if self.remotes.open {
+                    let act = self.remotes.on_mouse(m);
+                    self.remotes_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_mouse(m, &self.projects);
@@ -905,6 +1054,10 @@ impl App {
                 }
                 if self.accounts.open {
                     self.accounts.on_paste(&s);
+                    return;
+                }
+                if self.remotes.open {
+                    self.remotes.on_paste(&s);
                     return;
                 }
                 match self.screen() {
@@ -1010,6 +1163,10 @@ impl App {
         if self.accounts.open {
             let area = f.area();
             self.accounts.draw(f.buffer_mut(), area);
+        }
+        if self.remotes.open {
+            let area = f.area();
+            self.remotes.draw(f.buffer_mut(), area);
         }
         if self.palette.open {
             let area = f.area();

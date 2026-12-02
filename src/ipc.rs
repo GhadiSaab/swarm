@@ -120,6 +120,35 @@ pub enum Request {
     ProbeAccount { id: String },
     /// Hot-reload accounts & config after external edits or interactive CLI login → `Response::Ok`.
     ReloadAccounts,
+    /// List configured remote harnesses and their status → `Response::Remotes`.
+    ListRemotes,
+    /// Add a remote SSH harness → `Response::Remote`.
+    AddRemote {
+        host: String,
+        harness: String,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        protocol: Option<crate::config::Protocol>,
+        #[serde(default)]
+        command: Option<Vec<String>>,
+        #[serde(default)]
+        remote_dir: Option<String>,
+        #[serde(default)]
+        remote_path: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        coordinator: Option<bool>,
+    },
+    /// Remove a managed remote harness → `Response::Ok`.
+    RemoveRemote { id: String },
+    /// Live-probe a remote harness over SSH (connectivity + remote CLI + session test) → `Response::Remote`.
+    ProbeRemote { id: String },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -139,6 +168,8 @@ pub enum Response {
     Note(String),
     Accounts(Vec<crate::accounts::AccountInfo>),
     Account(crate::accounts::AccountInfo),
+    Remotes(Vec<crate::remote::RemoteInfo>),
+    Remote(crate::remote::RemoteInfo),
 }
 
 /// Home screen coordinator defaults and choices.
@@ -215,6 +246,9 @@ pub struct HarnessChoice {
     /// selectable models (configured + live-discovered)
     #[serde(default)]
     pub models: Vec<String>,
+    /// optional SSH host when this harness runs remotely
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 fn yes() -> bool {

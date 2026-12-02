@@ -19,6 +19,8 @@ pub enum PaletteAction {
     OpenProject(i64),
     ManageAccounts,
     AddAccount,
+    ManageRemotes,
+    AddRemote,
     BackToProject,
     BackToProjects,
     Quit,

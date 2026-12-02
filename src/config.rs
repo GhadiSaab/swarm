@@ -40,6 +40,39 @@ pub struct HarnessDef {
     /// When this entry is a materialized account profile, the id of its base harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_harness: Option<String>,
+    /// Optional SSH host alias / user@host to run this harness remotely (e.g. "homelab-vpn").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Remote root folder for synced thread workspaces (default: `~/swarm-workspaces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dir: Option<String>,
+    /// Optional fixed path on the remote host when the repo already lives there (skips sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+}
+
+/// Remote harness definition (stored in `$XDG_DATA_HOME/swarm/remotes.toml` or `config.toml` `[[remotes]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteHarnessDef {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub remote_dir: Option<String>,
+    #[serde(default)]
+    pub remote_path: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub color: String,
+    #[serde(default)]
+    pub coordinator: bool,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Named account profile of a base harness (e.g. `codex-work`, `claude-perso`).
@@ -60,6 +93,11 @@ pub struct AccountDef {
 }
 
 impl HarnessDef {
+    /// True when this harness executes on a remote server over SSH.
+    pub fn is_remote(&self) -> bool {
+        self.host.as_deref().is_some_and(|h| !h.trim().is_empty())
+    }
+
     /// The harness family id (base harness for an account profile, or `self.id` for a base harness).
     pub fn family_id(&self) -> &str {
         self.base_harness.as_deref().unwrap_or(&self.id)
@@ -153,21 +191,27 @@ impl Default for AcpSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// All usable targets: base harnesses + materialized account profiles.
+    /// All usable targets: base harnesses + materialized remote harnesses + account profiles.
     pub harnesses: Vec<HarnessDef>,
     /// Named account profiles (from `config.toml` `[[accounts]]` merged with `accounts.toml`).
     #[serde(default)]
     pub accounts: Vec<AccountDef>,
+    /// Managed remote harnesses (from `config.toml` `[[remotes]]` merged with `remotes.toml`).
+    #[serde(default)]
+    pub remotes: Vec<RemoteHarnessDef>,
     /// Ids of accounts originating from `config.toml` (read-only from CLI/TUI).
     #[serde(skip)]
     pub config_account_ids: Vec<String>,
+    /// Ids of remotes originating from `config.toml` (read-only from CLI/TUI).
+    #[serde(skip)]
+    pub config_remote_ids: Vec<String>,
     pub routing_rules: String,
     pub defaults: Defaults,
     #[serde(default)]
     pub acp: AcpSettings,
 }
 
-/// Deep-merge `over` into `base`. Tables merge recursively; `harnesses` and `accounts` merge by id.
+/// Deep-merge `over` into `base`. Tables merge recursively; `harnesses`, `accounts`, `remotes` merge by id.
 fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
     use toml::Value::*;
     match (base, over) {
@@ -181,7 +225,7 @@ fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
                 }
             }
         }
-        (Array(b), Array(o)) if matches!(key, "harnesses" | "accounts") => {
+        (Array(b), Array(o)) if matches!(key, "harnesses" | "accounts" | "remotes") => {
             for item in o {
                 let id = item.get("id").and_then(|i| i.as_str()).map(str::to_owned);
                 let existing = id
@@ -243,10 +287,32 @@ impl Config {
         out
     }
 
-    /// Materialize `self.accounts` into first-class `HarnessDef` entries with isolated env vars.
+    /// Materialize `self.remotes` and `self.accounts` into first-class `HarnessDef` entries.
     fn materialize_accounts(&mut self) {
-        // Strip any previously materialized profiles before rebuilding.
-        self.harnesses.retain(|h| h.base_harness.is_none());
+        // Strip any previously materialized account profiles or managed remotes before rebuilding.
+        let remote_ids: Vec<String> = self.remotes.iter().map(|r| r.id.clone()).collect();
+        self.harnesses
+            .retain(|h| h.base_harness.is_none() && !remote_ids.iter().any(|rid| rid == &h.id));
+        for rem in &self.remotes {
+            if self.harnesses.iter().any(|h| h.id == rem.id) {
+                continue;
+            }
+            self.harnesses.push(HarnessDef {
+                id: rem.id.clone(),
+                name: rem.name.clone(),
+                protocol: rem.protocol,
+                command: rem.command.clone(),
+                model: rem.model.clone(),
+                models: rem.models.clone(),
+                color: rem.color.clone(),
+                coordinator: rem.coordinator,
+                env: rem.env.clone(),
+                base_harness: None,
+                host: Some(rem.host.clone()),
+                remote_dir: rem.remote_dir.clone(),
+                remote_path: rem.remote_path.clone(),
+            });
+        }
         let bases = self.harnesses.clone();
         for acct in &self.accounts {
             let Some(base) = bases.iter().find(|b| b.id == acct.harness) else { continue };
@@ -255,8 +321,10 @@ impl Config {
             }
             let home = crate::paths::account_dir(&acct.id);
             let mut env = base.env.clone();
-            for (k, v) in crate::accounts::isolation_env(base, &home) {
-                env.insert(k, v);
+            if !base.is_remote() {
+                for (k, v) in crate::accounts::isolation_env(base, &home) {
+                    env.insert(k, v);
+                }
             }
             for (k, v) in &acct.env {
                 env.insert(k.clone(), v.clone());
@@ -272,6 +340,9 @@ impl Config {
                 coordinator: base.coordinator,
                 env,
                 base_harness: Some(base.id.clone()),
+                host: base.host.clone(),
+                remote_dir: base.remote_dir.clone(),
+                remote_path: base.remote_path.clone(),
             });
         }
     }
@@ -304,7 +375,7 @@ impl Config {
     }
 
     pub fn load() -> Result<Config> {
-        Self::load_with_accounts(&crate::paths::config_file(), &crate::paths::accounts_file())
+        Self::load_with_extras(&crate::paths::config_file(), &crate::paths::accounts_file(), &crate::paths::remotes_file())
     }
 
     pub fn load_from(user_file: &std::path::Path) -> Result<Config> {
@@ -316,11 +387,16 @@ impl Config {
         }
         let mut cfg: Config = base.try_into().context("invalid swarm config")?;
         cfg.config_account_ids = cfg.accounts.iter().map(|a| a.id.clone()).collect();
+        cfg.config_remote_ids = cfg.remotes.iter().map(|r| r.id.clone()).collect();
         cfg.materialize_accounts();
         Ok(cfg)
     }
 
-    pub fn load_with_accounts(user_file: &std::path::Path, accounts_file: &std::path::Path) -> Result<Config> {
+    pub fn load_with_extras(
+        user_file: &std::path::Path,
+        accounts_file: &std::path::Path,
+        remotes_file: &std::path::Path,
+    ) -> Result<Config> {
         let mut cfg = Self::load_from(user_file)?;
         if let Ok(managed) = crate::accounts::load_managed_from(accounts_file) {
             for a in managed {
@@ -330,8 +406,17 @@ impl Config {
                     cfg.accounts.push(a);
                 }
             }
-            cfg.materialize_accounts();
         }
+        if let Ok(managed_rem) = crate::remote::load_managed_from(remotes_file) {
+            for r in managed_rem {
+                if let Some(slot) = cfg.remotes.iter_mut().find(|x| x.id == r.id) {
+                    *slot = r;
+                } else {
+                    cfg.remotes.push(r);
+                }
+            }
+        }
+        cfg.materialize_accounts();
         Ok(cfg)
     }
 }

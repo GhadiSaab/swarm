@@ -4,6 +4,7 @@ mod config;
 mod daemon;
 mod ipc;
 mod paths;
+mod remote;
 mod shim;
 mod store;
 mod tui;
@@ -15,6 +16,9 @@ use std::os::unix::process::CommandExt;
 #[derive(Parser)]
 #[command(name = "swarm", about = "Coordinator + threads on agent harnesses")]
 struct Cli {
+    /// Connect directly to a persistent `swarm daemon` running on a remote SSH host (e.g. homelab-vpn)
+    #[arg(long, global = true, value_name = "HOST")]
+    remote: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -39,6 +43,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AccountCmd,
     },
+    /// Manage remote SSH / cloud / homelab harnesses and remote swarm daemons
+    Remote {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
     /// MCP shim for a project's coordinator (or a thread when `--thread` is set)
     McpShim {
         #[arg(long)]
@@ -55,6 +66,8 @@ enum Cmd {
 #[derive(Subcommand)]
 enum CtlCmd {
     Status,
+    /// Print the daemon's Unix socket path (used by `--remote` SSH tunneling)
+    SocketPath,
     /// Stop the daemon and start a fresh one (threads that were working wait for you)
     DaemonRestart,
     Harnesses,
@@ -144,14 +157,81 @@ enum AccountCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// List configured remote harnesses
+    List,
+    /// Add a remote harness on an SSH server (e.g. `swarm remote add homelab-vpn claude`)
+    Add {
+        /// SSH host alias or user@host (e.g. homelab-vpn)
+        host: String,
+        /// Base harness id or command on the remote host (e.g. claude, codex, copilot)
+        harness: String,
+        /// Explicit harness id (default: <host>-<harness>)
+        #[arg(long)]
+        id: Option<String>,
+        /// Display name (default: "<Harness> · <host>")
+        #[arg(long)]
+        name: Option<String>,
+        /// Transport protocol override: acp | codex | claude
+        #[arg(long)]
+        protocol: Option<String>,
+        /// Explicit remote command override (space-separated)
+        #[arg(long)]
+        command: Option<String>,
+        /// Remote directory root for synced thread workspaces (default: ~/swarm-workspaces)
+        #[arg(long)]
+        remote_dir: Option<String>,
+        /// Fixed remote repo path when the project already lives on the server (skips sync)
+        #[arg(long)]
+        remote_path: Option<String>,
+        /// Hex accent color (e.g. #6fa8ff)
+        #[arg(long)]
+        color: Option<String>,
+        /// Optional default model override
+        #[arg(long)]
+        model: Option<String>,
+        /// Disallow acting as a project coordinator
+        #[arg(long)]
+        no_coordinator: bool,
+        /// Skip live SSH + CLI probe after adding
+        #[arg(long)]
+        no_probe: bool,
+    },
+    /// Probe SSH reachability, remote CLI, and live agent session
+    Probe { id: String },
+    /// Remove a managed remote harness
+    Remove { id: String },
+    /// Build/install `swarm` on a remote host and start its persistent `swarm daemon`
+    Bootstrap { host: String },
+}
+
 fn main() {
     let cli = Cli::parse();
+    let _tunnel = match cli.remote.as_deref() {
+        Some(host) => match remote::RemoteDaemonTunnel::connect(host) {
+            Ok(t) => {
+                // Route all IPC calls in this process through the SSH-forwarded Unix socket.
+                unsafe {
+                    std::env::set_var("SWARM_SOCKET", &t.local_socket);
+                    std::env::set_var("SWARM_REMOTE_HOST", &t.host);
+                }
+                Some(t)
+            }
+            Err(e) => {
+                eprintln!("swarm: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
     let res = match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Tui => tui::run(),
         Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
         Cmd::Account { json, cmd } => run_account(json, cmd),
+        Cmd::Remote { json, cmd } => run_remote(json, cmd),
     };
     if let Err(e) = res {
         eprintln!("swarm: {e:#}");
@@ -185,6 +265,9 @@ pub(crate) fn ensure_daemon() -> Result<()> {
     if daemon_alive() {
         return Ok(());
     }
+    if std::env::var_os("SWARM_SOCKET").is_some() {
+        bail!("cannot reach remote swarm daemon socket at {}", paths::socket().display());
+    }
     spawn_daemon()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
@@ -197,6 +280,11 @@ pub(crate) fn ensure_daemon() -> Result<()> {
 }
 
 fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
+    if matches!(cmd, CtlCmd::SocketPath) {
+        let p = paths::socket();
+        println!("{}", if json { serde_json::json!({"socket": p}).to_string() } else { p.display().to_string() });
+        return Ok(());
+    }
     if matches!(cmd, CtlCmd::DaemonRestart) {
         stop_daemon()?;
         ensure_daemon()?;
@@ -206,7 +294,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
     ensure_daemon()?;
     let req = match cmd {
         CtlCmd::Status => ipc::Request::Status,
-        CtlCmd::DaemonRestart => unreachable!("handled above"),
+        CtlCmd::SocketPath | CtlCmd::DaemonRestart => unreachable!("handled above"),
         CtlCmd::Harnesses => ipc::Request::Harnesses,
         CtlCmd::Projects => ipc::Request::ListProjects,
         CtlCmd::Chat { harness, text } => return run_chat(json, harness, text),
@@ -560,6 +648,114 @@ fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
                 println!("{}", serde_json::json!({ "removed": id, "purge": purge }));
             } else {
                 println!("Removed account {id}.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_remote(r: &remote::RemoteInfo) {
+    let mode = match &r.remote_path {
+        Some(p) => format!("remote:{p}"),
+        None => format!("sync:{}", r.remote_dir.as_deref().unwrap_or("~/swarm-workspaces")),
+    };
+    let det = r.detail.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
+    println!("{:<22} {:<16} {:<12} {}{}", r.id, r.host, r.status.label(), mode, det);
+}
+
+fn run_remote(json: bool, cmd: RemoteCmd) -> Result<()> {
+    if let RemoteCmd::Bootstrap { host } = cmd {
+        let cwd = std::env::current_dir().ok();
+        let msg = remote::bootstrap_remote_daemon(&host, cwd.as_deref())?;
+        if json {
+            println!("{}", serde_json::json!({ "host": host, "message": msg }));
+        } else {
+            println!("{msg}");
+        }
+        return Ok(());
+    }
+    ensure_daemon()?;
+    match cmd {
+        RemoteCmd::Bootstrap { .. } => unreachable!("handled above"),
+        RemoteCmd::List => {
+            let ipc::Response::Remotes(list) = ipc::call(&ipc::Request::ListRemotes)? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::json!({ "remotes": list }));
+            } else if list.is_empty() {
+                println!("No remote harnesses configured yet. Add one with: swarm remote add <host> <harness>");
+            } else {
+                for r in &list {
+                    print_remote(r);
+                }
+            }
+        }
+        RemoteCmd::Add {
+            host,
+            harness,
+            id,
+            name,
+            protocol,
+            command,
+            remote_dir,
+            remote_path,
+            color,
+            model,
+            no_coordinator,
+            no_probe,
+        } => {
+            let protocol = match protocol.as_deref() {
+                Some("acp") => Some(config::Protocol::Acp),
+                Some("codex") => Some(config::Protocol::Codex),
+                Some("claude") => Some(config::Protocol::Claude),
+                Some(other) => bail!("unknown protocol `{other}`: acp, codex, or claude"),
+                None => None,
+            };
+            let command = command.map(|c| c.split_whitespace().map(str::to_string).collect());
+            let ipc::Response::Remote(mut info) = ipc::call(&ipc::Request::AddRemote {
+                host,
+                harness,
+                id,
+                name,
+                protocol,
+                command,
+                remote_dir,
+                remote_path,
+                color,
+                model,
+                coordinator: if no_coordinator { Some(false) } else { None },
+            })?
+            else {
+                bail!("unexpected reply from the daemon");
+            };
+            if !no_probe {
+                if let Ok(ipc::Response::Remote(probed)) = ipc::call(&ipc::Request::ProbeRemote { id: info.id.clone() }) {
+                    info = probed;
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_remote(&info);
+            }
+        }
+        RemoteCmd::Probe { id } => {
+            let ipc::Response::Remote(info) = ipc::call(&ipc::Request::ProbeRemote { id })? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                print_remote(&info);
+            }
+        }
+        RemoteCmd::Remove { id } => {
+            ipc::call(&ipc::Request::RemoveRemote { id: id.clone() })?;
+            if json {
+                println!("{}", serde_json::json!({ "removed": id }));
+            } else {
+                println!("Removed remote harness {id}.");
             }
         }
     }

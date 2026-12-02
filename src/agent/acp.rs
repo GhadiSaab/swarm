@@ -9,8 +9,8 @@
 //! - agy, opencode and anything else: `session/set_config_option` with id `model`
 
 use super::{
-    coordinator_allows, is_auth_text, line_delta, tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec,
-    Permissions, SessionId,
+    build_spawn_command, coordinator_allows, is_auth_text, line_delta, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
+    AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use agent_client_protocol::schema::ProtocolVersion;
@@ -232,23 +232,18 @@ impl AcpDriver {
                 _ => {}
             }
         }
-        let mut cmd = tokio::process::Command::new(prog);
-        cmd.args(&args)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+        let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
+        let mut extra_env = std::collections::BTreeMap::new();
+        let mut remove_env: Vec<&str> = Vec::new();
         if kind == Kind::Claude {
-            cmd.env_remove("ANTHROPIC_API_KEY");
-            if !def.env.contains_key("CLAUDE_CODE_EXECUTABLE") {
+            remove_env.push("ANTHROPIC_API_KEY");
+            if !def.is_remote() && !def.env.contains_key("CLAUDE_CODE_EXECUTABLE") {
                 if let Some(real) = resolve_real("claude") {
-                    cmd.env("CLAUDE_CODE_EXECUTABLE", real);
+                    extra_env.insert("CLAUDE_CODE_EXECUTABLE".into(), real.to_string_lossy().into_owned());
                 }
             }
         }
-        cmd.envs(&def.env);
+        let mut cmd = build_spawn_command(def, cwd, prog, &args, &extra_env, &remove_env, remote_mcp_sock.as_deref());
         let mut child = cmd.spawn().with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
         let pid = child.id().ok_or_else(|| anyhow!("agent exited immediately"))? as i32;
         let stdin = child.stdin.take().unwrap();
@@ -760,6 +755,9 @@ mod tests {
             coordinator: false,
             env: [("FAKE_MODE".to_string(), mode.to_string())].into_iter().collect(),
             base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
         }
     }
 

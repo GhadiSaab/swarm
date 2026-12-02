@@ -198,6 +198,56 @@ pub(crate) fn tail_suffix(s: &str) -> String {
     }
 }
 
+static REMOTE_MCP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// If `def` targets a remote SSH host and `mcp` is non-empty, allocate a remote socket path
+/// for reverse forwarding (`ssh -R`) and rewrite the MCP server commands to run remotely.
+pub(crate) fn prepare_mcp(def: &HarnessDef, mcp: Vec<McpServerSpec>) -> (Vec<McpServerSpec>, Option<String>) {
+    if def.is_remote() && !mcp.is_empty() {
+        let seq = REMOTE_MCP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rsock = format!("/tmp/swarm-mcp-{}-{seq}.sock", std::process::id());
+        let rewritten = crate::remote::rewrite_mcp_for_remote(&mcp, &rsock);
+        (rewritten, Some(rsock))
+    } else {
+        (mcp, None)
+    }
+}
+
+/// Build the `tokio::process::Command` for either a local harness or a remote SSH harness.
+pub(crate) fn build_spawn_command(
+    def: &HarnessDef,
+    cwd: &Path,
+    prog: &str,
+    args: &[String],
+    extra_env: &std::collections::BTreeMap<String, String>,
+    remove_env: &[&str],
+    remote_mcp_sock: Option<&str>,
+) -> tokio::process::Command {
+    let mut env = def.env.clone();
+    for (k, v) in extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+    let mut cmd = if let Some(host) = def.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        let local_sock = crate::paths::socket();
+        let rev = remote_mcp_sock.map(|rs| (rs, local_sock.as_path()));
+        crate::remote::build_remote_tokio_command(host, &cwd.to_string_lossy(), prog, args, &env, remove_env, rev)
+    } else {
+        let mut c = tokio::process::Command::new(prog);
+        c.args(args).current_dir(cwd);
+        for k in remove_env {
+            c.env_remove(k);
+        }
+        c.envs(&env);
+        c
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    cmd
+}
+
 /// Unified handle to a spawned agent across ACP and native bidirectional JSON/RPC drivers.
 pub struct AgentHandle {
     driver: Driver,
@@ -438,6 +488,9 @@ mod tests {
             coordinator: true,
             env: Default::default(),
             base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
         };
         assert_eq!(h.effective_protocol(), Protocol::Codex);
         h.command = vec!["codex-acp".into()];

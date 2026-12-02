@@ -10,8 +10,8 @@
 //!   (`{"decision":"accept"|"decline"}`)
 
 use super::{
-    is_auth_text, is_swarm_tool_name, tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions,
-    SessionId,
+    build_spawn_command, is_auth_text, is_swarm_tool_name, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
+    AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -96,6 +96,7 @@ impl CodexDriver {
     pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<CodexDriver> {
         let (prog, base_args) =
             def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
+        let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         let mut args: Vec<String> = base_args.to_vec();
         // Attach stdio MCP servers via Codex's `-c mcp_servers.<name>=...` config overrides.
         for m in &mcp {
@@ -105,15 +106,8 @@ impl CodexDriver {
             }
         }
 
-        let mut cmd = tokio::process::Command::new(prog);
-        cmd.args(&args)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        cmd.envs(&def.env);
+        let empty_env = std::collections::BTreeMap::new();
+        let mut cmd = build_spawn_command(def, cwd, prog, &args, &empty_env, &[], remote_mcp_sock.as_deref());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
@@ -782,6 +776,9 @@ for line in sys.stdin:
             coordinator: true,
             env: Default::default(),
             base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
         };
         let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
         let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();

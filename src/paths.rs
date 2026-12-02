@@ -23,6 +23,9 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 pub fn socket() -> PathBuf {
+    if let Some(p) = env_dir("SWARM_SOCKET") {
+        return p;
+    }
     runtime_dir().join("swarm.sock")
 }
 
@@ -60,4 +63,14 @@ pub fn accounts_dir() -> PathBuf {
 /// Isolated config/auth home for one account id.
 pub fn account_dir(id: &str) -> PathBuf {
     accounts_dir().join(id)
+}
+
+/// Runtime-managed remote harnesses registry (`$XDG_DATA_HOME/swarm/remotes.toml`).
+pub fn remotes_file() -> PathBuf {
+    data_dir().join("remotes.toml")
+}
+
+/// Directory holding SSH ControlMaster sockets and remote daemon tunnel sockets.
+pub fn ssh_dir() -> PathBuf {
+    runtime_dir().join("ssh")
 }

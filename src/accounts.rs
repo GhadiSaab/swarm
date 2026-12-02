@@ -487,6 +487,9 @@ mod tests {
             coordinator: true,
             env: BTreeMap::new(),
             base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
         };
         let dir = PathBuf::from("/tmp/acct-test-iso");
         let e_codex = isolation_env(&mk("codex", Some(Protocol::Codex)), &dir);

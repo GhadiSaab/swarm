@@ -203,13 +203,19 @@ pub fn start(
         bail!("a thread needs a task");
     }
     let harness = harness_id(st, harness)?;
-    let (first, name) = {
+    let (missing, name) = {
         let cfg = st.cfg();
         let def = cfg.harness(&harness).expect("harness_id returns configured ids");
-        (def.command.first().cloned().unwrap_or_default(), def.name.clone())
+        let name = def.name.clone();
+        let missing = if def.is_remote() {
+            let ssh = crate::remote::ssh_bin();
+            (!super::which(&ssh)).then(|| format!("{name} isn't available: ssh not found ({ssh})"))
+        } else {
+            let first = def.command.first().cloned().unwrap_or_default();
+            (!super::which(&first)).then(|| format!("{name} isn't available: command not found ({first})"))
+        };
+        (missing, name)
     };
-    // a harness that isn't installed still gets its card, waiting for the user with the reason
-    let missing = (!super::which(&first)).then(|| format!("{name} isn't available: command not found ({first})"));
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     let (id, number) = {
         let db = st.db();
@@ -390,10 +396,47 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         let result = loop {
             let cur_harness = st.db().thread(id).map(|t| t.harness).unwrap_or_default();
             tried.insert(cur_harness.clone());
+            // For remote synced harnesses, push the thread's local workdir -> remote host before running.
+            let sync_target = {
+                let t = st.db().thread(id).ok();
+                let cfg = st.cfg();
+                t.and_then(|t| {
+                    let def = cfg.harness(&t.harness)?;
+                    let host = def.host.clone().filter(|h| !h.trim().is_empty())?;
+                    if def.remote_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                        return None; // fixed remote_path: repo already lives on the server
+                    }
+                    let local_dir = std::path::PathBuf::from(t.workdir.clone()?);
+                    let rdir = crate::remote::thread_remote_dir(def, t.project_id, t.number, &t.title);
+                    let edits = worktree::Kind::parse(t.kind.as_deref()) != worktree::Kind::Direct;
+                    Some((host, local_dir, rdir, edits))
+                })
+            };
+            if let Some((host, local_dir, rdir, _)) = sync_target.clone() {
+                if let Err(e) = tokio::task::spawn_blocking(move || crate::remote::sync_to_remote(&host, &local_dir, &rdir))
+                    .await
+                    .map_err(|e| anyhow!("{e}"))
+                    .and_then(|r| r)
+                {
+                    break Err(anyhow!("syncing workspace to remote host failed: {e:#}"));
+                }
+            }
             let r = turn(st, slot, id, text.clone(), from, first_attempt).await;
             first_attempt = false;
             if slot.generation.load(Ordering::SeqCst) != generation {
                 break r;
+            }
+            if r.is_ok() {
+                if let Some((host, local_dir, rdir, true)) = sync_target {
+                    if let Err(e) =
+                        tokio::task::spawn_blocking(move || crate::remote::sync_from_remote(&host, &rdir, &local_dir))
+                            .await
+                            .map_err(|e| anyhow!("{e}"))
+                            .and_then(|r| r)
+                    {
+                        break Err(anyhow!("pulling changes back from remote host failed: {e:#}"));
+                    }
+                }
             }
             if let Err(e) = &r {
                 let err_s = format!("{e:#}");
@@ -811,7 +854,19 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         slot.agent.lock().unwrap().take();
         a.shutdown().await;
     }
-    let dir = t.workdir.clone().map(std::path::PathBuf::from).ok_or_else(|| anyhow!("thread #{} has no folder", t.id))?;
+    let dir = if let Some(host) = def.host.clone().filter(|h| !h.trim().is_empty()) {
+        let rdir = crate::remote::thread_remote_dir(&def, t.project_id, t.number, &t.title);
+        let rpath = crate::remote::remote_shell_path(&rdir);
+        let abs = tokio::task::spawn_blocking(move || {
+            crate::remote::run_remote_sh(&host, &format!("mkdir -p {rpath} && cd {rpath} && pwd"))
+        })
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+        let abs = abs.lines().last().unwrap_or(&rdir).trim().to_string();
+        std::path::PathBuf::from(if abs.is_empty() { rdir } else { abs })
+    } else {
+        t.workdir.clone().map(std::path::PathBuf::from).ok_or_else(|| anyhow!("thread #{} has no folder", t.id))?
+    };
     let ask = projects::permission_policy(&st.db(), t.project_id) == crate::config::PermissionPolicy::Ask;
     // a read-only thread works in the user's real folder: read-only mode + the coordinator's
     // permission rules (reads and swarm tools only), whatever the project's policy

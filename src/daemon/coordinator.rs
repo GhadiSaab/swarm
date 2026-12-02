@@ -198,6 +198,7 @@ pub fn choices(cfg: &Config) -> Vec<HarnessChoice> {
             available: h.command.first().is_some_and(|c| super::which(c)),
             model: h.model.clone(),
             models: h.models.clone(),
+            host: h.host.clone(),
         })
         .collect()
 }
@@ -710,8 +711,8 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
         slot.agent.lock().unwrap().take();
         a.shutdown().await;
     }
-    let cmd = def.command.first().cloned().unwrap_or_default();
-    if !super::which(&cmd) {
+    if !super::harness_available(&def) {
+        let cmd = def.command.first().cloned().unwrap_or_default();
         bail!(Unavailable(format!(
             "{} isn't available: command not found ({cmd}). Install it, or pick another coordinator from the menu at the top.",
             def.name
@@ -722,8 +723,21 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
     // the coordinator runs in a folder of its own, not in the project: some agents (codex)
     // write inside their working folder without asking. It reads the project by absolute path.
-    let home = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
-    std::fs::create_dir_all(&home)?;
+    let home = if let Some(host) = def.host.clone().filter(|h| !h.trim().is_empty()) {
+        let rdir = crate::remote::coordinator_remote_dir(&def, project.id);
+        let rpath = crate::remote::remote_shell_path(&rdir);
+        let abs = tokio::task::spawn_blocking(move || {
+            crate::remote::run_remote_sh(&host, &format!("mkdir -p {rpath} && cd {rpath} && pwd"))
+        })
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+        let abs = abs.lines().last().unwrap_or(&rdir).trim().to_string();
+        std::path::PathBuf::from(if abs.is_empty() { rdir } else { abs })
+    } else {
+        let local = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
+        std::fs::create_dir_all(&local)?;
+        local
+    };
     let (agent, fresh) = AgentHandle::open(
         &def,
         &home,

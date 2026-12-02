@@ -389,6 +389,16 @@ impl Home {
 
         let mut clear: Vec<Rect> = Vec::new();
 
+        // top-left remote daemon badge when connected via `swarm --remote <host>`
+        if let Ok(rhost) = std::env::var("SWARM_REMOTE_HOST") {
+            if !rhost.trim().is_empty() && h >= 10 {
+                let label = format!("☁ {rhost}");
+                let lw = width(&label);
+                put(buf, 2, 1, area.right().saturating_sub(2), &vec![(label.as_str(), theme::fg(theme::BLUE))]);
+                clear.push(widgets::pad(Rect::new(2, 1, lw, 1), 2, 0));
+            }
+        }
+
         // top-right coordinator + model pickers (same language as the project header)
         let mut coord_px = area.right().saturating_sub(2);
         let mut model_px = coord_px;

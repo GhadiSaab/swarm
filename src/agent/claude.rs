@@ -10,8 +10,8 @@
 //! - Checks `result.is_error == true` (not only `subtype != "success"`) for quota/error detection
 
 use super::{
-    is_auth_text, is_swarm_tool_name, line_delta, tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec,
-    Permissions, SessionId,
+    build_spawn_command, is_auth_text, is_swarm_tool_name, line_delta, prepare_mcp, tail_suffix, wait_exit, AgentEvent,
+    AgentOptions, McpServerSpec, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -117,6 +117,7 @@ impl ClaudeDriver {
         if let Some(sid) = &resume {
             args.extend(["--resume".into(), sid.clone()]);
         }
+        let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         if !mcp.is_empty() {
             let mut servers = serde_json::Map::new();
             for m in &mcp {
@@ -149,16 +150,16 @@ impl ClaudeDriver {
             args.extend(["--permission-mode".into(), "default".into()]);
         }
 
-        let mut cmd = tokio::process::Command::new(prog);
-        cmd.args(&args)
-            .current_dir(cwd)
-            .env_remove("ANTHROPIC_API_KEY")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        cmd.envs(&def.env);
+        let empty_env = std::collections::BTreeMap::new();
+        let mut cmd = build_spawn_command(
+            def,
+            cwd,
+            prog,
+            &args,
+            &empty_env,
+            &["ANTHROPIC_API_KEY"],
+            remote_mcp_sock.as_deref(),
+        );
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
@@ -740,6 +741,9 @@ for line in sys.stdin:
             coordinator: true,
             env: Default::default(),
             base_harness: None,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
         };
         let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
         let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();
