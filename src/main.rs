@@ -223,6 +223,18 @@ enum RemoteCmd {
 
 #[derive(Subcommand)]
 enum ModCmd {
+    /// Switch to the predefined Token Saver mode (auto-installs missing tools + enables full bundle)
+    On {
+        /// Optional project id or name (omit to update global default)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Switch back to Normal mode (all mods off)
+    Off {
+        /// Optional project id or name (omit to update global default)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// List available token-saver mods and whether they are enabled / installed
     List {
         /// Optional project id or name to inspect per-project override
@@ -852,6 +864,33 @@ fn print_mods(st: &ipc::ModsState, project: Option<&str>) {
 fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
     ensure_daemon()?;
     match cmd {
+        ModCmd::On { project } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let ipc::Response::Mods(st) = ipc::call_with_timeout(
+                &ipc::Request::EnableTokenSaver { project: pid },
+                std::time::Duration::from_secs(300),
+            )? else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
+        ModCmd::Off { project } => {
+            let pid = project.as_deref().map(project_id).transpose()?;
+            let ipc::Response::Mods(st) =
+                ipc::call(&ipc::Request::SetMods { project: pid, mods: Some(Vec::new()) })?
+            else {
+                bail!("unexpected reply from the daemon");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_mods(&st, project.as_deref());
+            }
+        }
         ModCmd::List { project } => {
             let pid = project.as_deref().map(project_id).transpose()?;
             let ipc::Response::Mods(st) = ipc::call(&ipc::Request::ListMods { project: pid })? else {
@@ -919,7 +958,10 @@ fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
             }
         }
         ModCmd::Install { id } => {
-            let ipc::Response::Note(msg) = ipc::call(&ipc::Request::InstallMod { id })? else {
+            let ipc::Response::Note(msg) = ipc::call_with_timeout(
+                &ipc::Request::InstallMod { id },
+                std::time::Duration::from_secs(300),
+            )? else {
                 bail!("unexpected reply from the daemon");
             };
             if json {

@@ -22,6 +22,8 @@ pub enum PaletteAction {
     ManageRemotes,
     AddRemote,
     ManageMods,
+    EnableTokenSaver,
+    DisableTokenSaver,
     HandoffThread,
     BackToProject,
     BackToProjects,

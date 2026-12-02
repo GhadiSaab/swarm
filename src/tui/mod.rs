@@ -61,7 +61,6 @@ enum Msg {
     RemoteRemoved(Result<String, String>),
     /// Token-saver mods replies
     ModsLoaded(Result<ipc::ModsState, String>),
-    ModInstalled(Result<String, String>),
     /// Thread handoff reply
     ThreadNote(i64, Result<String, String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
@@ -495,13 +494,6 @@ impl App {
                 Ok(st) => self.mods.set_state(st),
                 Err(e) => self.mods.set_notice(format!("couldn't load mods: {e}"), true),
             },
-            Msg::ModInstalled(r) => match r {
-                Ok(msg) => {
-                    self.mods.set_notice(msg, false);
-                    self.fetch_mods(self.mods.scope_project());
-                }
-                Err(e) => self.mods.set_notice(e, true),
-            },
             Msg::ThreadNote(id, r) => {
                 if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
                     match r {
@@ -823,15 +815,18 @@ impl App {
                     let _ = tx.send(Msg::ModsLoaded(r));
                 });
             }
-            A::Install(id) => {
+            A::EnableTokenSaver(project) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = match ipc::call(&Request::InstallMod { id }) {
-                        Ok(Response::Note(msg)) => Ok(msg),
-                        Ok(_) => Ok("Installed".into()),
+                    let r = match ipc::call_with_timeout(
+                        &Request::EnableTokenSaver { project },
+                        std::time::Duration::from_secs(300),
+                    ) {
+                        Ok(Response::Mods(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
                         Err(e) => Err(format!("{e:#}")),
                     };
-                    let _ = tx.send(Msg::ModInstalled(r));
+                    let _ = tx.send(Msg::ModsLoaded(r));
                 });
             }
         }
@@ -934,10 +929,22 @@ impl App {
             });
         }
         items.push(PaletteItem {
-            label: "Token-saver mods".into(),
-            detail: "Normal mode / RTK / Serena / Context-Mode / Context7".into(),
+            label: "Token-saver mode…".into(),
+            detail: "Switch between Normal and Token Saver bundle".into(),
             category: "Tokens",
             action: A::ManageMods,
+        });
+        items.push(PaletteItem {
+            label: "Switch to Token Saver mode".into(),
+            detail: "Enable all 5 bundled mods (auto-installs missing tools)".into(),
+            category: "Tokens",
+            action: A::EnableTokenSaver,
+        });
+        items.push(PaletteItem {
+            label: "Switch to Normal mode".into(),
+            detail: "Disable all token-saver mods (pure native harnesses)".into(),
+            category: "Tokens",
+            action: A::DisableTokenSaver,
         });
         items.push(PaletteItem {
             label: "Manage accounts".into(),
@@ -1035,6 +1042,20 @@ impl App {
                 let pid = ctx.as_ref().map(|(id, _)| *id);
                 self.mods.open_for(ctx);
                 self.fetch_mods(pid);
+            }
+            A::EnableTokenSaver => {
+                let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
+                let pid = ctx.as_ref().map(|(id, _)| *id);
+                self.mods.open_for(ctx);
+                self.mods.busy = Some("Activating Token Saver mode…".into());
+                self.mods_act(mods_modal::ModsAction::EnableTokenSaver(pid));
+            }
+            A::DisableTokenSaver => {
+                let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
+                let pid = ctx.as_ref().map(|(id, _)| *id);
+                self.mods.open_for(ctx);
+                self.mods.busy = Some("Switching to Normal mode…".into());
+                self.mods_act(mods_modal::ModsAction::Save { project: pid, mods: Some(Vec::new()) });
             }
             A::HandoffThread => {
                 if let Some(tid) = self.thread.as_ref().map(|t| t.id) {

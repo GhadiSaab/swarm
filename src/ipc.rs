@@ -162,6 +162,11 @@ pub enum Request {
     },
     /// Install an installable token-saver mod (e.g. `rtk`) → `Response::Note`.
     InstallMod { id: String },
+    /// Switch to the predefined Token-Saver mode (auto-installs missing prerequisites + enables full bundle) → `Response::Mods`.
+    EnableTokenSaver {
+        #[serde(default)]
+        project: Option<i64>,
+    },
     /// Ask a thread to distill a crisp handoff summary, then reset its session cleanly → `Response::Note`.
     HandoffThread { thread: i64 },
 }
@@ -317,7 +322,12 @@ fn manual() -> crate::config::FinishPolicy {
 
 /// Typed request/response round trip; a daemon `{"error"}` becomes an `Err`.
 pub fn call(req: &Request) -> Result<Response> {
-    let v = request_sync(req)?;
+    call_with_timeout(req, std::time::Duration::from_secs(10))
+}
+
+/// Typed request/response round trip with an explicit read timeout (for long ops like installing mods).
+pub fn call_with_timeout(req: &Request, timeout: std::time::Duration) -> Result<Response> {
+    let v = request_sync_with_timeout(req, timeout)?;
     if let Some(e) = v.get("error") {
         bail!("{}", e.as_str().unwrap_or("daemon error"));
     }
@@ -403,9 +413,13 @@ impl From<crate::agent::AgentEvent> for Event {
 
 /// Blocking client helper used by `swarm ctl`.
 pub fn request_sync(req: &Request) -> Result<Value> {
+    request_sync_with_timeout(req, std::time::Duration::from_secs(10))
+}
+
+pub fn request_sync_with_timeout(req: &Request, timeout: std::time::Duration) -> Result<Value> {
     use std::io::{BufRead, Write};
     let mut s = std::os::unix::net::UnixStream::connect(crate::paths::socket()).context("connect")?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    s.set_read_timeout(Some(timeout))?;
     writeln!(s, "{}", serde_json::to_string(req)?)?;
     let mut line = String::new();
     std::io::BufReader::new(s).read_line(&mut line)?;

@@ -710,6 +710,12 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 };
                 send(&mut w, &reply(r)).await
             }
+            Request::EnableTokenSaver { project } => {
+                // Auto-install any missing prerequisites (e.g. rtk) once, then enable the full predefined bundle.
+                let _ = tokio::task::spawn_blocking(crate::mods::ensure_token_saver_prereqs).await;
+                let r = set_mods(&st, project, Some(crate::mods::token_saver_bundle())).map(Response::Mods);
+                send(&mut w, &reply(r)).await
+            }
             Request::HandoffThread { thread } => {
                 let r = threads::handoff(&st, thread).map(Response::Note);
                 send(&mut w, &reply(r)).await

@@ -396,8 +396,46 @@ pub fn preamble_notes(active: &[ModId]) -> String {
     }
 }
 
+/// All mod IDs included in the predefined "Token Saver" mode bundle.
+pub fn token_saver_bundle() -> Vec<String> {
+    ALL_MODS.iter().map(|m| m.as_str().to_string()).collect()
+}
+
+/// Check that a binary exists and actually executes (`--version` exits 0).
+/// Catches dynamically-linked prebuilt binaries on NixOS so we fall back to native `cargo install`.
+fn bin_works(name: &str) -> bool {
+    let Some(p) = find_bin(name) else {
+        return false;
+    };
+    std::process::Command::new(p)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Install a mod that supports automatic installation (e.g. `rtk`).
+/// Tries the fast prebuilt installer first (verifying it runs on this OS), then falls back to `cargo install`.
 pub fn install_mod(id: ModId) -> Result<String> {
+    if id == ModId::Rtk {
+        if bin_works("rtk") {
+            return Ok("RTK is already installed.".into());
+        }
+        if find_bin("curl").is_some() {
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if bin_works("rtk") {
+                return Ok("Installed RTK (Rust Token Killer).".into());
+            }
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let _ = std::fs::remove_file(home.join(".local/bin/rtk"));
+            }
+        }
+    }
     let Some(cmd) = id.install_cmd() else {
         bail!("mod `{}` does not need a separate install ({:?})", id.as_str(), check_status(id));
     };
@@ -412,6 +450,20 @@ pub fn install_mod(id: ModId) -> Result<String> {
         bail!("installing {} failed ({}):\n{tail}", id.as_str(), out.status);
     }
     Ok(format!("Installed {} ({}).", id.name(), id.as_str()))
+}
+
+/// Best-effort auto-install of any missing installable prerequisites when turning on Token Saver mode.
+pub fn ensure_token_saver_prereqs() -> Vec<String> {
+    let mut notes = Vec::new();
+    for &m in ALL_MODS {
+        if matches!(check_status(m), ModStatus::Missing { .. }) && m.install_cmd().is_some() {
+            match install_mod(m) {
+                Ok(msg) => notes.push(msg),
+                Err(e) => eprintln!("swarm: optional mod {} install skipped: {e:#}", m.as_str()),
+            }
+        }
+    }
+    notes
 }
 
 /// Strip ANSI escape sequences from terminal output.

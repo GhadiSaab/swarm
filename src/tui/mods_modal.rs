@@ -1,6 +1,7 @@
-//! Apple-minimal Token-Saver Mods modal: toggle opt-in community token-saving mods
-//! (`rtk`, `serena`, `context-mode`, `context7`, `output-filter`) globally or per project,
-//! install missing binaries (`rtk`), or reset cleanly to Normal mode.
+//! Apple-minimal Token-Saver Mode modal:
+//! 1-click switch between **Normal** (default, all off) and **Token Saver** (predefined bundle of
+//! RTK + Serena LSP + Context Mode + Context7 + Swarm Output Filter, auto-installing any missing
+//! prerequisite automatically). Individual mods remain visible and optionally toggleable below.
 use super::theme;
 use super::widgets::{fit, put, width};
 use crate::ipc::ModsState;
@@ -8,7 +9,7 @@ use crate::mods::{ModInfo, ModStatus};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,29 +17,28 @@ pub enum ModsAction {
     None,
     Close,
     SwitchScope(Option<i64>),
+    /// Turn on the full predefined Token Saver bundle (auto-installs missing tools once).
+    EnableTokenSaver(Option<i64>),
     Save {
         project: Option<i64>,
         mods: Option<Vec<String>>,
     },
-    Install(String),
 }
 
 #[derive(Clone, PartialEq)]
 enum Hit {
     Close,
+    ModeNormal,
+    ModeTokenSaver,
     ScopeGlobal,
     ScopeProject,
     Row(usize),
-    ResetBtn,
-    InstallBtn,
 }
 
 #[derive(Default)]
 pub struct ModsModal {
     pub open: bool,
-    /// Project currently open in the TUI (if any), allowing per-project overrides.
     context_project: Option<(i64, String)>,
-    /// Which scope is currently being edited: `None` = Global, `Some(pid)` = This project.
     scope_project: Option<i64>,
     project_override: bool,
     mods: Vec<ModInfo>,
@@ -56,7 +56,7 @@ impl ModsModal {
         self.context_project = project;
         self.project_override = false;
         self.notice = None;
-        self.busy = Some("Checking mods…".into());
+        self.busy = Some("Checking mode…".into());
         self.selected = 0;
     }
 
@@ -85,6 +85,36 @@ impl ModsModal {
         self.notice = Some((msg, is_err));
     }
 
+    fn is_normal(&self) -> bool {
+        self.mods.iter().all(|m| !m.enabled)
+    }
+
+    fn is_full_token_saver(&self) -> bool {
+        !self.mods.is_empty() && self.mods.iter().all(|m| m.enabled)
+    }
+
+    fn activate_token_saver(&mut self) -> ModsAction {
+        let needs_install = self.mods.iter().any(|m| m.installable);
+        self.busy = Some(if needs_install {
+            "Activating Token Saver mode (installing rtk once)…".into()
+        } else {
+            "Activating Token Saver mode…".into()
+        });
+        self.notice = None;
+        ModsAction::EnableTokenSaver(self.scope_project)
+    }
+
+    fn activate_normal(&mut self) -> ModsAction {
+        self.busy = Some("Switching to Normal mode…".into());
+        self.notice = None;
+        let mods = if self.scope_project.is_some() && self.project_override {
+            None
+        } else {
+            Some(Vec::new())
+        };
+        ModsAction::Save { project: self.scope_project, mods }
+    }
+
     fn toggle_selected(&mut self) -> ModsAction {
         let Some(m) = self.mods.get(self.selected) else {
             return ModsAction::None;
@@ -101,29 +131,6 @@ impl ModsModal {
         ModsAction::Save { project: self.scope_project, mods: Some(next) }
     }
 
-    fn reset_action(&mut self) -> ModsAction {
-        self.busy = Some("Resetting to Normal mode…".into());
-        let mods = if self.scope_project.is_some() && self.project_override {
-            None // clear project override -> inherit global (or reset all to off if global)
-        } else {
-            Some(Vec::new())
-        };
-        ModsAction::Save { project: self.scope_project, mods }
-    }
-
-    fn install_selected(&mut self) -> ModsAction {
-        let Some(m) = self.mods.get(self.selected) else {
-            return ModsAction::None;
-        };
-        if !m.installable {
-            self.set_notice(format!("{} is already ready or managed via uvx/npx.", m.name), false);
-            return ModsAction::None;
-        }
-        let id = m.id.clone();
-        self.busy = Some(format!("Installing {id} (cargo install)…"));
-        ModsAction::Install(id)
-    }
-
     pub fn on_key(&mut self, k: KeyEvent) -> ModsAction {
         if self.busy.is_some() {
             if k.code == KeyCode::Esc {
@@ -137,6 +144,8 @@ impl ModsModal {
                 self.close();
                 ModsAction::Close
             }
+            KeyCode::Left | KeyCode::Char('n') | KeyCode::Char('r') => self.activate_normal(),
+            KeyCode::Right | KeyCode::Char('t') => self.activate_token_saver(),
             KeyCode::Up if !self.mods.is_empty() => {
                 self.selected = (self.selected + self.mods.len() - 1) % self.mods.len();
                 ModsAction::None
@@ -156,8 +165,6 @@ impl ModsModal {
                     ModsAction::None
                 }
             }
-            KeyCode::Char('r') => self.reset_action(),
-            KeyCode::Char('i') => self.install_selected(),
             _ => ModsAction::None,
         }
     }
@@ -180,10 +187,12 @@ impl ModsModal {
                 self.close();
                 ModsAction::Close
             }
+            Some(Hit::ModeNormal) => self.activate_normal(),
+            Some(Hit::ModeTokenSaver) => self.activate_token_saver(),
             Some(Hit::ScopeGlobal) => {
                 if self.scope_project.is_some() {
                     self.scope_project = None;
-                    self.busy = Some("Loading global mods…".into());
+                    self.busy = Some("Loading global mode…".into());
                     self.notice = None;
                     ModsAction::SwitchScope(None)
                 } else {
@@ -194,7 +203,7 @@ impl ModsModal {
                 if let Some((pid, _)) = &self.context_project {
                     if self.scope_project != Some(*pid) {
                         self.scope_project = Some(*pid);
-                        self.busy = Some("Loading project mods…".into());
+                        self.busy = Some("Loading project mode…".into());
                         self.notice = None;
                         return ModsAction::SwitchScope(Some(*pid));
                     }
@@ -205,16 +214,14 @@ impl ModsModal {
                 self.selected = i;
                 self.toggle_selected()
             }
-            Some(Hit::ResetBtn) => self.reset_action(),
-            Some(Hit::InstallBtn) => self.install_selected(),
             None => ModsAction::None,
         }
     }
 
     pub fn draw(&mut self, buf: &mut Buffer, area: Rect) {
         self.hits.clear();
-        let w = area.width.saturating_sub(6).clamp(48, 86);
-        let h = area.height.saturating_sub(4).clamp(16, 26);
+        let w = area.width.saturating_sub(6).clamp(52, 86);
+        let h = area.height.saturating_sub(4).clamp(18, 27);
         let r = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -233,43 +240,71 @@ impl ModsModal {
         let right = r.right().saturating_sub(2);
         let inner_w = right.saturating_sub(ix);
 
-        // Title bar
-        let active_n = self.mods.iter().filter(|m| m.enabled).count();
-        let mode_badge = if active_n == 0 {
-            ("Normal mode".to_string(), theme::mute())
+        // Header + close button
+        let mode_label = if self.is_normal() {
+            ("Normal", theme::mute())
+        } else if self.is_full_token_saver() {
+            ("★ Token Saver", theme::bold(theme::GREEN))
         } else {
-            (format!("{active_n} active"), theme::bold(theme::GREEN))
+            ("Custom", theme::bold(theme::GOLD))
         };
-        let x = put(buf, ix, r.y + 1, right, &vec![("Token-Saver Mods  ", theme::bold(theme::FG)), (mode_badge.0.as_str(), mode_badge.1)]);
-        let _ = x;
+        put(
+            buf,
+            ix,
+            r.y + 1,
+            right,
+            &vec![("Mode  ", theme::bold(theme::FG)), (mode_label.0, mode_label.1)],
+        );
         let close_lbl = " ✕ ";
         let cx = right.saturating_sub(width(close_lbl));
         put(buf, cx, r.y + 1, right, &vec![(close_lbl, theme::mute())]);
         self.hits.push((Rect::new(cx, r.y + 1, width(close_lbl), 1), Hit::Close));
 
-        // Scope switch (Global vs This project) + hint
-        let mut y = r.y + 2;
+        // 2-mode segmented preset switch: [ Normal ]  [ ★ Token Saver (all 5) ]
+        let mut y = r.y + 3;
+        let norm_on = self.is_normal();
+        let saver_on = !norm_on;
+        let norm_lbl = "  Normal (default)  ";
+        let saver_lbl = "  ★ Token Saver (all 5 bundled)  ";
+        let norm_st = if norm_on {
+            Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
+        } else {
+            theme::mute()
+        };
+        let saver_st = if saver_on {
+            Style::new().fg(theme::GREEN).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
+        } else {
+            theme::mute()
+        };
+        let nx = put(buf, ix, y, right, &vec![(norm_lbl, norm_st)]);
+        self.hits.push((Rect::new(ix, y, width(norm_lbl), 1), Hit::ModeNormal));
+        let sx = nx + 2;
+        put(buf, sx, y, right, &vec![(saver_lbl, saver_st)]);
+        self.hits.push((Rect::new(sx, y, width(saver_lbl), 1), Hit::ModeTokenSaver));
+
+        // Scope row (Global vs Project)
+        y += 2;
         if let Some((_, pname)) = &self.context_project {
             let g_on = self.scope_project.is_none();
             let g_lbl = " Global ";
-            let p_lbl = format!(" Project: {} ", fit(pname, 20));
+            let p_lbl = format!(" Project: {} ", fit(pname, 22));
             let g_st = if g_on {
-                Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(ratatui::style::Modifier::BOLD)
+                Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
             } else {
                 theme::mute()
             };
             let p_st = if !g_on {
-                Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(ratatui::style::Modifier::BOLD)
+                Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
             } else {
                 theme::mute()
             };
-            let gx = put(buf, ix, y, right, &vec![(g_lbl, g_st)]);
-            self.hits.push((Rect::new(ix, y, width(g_lbl), 1), Hit::ScopeGlobal));
+            let gx = put(buf, ix, y, right, &vec![("Scope: ", theme::faint()), (g_lbl, g_st)]);
+            self.hits.push((Rect::new(ix + 7, y, width(g_lbl), 1), Hit::ScopeGlobal));
             let px = gx + 1;
             let pex = put(buf, px, y, right, &vec![(p_lbl.as_str(), p_st)]);
             self.hits.push((Rect::new(px, y, width(&p_lbl), 1), Hit::ScopeProject));
             if !g_on {
-                let inherit = if self.project_override { "  (project override)" } else { "  (inheriting global)" };
+                let inherit = if self.project_override { "  (override)" } else { "  (inheriting global)" };
                 put(buf, pex, y, right, &vec![(inherit, theme::faint())]);
             }
         } else {
@@ -278,7 +313,7 @@ impl ModsModal {
                 ix,
                 y,
                 right,
-                &vec![("Default is Normal mode (all off). Toggle mods without lowering model quality.", theme::faint())],
+                &vec![("Token Saver bundles all 5 community tools (auto-installs missing binaries).", theme::faint())],
             );
         }
 
@@ -286,7 +321,7 @@ impl ModsModal {
         buf.set_string(r.x + 1, y, "─".repeat(r.width.saturating_sub(2) as usize), theme::fg(theme::BORDER));
         y += 1;
 
-        // Mod list (3 rows per item, compact 2 rows if tight)
+        // Included mods list
         let row_h: u16 = if r.bottom().saturating_sub(y) >= (self.mods.len() as u16 * 3 + 3) { 3 } else { 2 };
         for (i, m) in self.mods.iter().enumerate() {
             if y + 2 > r.bottom().saturating_sub(3) {
@@ -303,7 +338,8 @@ impl ModsModal {
             let check_st = if m.enabled { theme::bold(theme::GREEN) } else { theme::mute() };
             let (st_lbl, st_style) = match &m.status {
                 ModStatus::Ready { via } => (format!("ready · {via}"), theme::fg(theme::GREEN)),
-                ModStatus::Missing { .. } => ("not installed".to_string(), theme::fg(theme::PINK)),
+                ModStatus::Missing { .. } if m.installable => ("auto-installs".to_string(), theme::fg(theme::GOLD)),
+                ModStatus::Missing { .. } => ("missing runtime".to_string(), theme::fg(theme::PINK)),
             };
             let title_end = put(
                 buf,
@@ -322,19 +358,16 @@ impl ModsModal {
             if right > title_end + sw + 2 {
                 put(buf, right - sw, y, right, &vec![(st_lbl.as_str(), st_style)]);
             }
-            let sub = match &m.status {
-                ModStatus::Missing { hint } if sel => format!("{}  ·  install: {hint}", m.summary),
-                _ => format!("{}  ({})", m.summary, m.source),
-            };
-            let sub = fit(&sub, inner_w.saturating_sub(3));
+            let sub = fit(&format!("{}  ({})", m.summary, m.source), inner_w.saturating_sub(3));
             put(buf, ix + 3, y + 1, right, &vec![(sub.as_str(), theme::mute())]);
             self.hits.push((block, Hit::Row(i)));
             y += row_h;
         }
 
-        // Footer: busy/notice + action buttons
+        // Footer: busy / notice + concise key hints
         let foot_y = r.bottom().saturating_sub(2);
         if let Some(b) = &self.busy {
+            let b = fit(b, inner_w);
             put(buf, ix, foot_y.saturating_sub(1), right, &vec![(b.as_str(), theme::fg(theme::GOLD))]);
         } else if let Some((n, is_err)) = &self.notice {
             let st = if *is_err { theme::fg(theme::PINK) } else { theme::fg(theme::GREEN) };
@@ -342,30 +375,12 @@ impl ModsModal {
             put(buf, ix, foot_y.saturating_sub(1), right, &vec![(n.as_str(), st)]);
         }
 
-        let mut fx = ix;
-        let reset_lbl = if self.scope_project.is_some() && self.project_override {
-            " r Inherit global "
-        } else {
-            " r Normal mode (all off) "
-        };
-        let rex = put(buf, fx, foot_y, right, &vec![(reset_lbl, Style::new().fg(theme::FG).bg(theme::SELECT_BG))]);
-        self.hits.push((Rect::new(fx, foot_y, width(reset_lbl), 1), Hit::ResetBtn));
-        fx = rex + 2;
-
-        if self.mods.get(self.selected).is_some_and(|m| m.installable) {
-            let inst_lbl = " i Install selected ";
-            let iex = put(buf, fx, foot_y, right, &vec![(inst_lbl, Style::new().fg(theme::GREEN).bg(theme::SELECT_BG))]);
-            self.hits.push((Rect::new(fx, foot_y, width(inst_lbl), 1), Hit::InstallBtn));
-            fx = iex + 2;
-        }
         let hint = if self.context_project.is_some() {
-            "space toggle · tab scope · esc close"
+            "←/n Normal · →/t Token Saver · space customize · tab scope · esc close"
         } else {
-            "space toggle · esc close"
+            "←/n Normal · →/t Token Saver · space customize · esc close"
         };
-        let hw = width(hint);
-        if right > fx + hw {
-            put(buf, right - hw, foot_y, right, &vec![(hint, theme::faint())]);
-        }
+        let hint = fit(hint, inner_w);
+        put(buf, ix, foot_y, right, &vec![(hint.as_str(), theme::faint())]);
     }
 }

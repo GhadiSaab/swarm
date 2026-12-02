@@ -69,24 +69,22 @@ wait_for 'on Fake Dev' 15 || fail "thread card missing"
 pid="$(ctl projects | jq -r '.projects[0].id')"
 wait_cmd 20 '[ "$(ctl threads $pid | jq -r ".threads[0].status")" = done ]' || fail "thread did not finish"
 
-# Open Ctrl+K -> Token-saver mods
+# Open Ctrl+K -> Token-saver mode…
 press C-k
-wait_for 'Token-saver mods' 5 || fail "Token-saver mods missing from Ctrl+K palette"
-type_text 'Token-saver mods'
+wait_for 'Token-saver mode' 5 || fail "Token-saver mode missing from Ctrl+K palette"
+type_text 'Token-saver mode'
 press Enter
-wait_for 'Token-Saver Mods' 5 || fail "Mods modal did not open"
-wait_for 'Normal mode' 5 || fail "Mods modal does not show Normal mode"
+wait_for 'Mode  Normal' 5 || fail "Mods modal did not open in Normal mode"
+wait_for 'Token Saver' 5 || fail "Token Saver bundle toggle missing"
 wait_for 'Swarm Output Filter' 5 || fail "Output Filter mod missing in modal"
-# Select output-filter (5th item -> Up wraps to last item) and toggle with Space
-press Up
-press Space
-wait_for '1 active' 5 || fail "Toggling output-filter in Mods modal did not activate it"
-# Verify project override persisted
-swarm mod list --project "$pid" --json | jq -e '.project_override == true and (.mods[] | select(.id == "output-filter" and .enabled == true))' >/dev/null \
-  || fail "project mod override not persisted"
-# Reset back to Normal / inherit global with 'r'
-press r
-wait_for 'Normal mode' 5 || fail "r did not reset Mods modal to Normal mode"
+# Press 't' to switch to the predefined Token Saver bundle (all 5 enabled at once)
+press t
+wait_for 'Mode  ★ Token Saver' 15 || fail "t did not activate full Token Saver mode"
+swarm mod list --project "$pid" --json | jq -e '.project_override == true and ([.mods[] | select(.enabled)] | length) == 5' >/dev/null \
+  || fail "Token Saver bundle did not enable all 5 mods"
+# Press 'n' to switch cleanly back to Normal mode
+press n
+wait_for 'Mode  Normal' 5 || fail "n did not switch back to Normal mode"
 press Escape
 sleep 0.3
 
