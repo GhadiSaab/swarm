@@ -85,17 +85,21 @@ wait_for 'on Fake Codex' 10 || fail "no Codex card"
 wait_for '[⠋⠙⠹⠸⠼⠴⠦⠧] Working…' 5 || fail "no 'Working…' with a spinner on a card"
 wait_for '● Waiting for your answer' 15 || fail "needs-you card missing"
 wait_for '● README docs needs you: Which tone should the README use\?' 10 || fail "needs-you question not compact in the chat"
-# 2. ruling J: a result is compact in the chat (title line, first lines, Open thread)
+# 2. ruling J: a result is compact in the chat (title line, first lines, Open thread);
+#    finished threads move out of Active into the Done tab
 wait_for '✔ Thread "Mobile sync bug" finished' 15 || fail "compact result header missing"
 assert_screen 'fake-copilot heard: find the sync bug' || fail "result preview missing"
 assert_screen 'Open thread' || fail "no Open thread button"
 screen | grep -q 'finished:' && fail "full report header still in the chat"
-wait_cmd 10 '[ "$(ndone)" -ge 1 ]' || fail "Copilot card not ✔ Done"
+wait_for 'Active 2' 10 || fail "sidebar should show Active 2"
+wait_for 'Done 1' 10 || fail "finished thread did not move to Done tab"
 [ "$(status_of $pid 2)" = working ] || fail "codex thread should still be working"
 assert_screen 'Thread demo' || fail "project not renamed"
 sleep 0.5; tmux capture-pane -t "$E2E_SESSION" -e -p > "$out_dir/task-3.2-project.ansi"
 
-# 3. click the Copilot card → its thread screen
+# 3. switch to Done tab and click the Copilot card → its thread screen
+click_at 'Done 1' 80 || fail "Done tab not clickable"
+wait_cmd 5 '[ "$(ndone)" -ge 1 ]' || fail "Copilot card not ✔ Done in Done tab"
 card 'Mobile sync bug' || fail "Copilot card not clickable"
 wait_for 'on Fake Copilot ▾' 5 || fail "thread header lacks 'on Fake Copilot ▾'"
 assert_screen '← Thread demo' || fail "thread header lacks the back link"
@@ -119,12 +123,14 @@ wait_for 'fake-copilot heard: reply with exactly: inside' 15 || fail "thread rep
 wait_for '✔ Done' 10 || fail "thread not Done after the reply"
 grep -q 'The user says:' "$flog" 2>/dev/null; # (thread prompts aren't logged in echo mode)
 
-# 5. ← back link returns to the project; ↓ + Enter opens the second card
+# 5. ← back link returns to the project (on Done tab); Tab switches to Active, ↓ + Enter opens Offline mode
 click_at '← Thread demo' || fail "back link not clickable"
 wait_for 'coordinator: fake-coord ▾' 5 || fail "back link did not return to the project"
+press Tab
+wait_for 'Offline mode' 5 || fail "Tab did not switch back to Active tab"
 press Down; press Enter
-wait_for 'on Fake Codex ▾' 5 || fail "↓ + Enter did not open the second card"
-assert_screen '◆ Offline mode' || fail "second card opened the wrong thread"
+wait_for 'on Fake Codex ▾' 5 || fail "↓ + Enter did not open the active Codex card"
+assert_screen '◆ Offline mode' || fail "card opened the wrong thread"
 wait_for 'add offline mode' 5 || fail "codex task not shown"
 press Escape
 wait_for 'coordinator: fake-coord ▾' 5 || fail "Esc did not return to the project"
@@ -139,7 +145,7 @@ wait_for 'on Fake Copilot ▾' 5 || fail "Open thread did not open the Copilot t
 wait_for 'fake-copilot heard: reply with exactly: inside' 5 || fail "Open thread opened a different thread"
 press Escape; wait_for 'coordinator: fake-coord ▾' 5 || fail "Esc did not return"
 
-# 7. + New thread: pick the AI with the mouse, describe the task
+# 7. + New thread: pick the AI with the mouse, describe the task (auto-switches to Active)
 click_at '+ New thread' 80 || fail "+ New thread not clickable"
 wait_for 'Which AI should do it\?' 5 || fail "new-thread form did not open"
 click_at 'Fake Antigravity' || fail "harness choice not clickable"
@@ -149,10 +155,13 @@ wait_for 'Write the changelog please' 10 || fail "new thread title not from the 
 ctl threads "$pid" | jq -e '.threads[3] | .harness == "fake-agy" and .number == 4' >/dev/null || fail "new thread wrong: $(ctl threads $pid)"
 wait_cmd 15 '[ "$(status_of $pid 4)" = done ]' || fail "new thread did not finish"
 
-# 8. every working card reaches ✔ Done; the needs-you card keeps waiting
+# 8. every working card moves to Done (3); Active keeps only the needs-you card (1)
 wait_cmd 30 '[ "$(status_of $pid 2)" = done ]' || fail "codex thread did not finish"
-wait_cmd 10 '[ "$(ndone)" = 3 ]' || fail "expected 3 cards ✔ Done, screen has $(ndone)"
-assert_screen '● Waiting for your answer' || fail "needs-you card lost"
+wait_for 'Active 1' 10 || fail "Active tab should hold only the needs-you thread"
+wait_for 'Done 3' 10 || fail "Done tab should count 3 finished threads"
+assert_screen '● Waiting for your answer' || fail "needs-you card lost from Active tab"
+click_at 'Done 3' 80 || fail "Done 3 tab not clickable"
+wait_cmd 5 '[ "$(ndone)" = 3 ]' || fail "expected 3 cards ✔ Done in Done tab, screen has $(ndone)"
 
 # 9. mouse wheel scrolls the chat
 wheel 64; wheel 64

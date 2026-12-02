@@ -43,6 +43,13 @@ pub enum Action {
     NewThread { harness: String, task: String, model: Option<String> },
 }
 
+/// Sidebar tab filter: active (`Working` / `NeedsYou`) vs finished (`Done`) threads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Active,
+    Done,
+}
+
 /// Mouse targets of the last frame.
 #[derive(Clone, PartialEq)]
 enum Hit {
@@ -53,6 +60,7 @@ enum Hit {
     ModelPick(Option<String>),
     ModelCustom,
     ToggleSidebar,
+    Tab(SidebarTab),
     Card(usize),
     NewThread,
     OpenThread(i64),
@@ -87,12 +95,14 @@ pub struct ProjectScreen {
     dropdown: bool,
     model_menu: ModelMenu,
     form: Option<NewThreadForm>,
-    /// highlighted card (keyboard); `threads.len()` is "+ New thread"
+    /// highlighted card in the active sidebar tab; `visible.len()` is "+ New thread"
     selected: Option<usize>,
     /// first card shown (when they don't all fit)
     card_top: usize,
     /// right thread sidebar open (toggle with Ctrl+B or header icon)
     sidebar_open: bool,
+    /// explicit sidebar tab (`None` = auto: Active when any active thread exists, else Done if any done)
+    tab: Option<SidebarTab>,
     /// one-line problem report (pink), cleared on the next key
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
@@ -120,6 +130,7 @@ impl ProjectScreen {
             selected: None,
             card_top: 0,
             sidebar_open: true,
+            tab: None,
             notice: None,
             hits: Vec::new(),
         }
@@ -188,9 +199,43 @@ impl ProjectScreen {
         self.coordinator_choice().map(|c| c.models.clone()).unwrap_or_default()
     }
 
+    fn tab_of(t: &Thread) -> SidebarTab {
+        if t.status == ThreadStatus::Done { SidebarTab::Done } else { SidebarTab::Active }
+    }
+
+    fn active_tab(&self) -> SidebarTab {
+        match self.tab {
+            Some(t) => t,
+            None => {
+                let has_active = self.threads.iter().any(|t| Self::tab_of(t) == SidebarTab::Active);
+                let has_done = self.threads.iter().any(|t| Self::tab_of(t) == SidebarTab::Done);
+                if !has_active && has_done { SidebarTab::Done } else { SidebarTab::Active }
+            }
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        let want = self.active_tab();
+        self.threads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (Self::tab_of(t) == want).then_some(i))
+            .collect()
+    }
+
+    fn switch_tab(&mut self, tab: SidebarTab) {
+        self.tab = Some(tab);
+        self.selected = None;
+        self.card_top = 0;
+    }
+
     /// Highlight the card of thread `id` (coming back from its screen).
     pub fn select_thread(&mut self, id: i64) {
-        self.selected = self.threads.iter().position(|t| t.id == id);
+        if let Some(t) = self.threads.iter().find(|t| t.id == id) {
+            self.tab = Some(Self::tab_of(t));
+            self.selected = self.visible_indices().iter().position(|&ti| self.threads[ti].id == id);
+            self.card_top = 0;
+        }
     }
 
     fn upsert(&mut self, m: MessageView) {
@@ -212,16 +257,25 @@ impl ProjectScreen {
         match self.threads.iter_mut().find(|x| x.id == t.id) {
             Some(x) => {
                 if t.updated_at >= x.updated_at {
+                    // Surface urgent attention requests even if the user was browsing Done.
+                    if t.status == ThreadStatus::NeedsYou && x.status != ThreadStatus::NeedsYou {
+                        self.tab = None;
+                    }
                     *x = t;
                 }
             }
             None => {
-                let at = self.threads.partition_point(|x| x.id < t.id);
-                if let Some(s) = self.selected.as_mut().filter(|s| **s >= at) {
-                    *s += 1;
+                // New active threads bring the sidebar back to Active automatically.
+                if t.status != ThreadStatus::Done {
+                    self.tab = None;
                 }
+                let at = self.threads.partition_point(|x| x.id < t.id);
                 self.threads.insert(at, t);
             }
+        }
+        let max_sel = self.visible_indices().len();
+        if let Some(s) = self.selected.as_mut() {
+            *s = (*s).min(max_sel);
         }
     }
 
@@ -264,8 +318,9 @@ impl ProjectScreen {
     }
 
     fn open_card(&mut self, i: usize) -> Action {
+        let vis = self.visible_indices();
         self.selected = Some(i);
-        match self.threads.get(i) {
+        match vis.get(i).and_then(|&ti| self.threads.get(ti)) {
             Some(t) => Action::OpenThread(t.id),
             None => {
                 self.open_form();
@@ -312,6 +367,8 @@ impl ProjectScreen {
                     let harness = hc.id.clone();
                     let model = f.model_idx.checked_sub(1).and_then(|i| hc.models.get(i)).cloned();
                     self.form = None;
+                    self.tab = None;
+                    self.selected = None;
                     return Action::NewThread { harness, task, model };
                 }
             }
@@ -340,10 +397,17 @@ impl ProjectScreen {
                 return Action::None;
             }
         }
-        let cards = self.threads.len() + 1; // + "New thread"
+        let cards = self.visible_indices().len() + 1; // + "New thread"
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('b') if ctrl => self.sidebar_open = !self.sidebar_open,
+            KeyCode::Tab => {
+                let next = match self.active_tab() {
+                    SidebarTab::Active => SidebarTab::Done,
+                    SidebarTab::Done => SidebarTab::Active,
+                };
+                self.switch_tab(next);
+            }
             KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
             KeyCode::Esc => return Action::Back,
             KeyCode::Enter => {
@@ -424,9 +488,10 @@ impl ProjectScreen {
                         }
                     }
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
+                    Some(Hit::Tab(tab)) => self.switch_tab(tab),
                     Some(Hit::Card(i)) => return self.open_card(i),
                     Some(Hit::NewThread) => {
-                        self.selected = Some(self.threads.len());
+                        self.selected = Some(self.visible_indices().len());
                         self.open_form();
                     }
                     Some(Hit::OpenThread(id)) => {
@@ -440,7 +505,7 @@ impl ProjectScreen {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = m.kind == MouseEventKind::ScrollUp;
                 // the wheel over the cards scrolls the cards
-                if self.hits.iter().any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread) && r.contains(pos)) {
+                if self.hits.iter().any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread | Hit::Tab(_)) && r.contains(pos)) {
                     self.card_top = if up { self.card_top.saturating_sub(1) } else { self.card_top + 1 };
                 } else {
                     self.log.wheel(up);
@@ -723,13 +788,30 @@ impl ProjectScreen {
         }
     }
 
-    /// Narrow screens: each thread as a clickable chip ("⠋ Offline mode"), then "+ New".
+    /// Narrow screens: each thread in the active tab as a clickable chip, optional other-tab pill, then "+ New".
     fn draw_chips(&mut self, buf: &mut Buffer, row: Rect, tick: u64) {
         let mut x = row.x;
         let end = row.right();
+        let vis = self.visible_indices();
+        let cur_tab = self.active_tab();
+        let other_tab = match cur_tab {
+            SidebarTab::Active => SidebarTab::Done,
+            SidebarTab::Done => SidebarTab::Active,
+        };
+        let other_n = self.threads.len().saturating_sub(vis.len());
+        let other_lbl = if other_n > 0 {
+            Some(match other_tab {
+                SidebarTab::Active => format!(" Active {other_n} "),
+                SidebarTab::Done => format!(" Done {other_n} "),
+            })
+        } else {
+            None
+        };
+        let other_w = other_lbl.as_deref().map(|s| width(s) + 1).unwrap_or(0);
         let new_w = width(" + New ");
-        for i in 0..self.threads.len() {
-            let t = &self.threads[i];
+        let tail_w = other_w + new_w;
+        for (i, &ti) in vis.iter().enumerate() {
+            let t = &self.threads[ti];
             let (glyph, color) = match t.status {
                 ThreadStatus::Working => (widgets::spinner(tick).to_string(), theme::GREEN),
                 ThreadStatus::Done => ("✔".to_string(), theme::BLUE),
@@ -737,7 +819,7 @@ impl ProjectScreen {
             };
             let label = format!(" {glyph} {} ", t.title);
             let w = width(&label);
-            if x + w + 1 + new_w > end {
+            if x + w + 1 + tail_w > end {
                 put(buf, x, row.y, end, &vec![("…", theme::mute())]);
                 x += 2;
                 break;
@@ -747,8 +829,16 @@ impl ProjectScreen {
             self.hits.push((Rect::new(x, row.y, w, 1), Hit::Card(i)));
             x += w + 1;
         }
+        if let Some(lbl) = other_lbl {
+            let ow = width(&lbl);
+            if x + ow + 1 + new_w <= end {
+                put(buf, x, row.y, end, &vec![(lbl.as_str(), theme::mute().bg(theme::SURFACE))]);
+                self.hits.push((Rect::new(x, row.y, ow, 1), Hit::Tab(other_tab)));
+                x += ow + 1;
+            }
+        }
         if x + new_w <= end {
-            let style = if self.selected == Some(self.threads.len()) { theme::fg(theme::GOLD) } else { theme::mute() };
+            let style = if self.selected == Some(vis.len()) { theme::fg(theme::GOLD) } else { theme::mute() };
             put(buf, x, row.y, end, &vec![(" + New ", style)]);
             self.hits.push((Rect::new(x, row.y, new_w, 1), Hit::NewThread));
         }
@@ -756,10 +846,41 @@ impl ProjectScreen {
 
     fn draw_cards(&mut self, buf: &mut Buffer, col: Rect, tick: u64) {
         let head_y = col.y + 1;
-        put(buf, col.x + 2, head_y, col.right(), &vec![("THREADS", theme::faint())]);
-        let top = head_y + 2;
+        let ix = col.x + 2;
+        let iw = col.right().saturating_sub(2);
+        put(buf, ix, head_y, col.right(), &vec![("THREADS", theme::faint())]);
+
+        // Apple-style segmented switch: Active [N]  Done [N]
+        let tabs_y = head_y + 1;
+        let n_active = self.threads.iter().filter(|t| Self::tab_of(t) == SidebarTab::Active).count();
+        let n_done = self.threads.len().saturating_sub(n_active);
+        let cur_tab = self.active_tab();
+        let active_lbl = if n_active > 0 { format!(" Active {n_active} ") } else { " Active ".into() };
+        let done_lbl = if n_done > 0 { format!(" Done {n_done} ") } else { " Done ".into() };
+        let tab_style = |on: bool, count: usize| {
+            if on {
+                Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
+            } else if count > 0 {
+                Style::new().fg(theme::MUTE).bg(theme::SURFACE)
+            } else {
+                Style::new().fg(theme::FAINT).bg(theme::SURFACE)
+            }
+        };
+        let ax = ix.saturating_sub(1);
+        let aw = width(&active_lbl);
+        put(buf, ax, tabs_y, col.right(), &vec![(active_lbl.as_str(), tab_style(cur_tab == SidebarTab::Active, n_active))]);
+        self.hits.push((Rect::new(ax, tabs_y, aw, 1), Hit::Tab(SidebarTab::Active)));
+        let dx = ax + aw + 1;
+        let dw = width(&done_lbl);
+        if dx + dw <= col.right() {
+            put(buf, dx, tabs_y, col.right(), &vec![(done_lbl.as_str(), tab_style(cur_tab == SidebarTab::Done, n_done))]);
+            self.hits.push((Rect::new(dx, tabs_y, dw, 1), Hit::Tab(SidebarTab::Done)));
+        }
+
+        let top = tabs_y + 2;
         let room = col.bottom().saturating_sub(top).saturating_sub(1);
-        let n = self.threads.len();
+        let vis = self.visible_indices();
+        let n = vis.len();
         // items that fit above "+ New thread" (3 rows)
         let fit_n = (room.saturating_sub(3) / CARD_H) as usize;
         if let Some(s) = self.selected.filter(|s| *s < n) {
@@ -772,17 +893,22 @@ impl ProjectScreen {
         self.card_top = self.card_top.min(n.saturating_sub(fit_n));
         let mut y = top;
         if n == 0 {
-            put(buf, col.x + 2, y, col.right().saturating_sub(1), &vec![("No threads yet.", theme::faint())]);
+            let empty = if self.threads.is_empty() {
+                "No threads yet."
+            } else if cur_tab == SidebarTab::Active {
+                "No active threads."
+            } else {
+                "No done threads yet."
+            };
+            put(buf, ix, y, col.right().saturating_sub(1), &vec![(empty, theme::faint())]);
             y += 2;
         }
         if self.card_top > 0 {
             let more = format!("↑ {} more", self.card_top);
             put(buf, col.right().saturating_sub(width(&more) + 2), head_y, col.right(), &vec![(more.as_str(), theme::faint())]);
         }
-        let ix = col.x + 2;
-        let iw = col.right().saturating_sub(2);
         for i in self.card_top..n.min(self.card_top + fit_n) {
-            let t = &self.threads[i];
+            let t = &self.threads[vis[i]];
             let block = Rect::new(col.x, y, col.width, 3);
             let selected = self.selected == Some(i);
             if selected {
@@ -823,17 +949,17 @@ impl ProjectScreen {
                 Some("fixing") => Some("Fixing what failed…"),
                 _ => None,
             };
-            match t.error.as_deref().filter(|_| t.status == ThreadStatus::NeedsYou).or(resolving) {
-                // why it's waiting, in plain words ("Ghost isn't available: …")
-                Some(e) => {
-                    let room = iw.saturating_sub(ix);
-                    let full = format!("{on} · {e}");
-                    let line = if width(&full) <= room { full } else { fit(e, room) };
-                    put(buf, ix, y + 2, iw, &vec![(line.as_str(), theme::fg(theme::PINK))]);
-                }
-                None => {
-                    put(buf, ix, y + 2, iw, &vec![(on.as_str(), theme::fg(self.harness_color(&t.harness)))]);
-                }
+            let room = iw.saturating_sub(ix);
+            if let Some(e) = t.error.as_deref().filter(|_| t.status == ThreadStatus::NeedsYou) {
+                // why it's waiting, in plain words ("on Ghost · Ghost isn't available: …")
+                let line = fit(&format!("{on} · {e}"), room);
+                put(buf, ix, y + 2, iw, &vec![(line.as_str(), theme::fg(theme::PINK))]);
+            } else if let Some(e) = resolving {
+                let full = format!("{on} · {e}");
+                let line = if width(&full) <= room { full } else { fit(e, room) };
+                put(buf, ix, y + 2, iw, &vec![(line.as_str(), theme::fg(theme::PINK))]);
+            } else {
+                put(buf, ix, y + 2, iw, &vec![(on.as_str(), theme::fg(self.harness_color(&t.harness)))]);
             }
             self.hits.push((block, Hit::Card(i)));
             y += CARD_H;
