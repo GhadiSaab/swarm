@@ -3,10 +3,26 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_TOML: &str = include_str!("../assets/config.default.toml");
 
+/// Wire protocol spoken with a harness child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protocol {
+    /// Agent Client Protocol JSON-RPC over stdio (default for custom harnesses & first-party ACP CLIs).
+    #[default]
+    Acp,
+    /// Native `codex app-server --listen stdio://` NDJSON JSON-RPC.
+    Codex,
+    /// Native `claude --input-format stream-json --output-format stream-json` NDJSON control protocol.
+    Claude,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessDef {
     pub id: String,
     pub name: String,
+    /// Transport protocol (`acp`, `codex`, `claude`). Defaults to `acp`.
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
     pub command: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -21,6 +37,27 @@ pub struct HarnessDef {
     /// extra environment for the spawned agent (e.g. CLAUDE_CODE_EXECUTABLE)
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl HarnessDef {
+    /// Resolve the transport protocol. If a user overrode `command` to an ACP adapter
+    /// binary (`*-acp`, `--acp`, `acp`) without changing `protocol`, honor ACP.
+    pub fn effective_protocol(&self) -> Protocol {
+        let p = self.protocol.unwrap_or(Protocol::Acp);
+        if p != Protocol::Acp {
+            let bin = self
+                .command
+                .first()
+                .and_then(|c| std::path::Path::new(c).file_name())
+                .and_then(|f| f.to_str())
+                .unwrap_or("");
+            let looks_acp = bin.ends_with("-acp") || self.command.iter().any(|a| a == "--acp" || a == "acp");
+            if looks_acp {
+                return Protocol::Acp;
+            }
+        }
+        p
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

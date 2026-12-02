@@ -9,7 +9,7 @@
 //! pushed to subscribers as `Event::Message`. Thread reports that arrive while a turn
 //! runs are batched into one report turn that runs when it ends.
 use super::State;
-use crate::acp::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
+use crate::agent::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
 use crate::config::Config;
 use crate::ipc::{Event, HarnessChoice, MessageView};
 use crate::store::{Project, Role, Store, Thread};
@@ -649,19 +649,20 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     // write inside their working folder without asking. It reads the project by absolute path.
     let home = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
     std::fs::create_dir_all(&home)?;
-    let agent = AgentHandle::spawn_with(&def, &home, vec![shim_spec(project.id)?], opts).await?;
-    let mut fresh = true;
-    if let Some(sid) = project.acp_session_id.clone().filter(|_| agent.supports_load()) {
-        match agent.load_session(sid.clone()).await {
-            Ok(()) => fresh = false,
-            Err(e) => eprintln!("swarm: project {}: resuming coordinator session {sid} failed: {e:#}", project.id),
-        }
-    }
+    let (agent, fresh) = AgentHandle::open(
+        &def,
+        &home,
+        vec![shim_spec(project.id)?],
+        opts,
+        project.acp_session_id.clone(),
+    )
+    .await?;
     if fresh {
-        let sid = agent.new_session().await?;
-        st.db()
-            .conn
-            .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
+        if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
+            st.db()
+                .conn
+                .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
+        }
     }
     st.record_models(&project.coordinator, agent.discovered_models());
     let agent = Arc::new(agent);
@@ -750,6 +751,15 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
         }
     }
     reply.flush(st);
+    // Persist session id learned during the turn (e.g. Claude stream-json emits session_id on Turn 1).
+    if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
+        if project.acp_session_id.as_deref() != Some(sid.as_str()) {
+            let _ = st
+                .db()
+                .conn
+                .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project_id]);
+        }
+    }
     if let Some(Err(e)) = turn_result {
         let e = format!("{e:#}");
         if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
@@ -789,7 +799,7 @@ mod tests {
         assert!(s.contains("never makes you start or message a thread on your own"));
         assert!(s.contains("this repo is a demo"));
         assert!(s.contains("call rename_project"));
-        for t in crate::acp::SWARM_TOOLS {
+        for t in crate::agent::SWARM_TOOLS {
             assert!(s.contains(t), "prompt lacks {t}");
         }
         assert!(s.contains("never edit"));

@@ -7,7 +7,7 @@
 //! (`coordinator::deliver_report`). Status is Working while a turn runs or waits,
 //! Done when the inbox is empty, NeedsYou on a failure or `mark_needs_you`.
 use super::{coordinator, finish, projects, worktree, State};
-use crate::acp::{AgentEvent, AgentHandle, AgentOptions, Permissions};
+use crate::agent::{AgentEvent, AgentHandle, AgentOptions, Permissions};
 use crate::ipc::Event;
 use crate::store::{Role, Thread, ThreadStatus};
 use anyhow::{anyhow, bail, Result};
@@ -658,17 +658,11 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     } else {
         AgentOptions::from_settings(&st.config.acp, if ask { Permissions::Ask } else { Permissions::Allow })
     };
-    let agent = AgentHandle::spawn_with(&def, &dir, vec![], opts).await?;
-    let mut fresh = true;
-    if let Some(sid) = t.acp_session_id.clone().filter(|_| agent.supports_load()) {
-        match agent.load_session(sid.clone()).await {
-            Ok(()) => fresh = false,
-            Err(e) => eprintln!("swarm: thread {}: resuming session {sid} failed: {e:#}", t.id),
-        }
-    }
+    let (agent, fresh) = AgentHandle::open(&def, &dir, vec![], opts, t.acp_session_id.clone()).await?;
     if fresh {
-        let sid = agent.new_session().await?;
-        st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;
+        if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
+            st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;
+        }
     }
     st.record_models(&t.harness, agent.discovered_models());
     let agent = Arc::new(agent);
@@ -859,6 +853,11 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role) -> Res
     flush_tool(&mut pending_tool);
     set_activity(st, slot, t.project_id, id, None);
     slot.perm.lock().unwrap().take();
+    if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
+        if t.acp_session_id.as_deref() != Some(sid.as_str()) {
+            let _ = st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, id]);
+        }
+    }
     if exited || agent.has_exited() {
         slot.agent.lock().unwrap().take();
         // say it plainly; the details follow

@@ -16,7 +16,8 @@ startup_timeout_secs = 60      # initialize / session/new / session/load
 [[harnesses]]
 id = "claude"
 name = "Claude"
-command = ["claude-code-acp"]
+protocol = "claude"
+command = ["claude"]
 models = ["sonnet", "opus", "haiku"]
 color = "#d97757"
 coordinator = true
@@ -24,7 +25,8 @@ coordinator = true
 [[harnesses]]
 id = "codex"
 name = "Codex"
-command = ["codex-acp"]
+protocol = "codex"
+command = ["codex", "app-server", "--listen", "stdio://"]
 models = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol"]
 color = "#10a37f"
 coordinator = true

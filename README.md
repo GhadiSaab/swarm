@@ -98,17 +98,17 @@ flowchart LR
 cargo install --git https://github.com/GhadiSaab/swarm
 ```
 
-**2. Make sure at least one agent speaks ACP.** Use the ones you already have:
+**2. Make sure at least one supported agent CLI is installed.** Use the ones you already have:
 
-| Agent | What swarm runs | Get it |
+| Agent | What swarm runs | Protocol |
 |---|---|---|
-| Claude Code | `claude-code-acp` | `npm i -g @zed-industries/claude-code-acp` |
-| Codex | `codex-acp` | `npm i -g @agentclientprotocol/codex-acp` |
-| GitHub Copilot CLI | `copilot --acp` | built in |
-| Antigravity | `agy acp` | built in |
-| OpenCode | `opencode acp` | built in |
+| Claude Code | `claude` (native `stream-json`) | built in (no adapter needed) |
+| Codex | `codex app-server` (native JSON-RPC) | built in (no adapter needed) |
+| GitHub Copilot CLI | `copilot --acp` | built-in ACP |
+| Antigravity | `agy acp` | built-in ACP |
+| OpenCode | `opencode acp` | built-in ACP |
 
-Log in to each one the way you normally do; swarm never sees your credentials.
+Log in to each one the way you normally do; swarm never sees your credentials. Any other ACP agent also works with five lines of config (and setting `command = ["claude-code-acp"]` or `["codex-acp"]` automatically falls back to ACP if preferred).
 
 **3. Run it inside a project folder:**
 

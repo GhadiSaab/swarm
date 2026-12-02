@@ -1,0 +1,801 @@
+//! Native Codex driver: speaks `codex app-server --listen stdio://` NDJSON JSON-RPC
+//! directly with zero third-party ACP adapter or Node.js runtime.
+//!
+//! Verified in Phase 0 (`docs/spike-results-native.md`):
+//! - `initialize` + `initialized` + `model/list`
+//! - `thread/start` / `thread/resume` with native `sandbox` & `approvalPolicy`
+//! - `turn/start` / `turn/interrupt`
+//! - Structured approvals: `mcpServer/elicitation/request` (`{"action":"accept"|"decline"}`)
+//!   and `item/commandExecution/requestApproval` / `item/fileChange/requestApproval`
+//!   (`{"decision":"accept"|"decline"}`)
+
+use super::{
+    is_auth_text, is_swarm_tool_name, tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions,
+    SessionId,
+};
+use crate::config::HarnessDef;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::process::ChildStdin;
+use tokio::sync::{broadcast, oneshot, watch};
+
+type PermReply = Box<dyn FnOnce(bool) + Send>;
+
+struct Shared {
+    events: broadcast::Sender<AgentEvent>,
+    started: Instant,
+    last_activity: AtomicU64,
+    in_turn: AtomicBool,
+    exit_emitted: AtomicBool,
+    shutting_down: AtomicBool,
+    permissions: Permissions,
+    pending_perms: Mutex<HashMap<String, PermReply>>,
+    perm_seq: AtomicU64,
+    open_tools: Mutex<HashSet<String>>,
+    tool_titles: Mutex<HashMap<String, String>>,
+    /// True once at least one `agentMessage` item has emitted text in the current turn.
+    had_agent_msg: AtomicBool,
+    /// True if any `item/agentMessage/delta` arrived for the active `agentMessage` item.
+    got_delta_for_item: AtomicBool,
+    turn_done: Mutex<Option<oneshot::Sender<(String, Option<String>)>>>,
+    active_turn_id: Mutex<Option<String>>,
+    stderr_tail: Mutex<VecDeque<String>>,
+}
+
+impl Shared {
+    fn touch(&self) {
+        self.last_activity.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    fn idle_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_activity.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+    fn emit(&self, ev: AgentEvent) {
+        let _ = self.events.send(ev);
+    }
+    fn emit_exited(&self, error: Option<String>) {
+        if !self.exit_emitted.swap(true, Ordering::SeqCst) {
+            self.emit(AgentEvent::Exited { error });
+        }
+    }
+    fn stderr_text(&self) -> String {
+        self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+struct TurnGuard<'a>(&'a Shared);
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_turn.store(false, Ordering::SeqCst);
+        *self.0.turn_done.lock().unwrap() = None;
+        *self.0.active_turn_id.lock().unwrap() = None;
+    }
+}
+
+pub struct CodexDriver {
+    def: HarnessDef,
+    cwd: PathBuf,
+    opts: AgentOptions,
+    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    next_id: AtomicU64,
+    pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    shared: Arc<Shared>,
+    exited: watch::Receiver<bool>,
+    pid: i32,
+    session: Mutex<Option<SessionId>>,
+    discovered_models: Mutex<Vec<String>>,
+}
+
+impl CodexDriver {
+    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<CodexDriver> {
+        let (prog, base_args) =
+            def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
+        let mut args: Vec<String> = base_args.to_vec();
+        // Attach stdio MCP servers via Codex's `-c mcp_servers.<name>=...` config overrides.
+        for m in &mcp {
+            if let Some(cfg_arg) = format_mcp_toml_override(m) {
+                args.push("-c".into());
+                args.push(cfg_arg);
+            }
+        }
+
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(&args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        cmd.envs(&def.env);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
+        let pid = child.id().ok_or_else(|| anyhow!("codex exited immediately"))? as i32;
+        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+
+        let (events, _) = broadcast::channel(1024);
+        let shared = Arc::new(Shared {
+            events,
+            started: Instant::now(),
+            last_activity: AtomicU64::new(0),
+            in_turn: AtomicBool::new(false),
+            exit_emitted: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            permissions: opts.permissions,
+            pending_perms: Mutex::new(HashMap::new()),
+            perm_seq: AtomicU64::new(0),
+            open_tools: Mutex::new(HashSet::new()),
+            tool_titles: Mutex::new(HashMap::new()),
+            had_agent_msg: AtomicBool::new(false),
+            got_delta_for_item: AtomicBool::new(false),
+            turn_done: Mutex::new(None),
+            active_turn_id: Mutex::new(None),
+            stderr_tail: Mutex::new(VecDeque::new()),
+        });
+
+        let sh = shared.clone();
+        let stderr_done = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let mut t = sh.stderr_tail.lock().unwrap();
+                t.push_back(l);
+                if t.len() > 20 {
+                    t.pop_front();
+                }
+            }
+        });
+
+        let (exit_tx, exited) = watch::channel(false);
+        let sh = shared.clone();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
+            let error = if sh.shutting_down.load(Ordering::Relaxed) {
+                None
+            } else {
+                match status {
+                    Ok(s) if s.success() => None,
+                    Ok(s) => Some(format!("agent exited ({s}){}", tail_suffix(&sh.stderr_text()))),
+                    Err(e) => Some(format!("waiting for agent: {e}")),
+                }
+            };
+            let _ = exit_tx.send(true);
+            sh.emit_exited(error);
+        });
+
+        let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let p_read = pending_rpc.clone();
+        let sh_read = shared.clone();
+        let stdin_read = stdin.clone();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = v.get("method").and_then(Value::as_str);
+                let has_id = v.get("id").is_some();
+                match (method, has_id) {
+                    (Some(m), true) => {
+                        // ServerRequest (approval / elicitation)
+                        let req_id = v["id"].clone();
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        handle_server_request(&sh_read, &stdin_read, req_id, m, &params);
+                    }
+                    (Some(m), false) => {
+                        // ServerNotification
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        handle_notification(&sh_read, m, &params);
+                    }
+                    (None, true) => {
+                        // Response to our ClientRequest
+                        if let Some(id) = v["id"].as_u64() {
+                            if let Some(tx) = p_read.lock().unwrap().remove(&id) {
+                                if let Some(err) = v.get("error") {
+                                    let msg = err["message"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| err.to_string());
+                                    let _ = tx.send(Err(anyhow!("{msg}")));
+                                } else {
+                                    let _ = tx.send(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let d = CodexDriver {
+            def: def.clone(),
+            cwd: cwd.to_path_buf(),
+            opts,
+            stdin,
+            next_id: AtomicU64::new(1),
+            pending_rpc,
+            shared,
+            exited,
+            pid,
+            session: Mutex::new(None),
+            discovered_models: Mutex::new(Vec::new()),
+        };
+
+        d.call(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "swarm", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
+            }),
+            d.opts.startup_timeout,
+        )
+        .await
+        .map_err(|e| d.fatal(e))?;
+        let _ = d.notify("initialized", Value::Null).await;
+
+        // Best-effort live model discovery (non-fatal)
+        if let Ok(ml) = d.call("model/list", json!({}), Duration::from_secs(10)).await {
+            let mut found = Vec::new();
+            for item in ml["data"].as_array().into_iter().flatten() {
+                if let Some(id) = item["id"].as_str().or_else(|| item["model"].as_str()) {
+                    if !id.is_empty() && !found.iter().any(|x| x == id) {
+                        found.push(id.to_string());
+                    }
+                }
+            }
+            if !found.is_empty() {
+                *d.discovered_models.lock().unwrap() = found;
+            }
+        }
+
+        Ok(d)
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<AgentEvent> {
+        self.shared.events.subscribe()
+    }
+
+    pub fn supports_load(&self) -> bool {
+        true
+    }
+
+    pub fn session_id(&self) -> Option<SessionId> {
+        self.session.lock().unwrap().clone()
+    }
+
+    pub fn harness(&self) -> &HarnessDef {
+        &self.def
+    }
+
+    pub fn discovered_models(&self) -> Vec<String> {
+        self.discovered_models.lock().unwrap().clone()
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn has_exited(&self) -> bool {
+        *self.exited.borrow() || self.shared.shutting_down.load(Ordering::Relaxed)
+    }
+
+    fn sandbox_and_approval(&self) -> (&'static str, &'static str) {
+        if self.opts.read_only || matches!(self.opts.permissions, Permissions::Coordinator | Permissions::Deny) {
+            ("read-only", "untrusted")
+        } else if self.opts.permissions == Permissions::Ask {
+            ("workspace-write", "untrusted")
+        } else {
+            ("workspace-write", "never")
+        }
+    }
+
+    pub async fn new_session(&self) -> Result<SessionId> {
+        let (sandbox, approval) = self.sandbox_and_approval();
+        let mut params = json!({
+            "cwd": self.cwd,
+            "sandbox": sandbox,
+            "approvalPolicy": approval,
+        });
+        if let Some(m) = &self.def.model {
+            params["model"] = json!(m);
+        }
+        let resp = self
+            .call("thread/start", params, self.opts.startup_timeout)
+            .await
+            .map_err(|e| self.fatal(e))?;
+        let sid = resp["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| self.fatal(anyhow!("codex thread/start returned no thread.id")))?
+            .to_string();
+        *self.session.lock().unwrap() = Some(sid.clone());
+        Ok(sid)
+    }
+
+    pub async fn load_session(&self, id: SessionId) -> Result<()> {
+        let (sandbox, approval) = self.sandbox_and_approval();
+        let mut params = json!({
+            "threadId": id,
+            "cwd": self.cwd,
+            "sandbox": sandbox,
+            "approvalPolicy": approval,
+        });
+        if let Some(m) = &self.def.model {
+            params["model"] = json!(m);
+        }
+        self.call("thread/resume", params, self.opts.startup_timeout).await?;
+        *self.session.lock().unwrap() = Some(id);
+        Ok(())
+    }
+
+    pub async fn prompt(&self, text: String) -> Result<()> {
+        let tid = self
+            .session_id()
+            .ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
+        self.shared.open_tools.lock().unwrap().clear();
+        self.shared.tool_titles.lock().unwrap().clear();
+        self.shared.had_agent_msg.store(false, Ordering::SeqCst);
+        self.shared.got_delta_for_item.store(false, Ordering::SeqCst);
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        *self.shared.turn_done.lock().unwrap() = Some(done_tx);
+        self.shared.in_turn.store(true, Ordering::SeqCst);
+        let _guard = TurnGuard(&self.shared);
+        self.shared.touch();
+
+        let mut params = json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": text }],
+        });
+        if let Some(m) = &self.def.model {
+            params["model"] = json!(m);
+        }
+        match self.call("turn/start", params, self.opts.startup_timeout).await {
+            Ok(resp) => {
+                if let Some(turn_id) = resp["turn"]["id"].as_str() {
+                    *self.shared.active_turn_id.lock().unwrap() = Some(turn_id.to_string());
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if is_auth_text(&msg) {
+                    return Err(self.fatal(anyhow!(msg)));
+                }
+                self.shared.emit(AgentEvent::Error(msg.clone()));
+                self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                return Err(anyhow!(msg));
+            }
+        }
+
+        let mut exited = self.exited.clone();
+        let idle = self.opts.turn_idle_timeout;
+        loop {
+            let wait = idle.saturating_sub(self.shared.idle_for());
+            tokio::select! {
+                res = &mut done_rx => {
+                    return match res {
+                        Ok((status, None)) => {
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: status });
+                            Ok(())
+                        }
+                        Ok((_, Some(err))) if is_auth_text(&err) => Err(self.fatal(anyhow!(err))),
+                        Ok((_, Some(err))) => {
+                            self.shared.emit(AgentEvent::Error(err.clone()));
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                            Err(anyhow!(err))
+                        }
+                        Err(_) => {
+                            bail!("agent turn channel closed{}", tail_suffix(&self.shared.stderr_text()));
+                        }
+                    };
+                }
+                _ = wait_exit(&mut exited) => {
+                    bail!("agent exited during the turn{}", tail_suffix(&self.shared.stderr_text()));
+                }
+                _ = tokio::time::sleep(wait) => {
+                    if !self.shared.pending_perms.lock().unwrap().is_empty()
+                        || !self.shared.open_tools.lock().unwrap().is_empty()
+                    {
+                        self.shared.touch();
+                        continue;
+                    }
+                    if self.shared.idle_for() >= idle {
+                        self.shared.in_turn.store(false, Ordering::SeqCst);
+                        self.cancel();
+                        let msg = format!("no activity from {} for {}s, turn ended", self.def.id, idle.as_secs());
+                        self.shared.emit(AgentEvent::Error(msg.clone()));
+                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                        bail!(msg);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        let Some(tid) = self.session_id() else { return };
+        let Some(turn_id) = self.shared.active_turn_id.lock().unwrap().clone() else { return };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let stdin = self.stdin.clone();
+        tokio::spawn(async move {
+            let _ = write_json(
+                &stdin,
+                &json!({ "id": id, "method": "turn/interrupt", "params": { "threadId": tid, "turnId": turn_id } }),
+            )
+            .await;
+        });
+    }
+
+    pub fn respond_permission(&self, id: &str, allow: bool) -> Result<()> {
+        let f = self
+            .shared
+            .pending_perms
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or_else(|| anyhow!("no pending permission {id}"))?;
+        f(allow);
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        self.shared.shutting_down.store(true, Ordering::Relaxed);
+        unsafe { libc::killpg(self.pid, libc::SIGTERM) };
+        let mut ex = self.exited.clone();
+        if tokio::time::timeout(Duration::from_secs(2), wait_exit(&mut ex)).await.is_err() {
+            unsafe { libc::killpg(self.pid, libc::SIGKILL) };
+        }
+    }
+
+    async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().unwrap().insert(id, tx);
+        let msg = if params.is_null() {
+            json!({ "id": id, "method": method })
+        } else {
+            json!({ "id": id, "method": method, "params": params })
+        };
+        write_json(&self.stdin, &msg).await?;
+        let mut exited = self.exited.clone();
+        tokio::select! {
+            r = tokio::time::timeout(timeout, rx) => match r {
+                Ok(Ok(Ok(v))) => Ok(v),
+                Ok(Ok(Err(e))) => Err(e),
+                Ok(Err(_)) => Err(anyhow!("codex closed during {method}{}", tail_suffix(&self.shared.stderr_text()))),
+                Err(_) => {
+                    self.pending_rpc.lock().unwrap().remove(&id);
+                    Err(anyhow!("{method} timed out after {}s", timeout.as_secs()))
+                }
+            },
+            _ = wait_exit(&mut exited) => {
+                self.pending_rpc.lock().unwrap().remove(&id);
+                Err(anyhow!("agent exited during {method}{}", tail_suffix(&self.shared.stderr_text())))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let msg = if params.is_null() {
+            json!({ "method": method })
+        } else {
+            json!({ "method": method, "params": params })
+        };
+        write_json(&self.stdin, &msg).await
+    }
+
+    fn fatal(&self, e: anyhow::Error) -> anyhow::Error {
+        let msg = format!("{e:#}");
+        if !self.shared.shutting_down.swap(true, Ordering::Relaxed) {
+            self.shared.emit_exited(Some(msg.clone()));
+            unsafe { libc::killpg(self.pid, libc::SIGTERM) };
+        }
+        anyhow!(msg)
+    }
+}
+
+impl Drop for CodexDriver {
+    fn drop(&mut self) {
+        if *self.exited.borrow() {
+            return;
+        }
+        self.shared.shutting_down.store(true, Ordering::Relaxed);
+        let pid = self.pid;
+        unsafe { libc::killpg(pid, libc::SIGTERM) };
+        let ex = self.exited.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if !*ex.borrow() {
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+            }
+        });
+    }
+}
+
+async fn write_json(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, v: &Value) -> Result<()> {
+    let mut s = serde_json::to_string(v)?;
+    s.push('\n');
+    let mut w = stdin.lock().await;
+    w.write_all(s.as_bytes()).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Format an `McpServerSpec` into Codex's `-c mcp_servers.<name>={...}` TOML inline table.
+fn format_mcp_toml_override(m: &McpServerSpec) -> Option<String> {
+    let (cmd, args) = m.command.split_first()?;
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+    let args_toml: Vec<String> = args.iter().map(|a| q(a)).collect();
+    let mut parts = vec![format!("command={}", q(cmd)), format!("args=[{}]", args_toml.join(","))];
+    if !m.env.is_empty() {
+        let env_pairs: Vec<String> = m.env.iter().map(|(k, v)| format!("{}={}", q(k), q(v))).collect();
+        parts.push(format!("env={{{}}}", env_pairs.join(",")));
+    }
+    Some(format!("mcp_servers.{}={{{}}}", m.name, parts.join(",")))
+}
+
+fn handle_server_request(
+    sh: &Arc<Shared>,
+    stdin: &Arc<tokio::sync::Mutex<ChildStdin>>,
+    req_id: Value,
+    method: &str,
+    params: &Value,
+) {
+    sh.touch();
+    let is_elicitation = method == "mcpServer/elicitation/request";
+    let (title, coord_ok) = if is_elicitation {
+        let tool = params["_meta"]["tool_name"].as_str().unwrap_or("");
+        let title = if tool.is_empty() { "MCP tool".to_string() } else { format!("MCP {tool}") };
+        (title, is_swarm_tool_name(tool))
+    } else if matches!(method, "item/commandExecution/requestApproval" | "execCommandApproval") {
+        let cmd = params["command"]
+            .as_str()
+            .or_else(|| params["parsedCmd"].as_str())
+            .unwrap_or("run command");
+        (cmd.to_string(), false)
+    } else if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
+        let title = params["reason"].as_str().unwrap_or("edit files").to_string();
+        (title, false)
+    } else {
+        (method.to_string(), false)
+    };
+
+    let stdin2 = stdin.clone();
+    let reply = move |allow: bool| {
+        let result = if is_elicitation {
+            json!({ "action": if allow { "accept" } else { "decline" } })
+        } else {
+            json!({ "decision": if allow { "accept" } else { "decline" } })
+        };
+        tokio::spawn(async move {
+            let _ = write_json(&stdin2, &json!({ "id": req_id, "result": result })).await;
+        });
+    };
+
+    match sh.permissions {
+        Permissions::Allow => reply(true),
+        Permissions::Deny => reply(false),
+        Permissions::Coordinator => {
+            eprintln!("swarm: codex coordinator {method} ({title}) → {}", if coord_ok { "allow" } else { "reject" });
+            reply(coord_ok);
+        }
+        Permissions::Ask => {
+            let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
+            sh.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
+            sh.emit(AgentEvent::Permission { id, title });
+        }
+    }
+}
+
+fn handle_notification(sh: &Shared, method: &str, params: &Value) {
+    sh.touch();
+    if !sh.in_turn.load(Ordering::SeqCst) {
+        return;
+    }
+    match method {
+        "item/started" => {
+            let item = &params["item"];
+            let kind = item["type"].as_str().unwrap_or("");
+            let id = item["id"].as_str().unwrap_or("").to_string();
+            match kind {
+                "agentMessage" => {
+                    sh.got_delta_for_item.store(false, Ordering::SeqCst);
+                    if sh.had_agent_msg.load(Ordering::SeqCst) {
+                        sh.emit(AgentEvent::Text("\n\n".into()));
+                    }
+                }
+                "commandExecution" | "mcpToolCall" | "fileChange" => {
+                    let title = item_title(kind, item);
+                    if !id.is_empty() {
+                        sh.open_tools.lock().unwrap().insert(id.clone());
+                        sh.tool_titles.lock().unwrap().insert(id, title.clone());
+                    }
+                    sh.emit(AgentEvent::ToolCall { title, status: "in_progress".into() });
+                }
+                _ => {}
+            }
+        }
+        "item/agentMessage/delta" => {
+            if let Some(d) = params["delta"].as_str() {
+                if !d.is_empty() {
+                    sh.had_agent_msg.store(true, Ordering::SeqCst);
+                    sh.got_delta_for_item.store(true, Ordering::SeqCst);
+                    sh.emit(AgentEvent::Text(d.to_string()));
+                }
+            }
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            if let Some(d) = params["delta"].as_str() {
+                if !d.is_empty() {
+                    sh.emit(AgentEvent::Thought(d.to_string()));
+                }
+            }
+        }
+        "item/completed" => {
+            let item = &params["item"];
+            let kind = item["type"].as_str().unwrap_or("");
+            let id = item["id"].as_str().unwrap_or("");
+            match kind {
+                "agentMessage" => {
+                    if !sh.got_delta_for_item.load(Ordering::SeqCst) {
+                        if let Some(t) = item["text"].as_str().filter(|t| !t.is_empty()) {
+                            sh.had_agent_msg.store(true, Ordering::SeqCst);
+                            sh.emit(AgentEvent::Text(t.to_string()));
+                        }
+                    }
+                }
+                "commandExecution" | "mcpToolCall" | "fileChange" => {
+                    if !id.is_empty() {
+                        sh.open_tools.lock().unwrap().remove(id);
+                    }
+                    let title = sh
+                        .tool_titles
+                        .lock()
+                        .unwrap()
+                        .remove(id)
+                        .unwrap_or_else(|| item_title(kind, item));
+                    let failed = item["status"].as_str() == Some("failed") || item.get("error").is_some_and(|e| !e.is_null());
+                    sh.emit(AgentEvent::ToolCall {
+                        title,
+                        status: if failed { "failed" } else { "completed" }.into(),
+                    });
+                    if kind == "fileChange" {
+                        emit_file_changes(sh, item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        "turn/completed" => {
+            let status = params["turn"]["status"].as_str().unwrap_or("completed").to_string();
+            let err = params["turn"].get("error").filter(|e| !e.is_null()).map(|e| {
+                e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())
+            });
+            let err = if status == "failed" && err.is_none() {
+                Some("codex turn failed".to_string())
+            } else {
+                err
+            };
+            if let Some(tx) = sh.turn_done.lock().unwrap().take() {
+                let _ = tx.send((status, err));
+            }
+        }
+        "error" => {
+            if let Some(msg) = params["error"]["message"].as_str().or_else(|| params["message"].as_str()) {
+                eprintln!("swarm: codex notification error: {msg}");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn item_title(kind: &str, item: &Value) -> String {
+    match kind {
+        "commandExecution" => item["command"]
+            .as_str()
+            .map(|c| {
+                let short = c.trim();
+                if short.len() > 72 { format!("{}…", &short[..72]) } else { short.to_string() }
+            })
+            .unwrap_or_else(|| "Run command".into()),
+        "mcpToolCall" => item["tool"].as_str().unwrap_or("MCP tool").to_string(),
+        "fileChange" => "Edit files".into(),
+        _ => kind.to_string(),
+    }
+}
+
+fn emit_file_changes(sh: &Shared, item: &Value) {
+    if let Some(changes) = item["changes"].as_array() {
+        for ch in changes {
+            let Some(path) = ch["path"].as_str() else { continue };
+            let diff = ch["diff"].as_str().unwrap_or("");
+            let (mut added, mut removed) = (0u32, 0u32);
+            for line in diff.lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    added += 1;
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    removed += 1;
+                }
+            }
+            sh.emit(AgentEvent::FileEdit { path: PathBuf::from(path), added, removed });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::config::{HarnessDef, Protocol};
+
+    /// Deterministic fake `codex app-server` contract test: verifies initialize, model/list,
+    /// thread/start, coordinator MCP elicitation accept + commandExecution decline, and streaming.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_native_contract_coordinator_and_discovery() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    mid = m.get("id")
+    meth = m.get("method")
+    if meth == "initialize":
+        print(json.dumps({"id": mid, "result": {"userAgent": "fake-codex"}}), flush=True)
+    elif meth == "model/list":
+        print(json.dumps({"id": mid, "result": {"data": [{"id": "gpt-6-luna"}, {"id": "gpt-6.2-sol"}]}}), flush=True)
+    elif meth == "thread/start":
+        print(json.dumps({"id": mid, "result": {"thread": {"id": "th-42"}}}), flush=True)
+    elif meth == "turn/start":
+        print(json.dumps({"id": mid, "result": {"turn": {"id": "tu-1"}}}), flush=True)
+        # 1. MCP elicitation for swarm tool -> coordinator must accept with action=accept
+        print(json.dumps({"id": "srv-1", "method": "mcpServer/elicitation/request", "params": {"_meta": {"tool_name": "start_thread"}}}), flush=True)
+        r1 = json.loads(sys.stdin.readline())
+        ok_mcp = (r1.get("result") or {}).get("action") == "accept"
+        # 2. Shell command approval -> coordinator must decline with decision=decline
+        print(json.dumps({"id": "srv-2", "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf /"}}), flush=True)
+        r2 = json.loads(sys.stdin.readline())
+        ok_cmd = (r2.get("result") or {}).get("decision") == "decline"
+        print(json.dumps({"method": "item/started", "params": {"item": {"id": "m1", "type": "agentMessage"}}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": f"mcp={ok_mcp} cmd={ok_cmd}"}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage"}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "tu-1", "status": "completed"}}}), flush=True)
+"#;
+        let def = HarnessDef {
+            id: "fake-codex-native".into(),
+            name: "Fake Codex".into(),
+            protocol: Some(Protocol::Codex),
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+            model: Some("gpt-6-luna".into()),
+            models: vec![],
+            color: "#10a37f".into(),
+            coordinator: true,
+            env: Default::default(),
+        };
+        let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
+        let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();
+        assert!(fresh);
+        assert_eq!(h.session_id().as_deref(), Some("th-42"));
+        assert_eq!(h.discovered_models(), vec!["gpt-6-luna", "gpt-6.2-sol"]);
+        let mut rx = h.events();
+        h.prompt("go".into()).await.unwrap();
+        let mut text = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "mcp=True cmd=True");
+        h.shutdown().await;
+    }
+}

@@ -9,9 +9,9 @@ e2e_setup
 cfg="$XDG_CONFIG_HOME/swarm/config.toml"
 rm -f "$cfg"
 
-# a PATH where only some harness commands exist: claude-code-acp, codex-acp, copilot
+# a PATH where only some harness commands exist: claude, codex, copilot
 bin="$E2E_TMP/bin"; mkdir -p "$bin"
-for c in claude-code-acp codex-acp copilot; do printf '#!/bin/sh\nexit 1\n' > "$bin/$c"; chmod +x "$bin/$c"; done
+for c in claude codex copilot; do printf '#!/bin/sh\nexit 1\n' > "$bin/$c"; chmod +x "$bin/$c"; done
 sysdirs="$(dirname "$(command -v tmux)"):$(dirname "$(command -v git)"):$(dirname "$(command -v sh)")"
 export PATH="$E2E_ROOT/target/debug:$bin:$sysdirs"
 

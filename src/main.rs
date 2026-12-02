@@ -1,4 +1,4 @@
-mod acp;
+mod agent;
 mod config;
 mod daemon;
 mod ipc;

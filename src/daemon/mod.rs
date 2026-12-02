@@ -6,7 +6,7 @@ pub mod threads;
 pub mod tools;
 pub mod worktree;
 
-use crate::acp::{AgentHandle, AgentOptions, Permissions};
+use crate::agent::{AgentHandle, AgentOptions, Permissions};
 use crate::config::{Config, HarnessDef};
 use crate::ipc::{Event, HarnessChoice, HomeInfo, ProjectView, Request, Response};
 use crate::{paths, store};
@@ -368,7 +368,9 @@ async fn chat(st: &State, harness: &str, text: String, w: &mut OwnedWriteHalf) {
             send(w, &ev).await;
         }
         Ok(agent) => {
+            st.record_models(harness, agent.discovered_models());
             run_chat_turn(st, &agent, text, w).await;
+            st.record_models(harness, agent.discovered_models());
             agent.shutdown().await;
         }
     }

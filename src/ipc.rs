@@ -277,9 +277,9 @@ impl Event {
     }
 }
 
-impl From<crate::acp::AgentEvent> for Event {
-    fn from(e: crate::acp::AgentEvent) -> Self {
-        use crate::acp::AgentEvent as A;
+impl From<crate::agent::AgentEvent> for Event {
+    fn from(e: crate::agent::AgentEvent) -> Self {
+        use crate::agent::AgentEvent as A;
         match e {
             A::Text(text) => Event::AgentText { text },
             A::Thought(text) => Event::AgentThought { text },

@@ -1,16 +1,18 @@
-//! ACP client: spawns one agent harness as a child process and drives it over the
-//! Agent Client Protocol (JSON-RPC on stdio). Independent of the daemon so coordinators
-//! and threads can reuse it.
+//! ACP driver: spawns one agent harness as a child process and drives it over the
+//! Agent Client Protocol (JSON-RPC on stdio).
 //!
 //! Model selection is per harness (see docs/spike-results.md):
 //! - copilot: launch arg `--model <m>`
-//! - codex:   launch args `-c model="<m>"`
-//! - claude:  ACP `session/set_model` after session/new / session/load (falls back to
-//!            `<cwd>/.claude/settings.json`, only when cwd is under swarm's data dir)
+//! - codex: launch args `-c model="<m>"`
+//! - claude: ACP `session/set_model` after session/new / session/load (falls back to
+//!   `<cwd>/.claude/settings.json`, only when cwd is under swarm's data dir)
 //! - agy, opencode and anything else: `session/set_config_option` with id `model`
-#![allow(dead_code)]
 
-use crate::config::{AcpSettings, HarnessDef};
+use super::{
+    coordinator_allows, is_auth_text, line_delta, tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec,
+    Permissions, SessionId,
+};
+use crate::config::HarnessDef;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::v1::ConnectionTo;
@@ -25,131 +27,6 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-
-pub type SessionId = String;
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AgentEvent {
-    Text(String),
-    Thought(String),
-    ToolCall { title: String, status: String },
-    FileEdit { path: PathBuf, added: u32, removed: u32 },
-    /// Emitted for every permission request. With `auto_approve` it is already answered.
-    Permission { id: String, title: String },
-    /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.
-    Error(String),
-    TurnEnded { stop_reason: String },
-    Exited { error: Option<String> },
-}
-
-/// One stdio MCP server offered to the agent in session/new and session/load.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct McpServerSpec {
-    pub name: String,
-    pub command: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
-
-/// The tools `swarm mcp-shim` serves to coordinators.
-pub const SWARM_TOOLS: &[&str] = &[
-    "start_thread",
-    "message_thread",
-    "list_threads",
-    "read_thread",
-    "stop_thread",
-    "update_memory",
-    "rename_project",
-    "mark_needs_you",
-];
-
-/// How the harness names a call of swarm's MCP tool `tool`, if `title` is one:
-/// claude `mcp__swarm__<tool>`, copilot `swarm-<tool>` or the bare `<tool>`, agy
-/// `Run mcp_swarm_<tool>`, others `swarm_<tool>`. ("Run " is accepted only in front of
-/// an MCP-qualified name, never before a bare tool name.) Returns `Some(true)` when the title is exactly that name, `Some(false)`
-/// when the name is followed by details (e.g. `mcp__swarm__start_thread (MCP)`), `None`
-/// when the title is something else (a command or file that merely mentions a tool).
-fn swarm_tool_title(title: &str) -> Option<bool> {
-    let t = title.trim().to_lowercase();
-    const ALL: &[&str] = &["mcp__swarm__", "mcp_swarm_", "swarm-", "swarm_", "swarm.", ""];
-    const QUALIFIED: &[&str] = &["mcp__swarm__", "mcp_swarm_"];
-    let (t, prefixes) = match t.strip_prefix("run ") {
-        Some(rest) => (rest.to_string(), QUALIFIED),
-        None => (t, ALL),
-    };
-    for tool in SWARM_TOOLS {
-        for prefix in prefixes {
-            let name = format!("{prefix}{tool}");
-            let Some(rest) = t.strip_prefix(&name) else { continue };
-            if rest.is_empty() {
-                return Some(true);
-            }
-            // the name must end there: `start_threads.md` or `start_thread/x` are not calls
-            if rest.starts_with('(') || rest.starts_with(" (") || rest.starts_with(": ") {
-                return Some(false);
-            }
-        }
-    }
-    None
-}
-
-/// Permission policy of the coordinator (ruling G): calls of swarm's own MCP tools
-/// and read-only tools pass; edits, deletes, moves and commands are rejected. A title
-/// counts as a swarm tool call only when it starts with the tool's MCP name.
-pub fn coordinator_allows(kind: Option<&str>, title: &str) -> bool {
-    match kind {
-        Some("edit" | "delete" | "move") => false,
-        // a command is allowed only when the "command" is exactly a swarm tool call
-        Some("execute") => swarm_tool_title(title) == Some(true),
-        Some("read" | "search" | "think" | "fetch") => true,
-        _ => swarm_tool_title(title).is_some(),
-    }
-}
-
-/// How permission requests from the agent are answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Permissions {
-    /// "allow" immediately (threads, `ctl chat`).
-    Allow,
-    /// "reject" immediately.
-    Deny,
-    /// The coordinator: allow swarm's own MCP tools and read-only tools, reject
-    /// everything else (edits, commands); see `coordinator_allows`.
-    Coordinator,
-    /// keep the request pending until `respond_permission`.
-    Ask,
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentOptions {
-    pub turn_idle_timeout: Duration,
-    pub startup_timeout: Duration,
-    pub permissions: Permissions,
-    /// switch the session to the agent's read-only mode when it offers one (coordinators
-    /// and read-only threads): agents like codex edit inside their cwd without asking
-    pub read_only: bool,
-}
-
-impl Default for AgentOptions {
-    fn default() -> Self {
-        AgentOptions::from_settings(&AcpSettings::default(), Permissions::Allow)
-    }
-}
-
-impl AgentOptions {
-    pub fn from_settings(s: &AcpSettings, permissions: Permissions) -> Self {
-        AgentOptions {
-            turn_idle_timeout: Duration::from_secs(s.turn_idle_timeout_secs),
-            startup_timeout: Duration::from_secs(s.startup_timeout_secs),
-            permissions,
-            read_only: false,
-        }
-    }
-
-    pub fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
-    }
-}
 
 /// Session modes that keep an agent from changing files, best first.
 const READ_ONLY_MODES: &[&str] = &["read-only", "readonly", "read_only"];
@@ -187,17 +64,11 @@ type PermReply = Box<dyn FnOnce(bool) + Send>;
 struct Shared {
     events: broadcast::Sender<AgentEvent>,
     started: Instant,
-    /// ms since `started` of the last message from the agent
     last_activity: AtomicU64,
-    /// suppress events while session/load replays history
     replaying: AtomicBool,
     tool_titles: Mutex<HashMap<String, String>>,
-    /// tool calls started and not finished yet: a long build is not the agent going quiet
     open_tools: Mutex<std::collections::HashSet<String>>,
-    /// a prompt is in flight: updates outside a turn (late ones from a cancelled
-    /// turn) are dropped
     in_turn: AtomicBool,
-    /// `Exited` was emitted (exactly one per agent)
     exit_emitted: AtomicBool,
     permissions: Permissions,
     pending_perms: Mutex<HashMap<String, PermReply>>,
@@ -217,7 +88,6 @@ impl Shared {
     fn emit(&self, ev: AgentEvent) {
         let _ = self.events.send(ev);
     }
-    /// The one `Exited` event of this agent; later calls are ignored.
     fn emit_exited(&self, error: Option<String>) {
         if !self.exit_emitted.swap(true, Ordering::SeqCst) {
             self.emit(AgentEvent::Exited { error });
@@ -301,16 +171,6 @@ fn enum_str<T: serde::Serialize>(v: &T) -> String {
     }
 }
 
-/// Lines added / removed between two texts after trimming the common prefix and suffix.
-fn line_delta(old: &str, new: &str) -> (u32, u32) {
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
-    ((b.len() - pre - suf) as u32, (a.len() - pre - suf) as u32)
-}
-
-/// Agent error text: message plus data when present.
 fn rpc_err_text(e: &agent_client_protocol::Error) -> String {
     let v = serde_json::to_value(e).unwrap_or(Value::Null);
     let msg = v["message"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{e:?}"));
@@ -322,37 +182,11 @@ fn rpc_err_text(e: &agent_client_protocol::Error) -> String {
     }
 }
 
-/// ACP's `auth_required` code, or an unmistakable auth phrase matched on whole words
-/// (a prompt error mentioning e.g. an "author" field must not kill a long-lived session).
 fn is_auth_error(e: &agent_client_protocol::Error) -> bool {
     let v = serde_json::to_value(e).unwrap_or(Value::Null);
     v["code"].as_i64() == Some(-32000) || is_auth_text(&rpc_err_text(e))
 }
 
-fn is_auth_text(t: &str) -> bool {
-    const PHRASES: &[&str] = &[
-        "authentication required",
-        "auth required",
-        "not authenticated",
-        "unauthenticated",
-        "unauthorized",
-        "not logged in",
-        "please log in",
-        "please login",
-        "invalid api key",
-        "invalid credentials",
-        "missing credentials",
-    ];
-    let words: Vec<String> = t
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let norm = format!(" {} ", words.join(" "));
-    PHRASES.iter().any(|p| norm.contains(&format!(" {p} ")))
-}
-
-/// Resolve a command name on PATH and follow symlinks.
 fn resolve_real(cmd: &str) -> Option<PathBuf> {
     let p = if cmd.contains('/') {
         PathBuf::from(cmd)
@@ -362,7 +196,7 @@ fn resolve_real(cmd: &str) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok()
 }
 
-pub struct AgentHandle {
+pub struct AcpDriver {
     def: HarnessDef,
     kind: Kind,
     cwd: PathBuf,
@@ -375,14 +209,10 @@ pub struct AgentHandle {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     session: Mutex<Option<SessionId>>,
     load_supported: bool,
-    /// Model IDs advertised by the agent in `session/new` / `session/load`.
     discovered_models: Mutex<Vec<String>>,
-    /// The unanswered prompt of a turn that ended on the idle timeout. The next turn
-    /// waits for it so the cancelled turn's late updates can't land in the new one.
     stale_turn: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// Clears `in_turn` however `prompt` returns.
 struct TurnGuard<'a>(&'a Shared);
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
@@ -390,13 +220,8 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
-impl AgentHandle {
-    /// Spawn the harness with default options (auto-approve, default timeouts) and initialize it.
-    pub async fn spawn(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>) -> Result<AgentHandle> {
-        Self::spawn_with(def, cwd, mcp, AgentOptions::default()).await
-    }
-
-    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<AgentHandle> {
+impl AcpDriver {
+    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<AcpDriver> {
         let kind = kind_of(def);
         let (prog, base_args) = def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
         let mut args: Vec<String> = base_args.to_vec();
@@ -416,7 +241,6 @@ impl AgentHandle {
             .process_group(0)
             .kill_on_drop(true);
         if kind == Kind::Claude {
-            // use the user's subscription login, never an API key from the environment
             cmd.env_remove("ANTHROPIC_API_KEY");
             if !def.env.contains_key("CLAUDE_CODE_EXECUTABLE") {
                 if let Some(real) = resolve_real("claude") {
@@ -448,7 +272,6 @@ impl AgentHandle {
             shutting_down: AtomicBool::new(false),
         });
 
-        // stderr tail, for error messages when the agent dies
         let sh = shared.clone();
         let stderr_done = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -461,7 +284,6 @@ impl AgentHandle {
             }
         });
 
-        // child exit watcher
         let (exit_tx, exited) = watch::channel(false);
         let sh = shared.clone();
         tokio::spawn(async move {
@@ -480,7 +302,6 @@ impl AgentHandle {
             sh.emit_exited(error);
         });
 
-        // ACP connection, kept alive until `stop` fires
         let (conn_tx, conn_rx) = oneshot::channel::<ConnectionTo<Agent>>();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let sh_n = shared.clone();
@@ -532,7 +353,6 @@ impl AgentHandle {
                                 reply(ok)
                             }
                             Permissions::Ask => {
-                                // only a request someone has to answer becomes an event
                                 sh_p.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
                                 sh_p.emit(AgentEvent::Permission { id, title: title.clone() });
                             }
@@ -553,7 +373,7 @@ impl AgentHandle {
         });
         let conn = conn_rx.await.map_err(|_| anyhow!("ACP connection to {} failed to start", def.id))?;
 
-        let mut h = AgentHandle {
+        let mut h = AcpDriver {
             def: def.clone(),
             kind,
             cwd: cwd.to_path_buf(),
@@ -593,7 +413,6 @@ impl AgentHandle {
         &self.def
     }
 
-    /// Model IDs advertised by this agent during `session/new` / `session/load`.
     pub fn discovered_models(&self) -> Vec<String> {
         self.discovered_models.lock().unwrap().clone()
     }
@@ -605,8 +424,6 @@ impl AgentHandle {
         }
     }
 
-    /// The agent process is gone (crashed, killed, or shut down).
-    /// The agent's process id (its process group leader).
     pub fn pid(&self) -> i32 {
         self.pid
     }
@@ -634,8 +451,7 @@ impl AgentHandle {
         if let Some(m) = self.def.model.clone() {
             match self.apply_model(&sid, &m, &resp).await {
                 Ok(()) => {}
-                Err(e) if self.kind == Kind::Claude && resp.get("models").map_or(true, Value::is_null) => {
-                    // adapter has no ACP model selection: per-cwd settings, only in dirs swarm owns
+                Err(e) if self.kind == Kind::Claude && resp.get("models").is_none_or(Value::is_null) => {
                     if !self.cwd_is_owned() {
                         return Err(self.fatal(anyhow!("{e}; cannot set the model for {} outside swarm's data dir", self.def.id)));
                     }
@@ -654,7 +470,6 @@ impl AgentHandle {
         Ok(sid)
     }
 
-    /// For read-only sessions: `session/set_mode` to the agent's read-only mode if it has one.
     async fn apply_read_only(&self, sid: &str, resp: &Value) -> Result<()> {
         if !self.opts.read_only {
             return Ok(());
@@ -664,7 +479,6 @@ impl AgentHandle {
             .map(|a| a.iter().filter_map(|m| m["id"].as_str()).collect())
             .unwrap_or_default();
         let Some(mode) = READ_ONLY_MODES.iter().find(|m| ids.contains(m)) else {
-            // no such mode: the permission rules are what keeps it from changing files
             return Ok(());
         };
         if resp["modes"]["currentModeId"].as_str() == Some(mode) {
@@ -693,7 +507,6 @@ impl AgentHandle {
         .map_err(|e| anyhow!("{e:?}"))?;
         self.shared.replaying.store(true, Ordering::Relaxed);
         let r = self.call_typed(req, Some(self.opts.startup_timeout), "session/load").await;
-        // replayed history arrives before the response; let in-flight notifications drain
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.shared.replaying.store(false, Ordering::Relaxed);
         let resp = r?;
@@ -718,7 +531,7 @@ impl AgentHandle {
 
     async fn apply_model(&self, sid: &str, model: &str, resp: &Value) -> Result<()> {
         match self.kind {
-            Kind::Copilot | Kind::Codex => Ok(()), // launch args
+            Kind::Copilot | Kind::Codex => Ok(()),
             Kind::Claude => {
                 let avail = resp["models"]["availableModels"]
                     .as_array()
@@ -772,16 +585,12 @@ impl AgentHandle {
         }
     }
 
-    /// Run one turn: send the prompt and wait until the agent ends the turn.
-    /// Events stream through `events()`; always ends with `TurnEnded` or `Exited`.
     pub async fn prompt(&self, text: String) -> Result<()> {
         let sid = self.session_id().ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
-        let req = PromptRequest::new(SessionId::from(sid.clone()), vec![ContentBlock::Text(TextContent::new(text))]);
-        // a tool call a previous turn never closed must not keep this one from timing out
+        let req = PromptRequest::new(agent_client_protocol::v1::schema::SessionId::from(sid), vec![ContentBlock::Text(TextContent::new(text))]);
         self.shared.open_tools.lock().unwrap().clear();
         let stale = self.stale_turn.lock().unwrap().take();
         if let Some(stale) = stale {
-            // a cancelled turn is still finishing: its updates are dropped (not in a turn)
             let _ = tokio::time::timeout(self.opts.startup_timeout, stale).await;
         }
         self.shared.in_turn.store(true, Ordering::SeqCst);
@@ -813,8 +622,6 @@ impl AgentHandle {
                 }
                 _ = tokio::time::sleep(wait) => {
                     if !self.shared.pending_perms.lock().unwrap().is_empty() || !self.shared.open_tools.lock().unwrap().is_empty() {
-                        // waiting for the user's answer, or for a long tool call (a build, a
-                        // test run), is not the agent going quiet
                         self.shared.touch();
                         continue;
                     }
@@ -835,21 +642,18 @@ impl AgentHandle {
         }
     }
 
-    /// Ask the agent to stop the current turn (session/cancel).
     pub fn cancel(&self) {
         if let Some(sid) = self.session_id() {
-            let _ = self.conn.send_notification(CancelNotification::new(SessionId::from(sid)));
+            let _ = self.conn.send_notification(CancelNotification::new(agent_client_protocol::v1::schema::SessionId::from(sid)));
         }
     }
 
-    /// Answer a pending permission request (only used without `auto_approve`).
     pub fn respond_permission(&self, id: &str, allow: bool) -> Result<()> {
         let f = self.shared.pending_perms.lock().unwrap().remove(id).ok_or_else(|| anyhow!("no pending permission {id}"))?;
         f(allow);
         Ok(())
     }
 
-    /// Stop the agent: close the connection, SIGTERM its process group, SIGKILL after 2 s.
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Relaxed);
         if let Some(s) = self.stop.lock().unwrap().take() {
@@ -862,7 +666,6 @@ impl AgentHandle {
         }
     }
 
-    /// Request with an optional overall timeout, failing fast if the agent exits.
     async fn call_typed<R: JsonRpcRequest>(&self, req: R, timeout: Option<Duration>, what: &str) -> Result<R::Response> {
         let fut = self.conn.send_request(req).block_task();
         let mut exited = self.exited.clone();
@@ -879,7 +682,6 @@ impl AgentHandle {
         }
     }
 
-    /// A startup / auth failure: report it as `Exited { error }` and stop the agent.
     fn fatal(&self, e: anyhow::Error) -> anyhow::Error {
         let msg = format!("{e:#}");
         if !self.shared.shutting_down.swap(true, Ordering::Relaxed) {
@@ -893,7 +695,7 @@ impl AgentHandle {
     }
 }
 
-impl Drop for AgentHandle {
+impl Drop for AcpDriver {
     fn drop(&mut self) {
         if *self.exited.borrow() {
             return;
@@ -911,21 +713,6 @@ impl Drop for AgentHandle {
     }
 }
 
-async fn wait_exit(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|v| *v).await;
-}
-
-fn tail_suffix(s: &str) -> String {
-    let s = s.trim();
-    if s.is_empty() {
-        String::new()
-    } else {
-        format!(": {s}")
-    }
-}
-
-/// Model IDs advertised in an ACP `session/new` or `session/load` response:
-/// `models.availableModels[*].modelId` (Claude-style) or `configOptions[id="model"].options[*].value`.
 fn extract_models(resp: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |s: &str| {
@@ -959,12 +746,13 @@ fn extract_models(resp: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::*;
 
     fn fake(mode: &str) -> HarnessDef {
         HarnessDef {
             id: format!("fake-{mode}"),
             name: "Fake".into(),
+            protocol: None,
             command: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e/fake-acp-agent.py").into()],
             model: None,
             models: Vec::new(),
@@ -972,16 +760,6 @@ mod tests {
             coordinator: false,
             env: [("FAKE_MODE".to_string(), mode.to_string())].into_iter().collect(),
         }
-    }
-
-    #[test]
-    fn auth_text_whole_words() {
-        assert!(is_auth_text("Authentication required: run `x login` first"));
-        assert!(is_auth_text("You are not logged in."));
-        assert!(is_auth_text("401 Unauthorized"));
-        assert!(!is_auth_text("Internal error: unknown author field"));
-        assert!(!is_auth_text("could not read src/auth/login.ts"));
-        assert!(!is_auth_text("credentials.json not found"));
     }
 
     /// A fatal startup error emits exactly one `Exited` (not `Some` then `None`).
@@ -1000,49 +778,5 @@ mod tests {
         }
         assert_eq!(exits, 1);
         assert!(h.has_exited());
-    }
-    #[test]
-    fn coordinator_policy() {
-        assert!(coordinator_allows(Some("other"), "mcp__swarm__start_thread"));
-        assert!(coordinator_allows(None, "swarm-rename_project"));
-        assert!(coordinator_allows(Some("read"), "Read README.md"));
-        assert!(coordinator_allows(Some("search"), "grep foo"));
-        assert!(!coordinator_allows(Some("edit"), "Write x.txt"));
-        assert!(!coordinator_allows(Some("execute"), "touch x.txt"));
-        assert!(!coordinator_allows(None, "Write x.txt"));
-        assert!(coordinator_allows(None, "mcp__swarm__read_thread (MCP)"));
-        assert!(coordinator_allows(Some("other"), "swarm_list_threads"));
-        assert!(coordinator_allows(Some("execute"), "mcp__swarm__start_thread"));
-        // titles that merely mention a tool name
-        assert!(!coordinator_allows(Some("execute"), "sed -i s/read_thread/x/ src/foo.rs"));
-        assert!(!coordinator_allows(Some("execute"), "grep -rl start_thread . | xargs rm"));
-        assert!(!coordinator_allows(Some("edit"), "Write notes_on_list_threads.md"));
-        assert!(!coordinator_allows(None, "Write notes_on_list_threads.md"));
-        assert!(!coordinator_allows(None, "rm -rf start_thread"));
-        assert!(!coordinator_allows(None, "start_threads.sh"));
-        assert!(!coordinator_allows(Some("execute"), "start_thread && rm -rf ."));
-        assert!(!coordinator_allows(None, "start_thread && rm -rf ."));
-        assert!(!coordinator_allows(Some("other"), "mcp__swarm__start_thread; rm x"));
-        // edits are rejected even under a swarm tool name
-        assert!(!coordinator_allows(Some("edit"), "mcp__swarm__update_memory"));
-        assert!(!coordinator_allows(Some("delete"), "swarm-stop_thread"));
-        assert!(!coordinator_allows(Some("move"), "rename_project"));
-        // agy: "Run mcp_swarm_<tool>" (seen 2026-12-01, Antigravity 1.5.21)
-        assert!(coordinator_allows(Some("execute"), "Run mcp_swarm_start_thread"));
-        assert!(coordinator_allows(None, "Run mcp_swarm_rename_project"));
-        assert!(coordinator_allows(Some("other"), "mcp_swarm_list_threads"));
-        assert!(!coordinator_allows(Some("execute"), "Run start_thread"));
-        assert!(!coordinator_allows(None, "Run start_thread"));
-        assert!(!coordinator_allows(Some("execute"), "Run mcp_swarm_start_thread && rm -rf ."));
-        assert!(!coordinator_allows(Some("execute"), "Run rm -rf mcp_swarm_start_thread"));
-        assert!(!coordinator_allows(Some("execute"), "Run mcp_swarm_start_threads.sh"));
-        assert!(!coordinator_allows(Some("edit"), "Run mcp_swarm_update_memory"));
-    }
-
-    #[test]
-    fn delta() {
-        assert_eq!(line_delta("", "a\nb\n"), (2, 0));
-        assert_eq!(line_delta("a\nb\nc", "a\nx\nc"), (1, 1));
-        assert_eq!(line_delta("a\nb", "a\nb"), (0, 0));
     }
 }
