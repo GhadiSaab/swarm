@@ -67,10 +67,6 @@ impl ModsModal {
         self.hits.clear();
     }
 
-    pub fn scope_project(&self) -> Option<i64> {
-        self.scope_project
-    }
-
     pub fn set_state(&mut self, st: ModsState) {
         self.mods = st.mods;
         self.project_override = st.project_override;

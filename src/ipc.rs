@@ -169,6 +169,8 @@ pub enum Request {
     },
     /// Ask a thread to distill a crisp handoff summary, then reset its session cleanly → `Response::Note`.
     HandoffThread { thread: i64 },
+    /// Trigger background live model discovery for `harness` (broadcasts `Event::ModelsDiscovered`) → `Response::Ok`.
+    DiscoverModels { harness: String },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.

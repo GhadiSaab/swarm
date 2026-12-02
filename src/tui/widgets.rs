@@ -1278,18 +1278,21 @@ pub enum ModelMenuAction {
     Picked(Option<String>),
 }
 
-/// Reusable dropdown menu for picking a harness model (default, known/discovered list,
+/// Reusable scrollable dropdown menu for picking a harness model (default, known/discovered list,
 /// or typing any custom model ID inline).
 #[derive(Default)]
 pub struct ModelMenu {
     pub open: bool,
     selected: usize,
+    /// First visible choice index (0-based into `choices`) when the list scrolls.
+    scroll: usize,
     pub custom: TextInput,
 }
 
 impl ModelMenu {
     pub fn open(&mut self, current: Option<&str>, choices: &[String]) {
         self.open = true;
+        self.scroll = 0;
         self.custom.clear();
         self.selected = match current {
             None => 0,
@@ -1316,6 +1319,20 @@ impl ModelMenu {
         self.custom.insert_str(s);
     }
 
+    pub fn wheel(&mut self, up: bool, choices: &[String]) {
+        if choices.is_empty() {
+            return;
+        }
+        let max_sel = choices.len();
+        if up {
+            self.selected = self.selected.saturating_sub(2);
+            self.scroll = self.scroll.saturating_sub(2);
+        } else {
+            self.selected = (self.selected + 2).min(max_sel);
+            self.scroll = (self.scroll + 2).min(choices.len().saturating_sub(1));
+        }
+    }
+
     pub fn on_key(&mut self, k: ratatui::crossterm::event::KeyEvent, choices: &[String]) -> ModelMenuAction {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         let custom_idx = choices.len() + 1;
@@ -1330,6 +1347,12 @@ impl ModelMenu {
             }
             KeyCode::Down => {
                 self.selected = if self.selected >= custom_idx { 0 } else { self.selected + 1 };
+            }
+            KeyCode::PageUp => {
+                self.selected = self.selected.saturating_sub(6);
+            }
+            KeyCode::PageDown => {
+                self.selected = (self.selected + 6).min(custom_idx);
             }
             KeyCode::Enter => {
                 let picked = if self.selected == 0 {
@@ -1365,7 +1388,7 @@ impl ModelMenu {
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &self,
+        &mut self,
         buf: &mut Buffer,
         area: Rect,
         anchor_x: u16,
@@ -1386,28 +1409,75 @@ impl ModelMenu {
         let footer_w = footer.map(width).unwrap_or(0);
         let inner_w = width(&def_label)
             .max(max_choice)
-            .max(width(title) + 2)
+            .max(width(title) + 12)
             .max(footer_w)
-            .max(24)
+            .max(26)
             + 6;
         let w = (inner_w + 2).min(area.width.saturating_sub(2));
         // rows: default + choices + custom input + optional footer + 2 borders
         let extra_footer = u16::from(footer.is_some());
-        let h = (choices.len() as u16 + 2 + extra_footer + 2).min(area.height.saturating_sub(anchor_y + 1));
+        let wanted_h = choices.len() as u16 + 2 + extra_footer + 2;
+        let below = area.bottom().saturating_sub(anchor_y + 1);
+        let max_total = area.height.saturating_sub(2);
+        let (y0, h) = if wanted_h <= below || below >= max_total / 2 {
+            (anchor_y, wanted_h.min(below.max(6)))
+        } else {
+            // Anchor near the bottom (e.g. Home screen): expand upward to show as many models as possible.
+            let h = wanted_h.min(max_total.max(6));
+            let y0 = area.bottom().saturating_sub(h + 1).max(area.y + 1);
+            (y0, h)
+        };
         let x = anchor_x.min(area.right().saturating_sub(w + 1));
-        let r = Rect::new(x, anchor_y, w, h);
+        let r = Rect::new(x, y0, w, h);
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::BORDER))
-            .title(ratatui::text::Span::styled(format!(" {title} "), theme::bold(theme::FG)))
-            .render(r, buf);
 
         let mut hits = Vec::new();
         let inner_x = r.x + 2;
         let inner_r = r.right().saturating_sub(1);
         let max_y = r.bottom().saturating_sub(1 + extra_footer);
+        // Reserve 1 row for `default` and 1 row for `custom model…`
+        let inner_rows = max_y.saturating_sub(r.y + 1) as usize;
+        let visible_choices = inner_rows.saturating_sub(2);
+
+        // Keep selected choice inside the visible scroll window.
+        if visible_choices > 0 && choices.len() > visible_choices {
+            if self.selected >= 1 && self.selected <= choices.len() {
+                let ci = self.selected - 1;
+                if ci < self.scroll {
+                    self.scroll = ci;
+                } else if ci >= self.scroll + visible_choices {
+                    self.scroll = ci + 1 - visible_choices;
+                }
+            } else if self.selected == 0 {
+                self.scroll = 0;
+            }
+            self.scroll = self.scroll.min(choices.len() - visible_choices);
+        } else {
+            self.scroll = 0;
+        }
+
+        let above_n = self.scroll;
+        let below_n = choices.len().saturating_sub(self.scroll + visible_choices);
+        let title_str = if above_n > 0 || below_n > 0 {
+            format!(" {title} ({}/{}) ", (self.selected.min(choices.len())), choices.len())
+        } else {
+            format!(" {title} ")
+        };
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::BORDER))
+            .title(ratatui::text::Span::styled(title_str, theme::bold(theme::FG)));
+        if below_n > 0 {
+            block = block.title_bottom(
+                ratatui::text::Span::styled(format!(" ↓ {below_n} more "), theme::faint()),
+            );
+        } else if above_n > 0 {
+            block = block.title_bottom(
+                ratatui::text::Span::styled(format!(" ↑ {above_n} above "), theme::faint()),
+            );
+        }
+        block.render(r, buf);
 
         // row 0: default
         let mut y = r.y + 1;
@@ -1426,10 +1496,10 @@ impl ModelMenu {
             y += 1;
         }
 
-        // rows 1..=choices.len()
-        for (i, m) in choices.iter().enumerate() {
+        // scrollable slice of choices
+        for (i, m) in choices.iter().enumerate().skip(self.scroll).take(visible_choices) {
             if y + 1 >= max_y {
-                break; // keep last row for custom input
+                break;
             }
             let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
             if self.selected == i + 1 {
@@ -1548,6 +1618,57 @@ mod tests {
         assert_eq!(st, crate::tui::theme::fg(crate::tui::theme::GOLD));
         let (_, st_hi) = super::token_badge(6_000_000, 1.5).unwrap();
         assert_eq!(st_hi, crate::tui::theme::fg(crate::tui::theme::PINK));
+    }
+
+    #[test]
+    fn model_menu_scrolls_large_lists() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        let choices: Vec<String> = (1..=16).map(|i| format!("model-{i:02}")).collect();
+        let mut menu = super::ModelMenu::default();
+        menu.open(None, &choices);
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+
+        // Initial draw: shows first slice and a "↓ N more" indicator
+        let (_, hits) = menu.draw(&mut buf, area, 2, 1, "copilot", Some("auto"), None, &choices, None);
+        assert!(hits.iter().any(|(_, h)| matches!(h, super::ModelHit::Pick(Some(m)) if m == "model-01")));
+        assert!(!hits.iter().any(|(_, h)| matches!(h, super::ModelHit::Pick(Some(m)) if m == "model-16")));
+        let rendered: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("↓ "), "expected scroll-down hint:\n{rendered}");
+
+        // PageDown / Down to reach model-16
+        for _ in 0..3 {
+            menu.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), &choices);
+        }
+        // Now selected is at or past model-16 (possibly custom row 17); step up to 16 if needed
+        while menu.selected > 16 {
+            menu.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &choices);
+        }
+        assert_eq!(menu.selected, 16);
+        let mut buf2 = Buffer::empty(area);
+        let (_, hits2) = menu.draw(&mut buf2, area, 2, 1, "copilot", Some("auto"), None, &choices, None);
+        assert!(hits2.iter().any(|(_, h)| matches!(h, super::ModelHit::Pick(Some(m)) if m == "model-16")));
+        let rendered2: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf2[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered2.contains("↑ "), "expected scroll-up hint:\n{rendered2}");
+
+        // Mouse wheel up scrolls back toward top
+        menu.wheel(true, &choices);
+        assert!(menu.selected < 16);
+
+        // Smart upward anchoring near bottom of screen shows many rows instead of clipping to 3
+        let tall = Rect::new(0, 0, 60, 24);
+        let mut buf3 = Buffer::empty(tall);
+        let (rect3, hits3) = menu.draw(&mut buf3, tall, 2, 20, "copilot", Some("auto"), None, &choices, None);
+        assert!(rect3.y < 10, "expected menu to expand upward, got rect={rect3:?}");
+        assert!(hits3.len() >= 16, "expected almost all choices visible when expanding upward, got {}", hits3.len());
     }
 
     #[test]

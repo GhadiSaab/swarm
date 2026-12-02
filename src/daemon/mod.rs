@@ -720,6 +720,26 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::handoff(&st, thread).map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
+            Request::DiscoverModels { harness } => {
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    let def = { st2.cfg().harness(&harness).cloned() };
+                    let Some(def) = def else { return };
+                    let family = def.family_id().to_string();
+                    // Skip if already live-discovered this daemon run.
+                    if st2.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&family) {
+                        return;
+                    }
+                    let opts = AgentOptions::from_settings(&st2.cfg().acp, Permissions::Coordinator).read_only();
+                    let dir = std::env::temp_dir();
+                    if let Ok((agent, _)) = crate::agent::AgentHandle::open(&def, &dir, vec![], opts, None).await {
+                        let found = agent.discovered_models();
+                        agent.shutdown().await;
+                        st2.record_models(&def.id, found);
+                    }
+                });
+                send(&mut w, &reply(Ok(Response::Ok))).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection

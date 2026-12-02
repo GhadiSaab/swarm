@@ -94,6 +94,11 @@ impl Home {
         }
     }
 
+    /// Harness id whose model menu is currently open (for live model discovery).
+    pub fn open_model_harness(&self) -> Option<String> {
+        (self.model_menu.open && !self.coordinator.is_empty()).then(|| self.coordinator.clone())
+    }
+
     pub fn set_home_info(&mut self, info: HomeInfo) {
         self.coordinators = info.coordinators;
         if self.coordinator.is_empty() || !self.coordinators.iter().any(|c| c.id == self.coordinator) {
@@ -348,6 +353,14 @@ impl Home {
                     self.focus = Focus::Prompt;
                 }
             }
+            MouseEventKind::ScrollDown if self.model_menu.open => {
+                let models = self.current_models();
+                self.model_menu.wheel(false, &models);
+            }
+            MouseEventKind::ScrollUp if self.model_menu.open => {
+                let models = self.current_models();
+                self.model_menu.wheel(true, &models);
+            }
             MouseEventKind::ScrollDown if !projects.is_empty() => {
                 if self.focus == Focus::Prompt {
                     self.focus = Focus::List;
@@ -555,7 +568,7 @@ impl Home {
         }
         if self.model_menu.open {
             let models = self.current_models();
-            let def = self.current_choice().and_then(|c| c.model.as_deref());
+            let def = self.current_choice().and_then(|c| c.model.clone());
             let (_, mhits) = self.model_menu.draw(
                 buf,
                 area,
@@ -563,7 +576,7 @@ impl Home {
                 2,
                 "model",
                 self.model.as_deref(),
-                def,
+                def.as_deref(),
                 &models,
                 None,
             );

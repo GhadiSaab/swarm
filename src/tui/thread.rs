@@ -79,6 +79,28 @@ impl ThreadScreen {
         self.thread.as_ref().is_some_and(|t| t.status != ThreadStatus::Done)
     }
 
+    pub fn open_model_harness(&self) -> Option<String> {
+        self.model_menu.open.then(|| self.thread.as_ref().map(|t| t.harness.clone())).flatten()
+    }
+
+    /// Raw text of the most recent thread reply (for Ctrl+Y copy).
+    pub fn last_reply(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Thread)
+            .map(|m| m.body.clone())
+    }
+
+    /// Clean plain-text transcript of this thread.
+    pub fn full_transcript(&self) -> String {
+        self.messages
+            .iter()
+            .map(|m| format!("[{}]\n{}", m.role.as_str(), m.body.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     pub fn loaded(&mut self, v: ThreadView) {
         let streamed = std::mem::replace(&mut self.messages, v.messages);
         for m in streamed {
@@ -205,6 +227,14 @@ impl ThreadScreen {
                     }
                     None => {}
                 }
+            }
+            MouseEventKind::ScrollUp if self.model_menu.open => {
+                let models = self.models.clone();
+                self.model_menu.wheel(true, &models);
+            }
+            MouseEventKind::ScrollDown if self.model_menu.open => {
+                let models = self.models.clone();
+                self.model_menu.wheel(false, &models);
             }
             MouseEventKind::ScrollUp => self.log.wheel(true),
             MouseEventKind::ScrollDown => self.log.wheel(false),

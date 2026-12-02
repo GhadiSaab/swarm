@@ -1,6 +1,7 @@
 //! The TUI: terminal setup, event loop, screen stack, mouse hit-testing.
 //! Talks to the daemon only over its socket (started on demand).
 mod accounts_modal;
+mod clipboard;
 mod home;
 mod mods_modal;
 mod palette;
@@ -96,6 +97,16 @@ struct App {
     base_harnesses: Vec<ipc::HarnessChoice>,
     /// Account id queued for interactive terminal-handoff vendor login on the main loop
     pending_login: Option<String>,
+    /// Last rendered buffer snapshot (used for pane-aware click-and-drag text copy)
+    last_buf: Option<ratatui::buffer::Buffer>,
+    /// Active mouse drag text selection
+    selection: Option<clipboard::Selection>,
+    /// Whether terminal mouse capture is currently enabled (toggleable via Ctrl+K)
+    mouse_capture: bool,
+    /// Brief floating status toast (e.g. "Copied 142 chars")
+    toast: Option<(String, Instant)>,
+    /// Harnesses for which we already triggered background live model discovery this session
+    probed_models: std::collections::HashSet<String>,
     quit: bool,
 }
 
@@ -165,6 +176,11 @@ impl App {
             mods: mods_modal::ModsModal::default(),
             base_harnesses: Vec::new(),
             pending_login: None,
+            last_buf: None,
+            selection: None,
+            mouse_capture: true,
+            toast: None,
+            probed_models: std::collections::HashSet::new(),
             quit: false,
         }
     }
@@ -240,6 +256,10 @@ impl App {
                 dirty = true;
             }
             let tick = self.tick();
+            if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(2)) {
+                self.toast = None;
+                dirty = true;
+            }
             if dirty || (self.animating() && tick != drawn_tick) {
                 term.draw(|f| self.draw(f, tick))?;
                 drawn_tick = tick;
@@ -257,6 +277,7 @@ impl App {
                 // handle everything queued before the next draw
                 loop {
                     self.on_event(event::read()?);
+                    self.check_model_discovery();
                     if self.quit || !event::poll(Duration::ZERO)? {
                         break;
                     }
@@ -946,6 +967,30 @@ impl App {
             category: "Tokens",
             action: A::DisableTokenSaver,
         });
+        if matches!(self.screen(), Screen::Project(_) | Screen::Thread(_)) {
+            items.push(PaletteItem {
+                label: "Copy last reply".into(),
+                detail: "Ctrl+Y".into(),
+                category: "Copy",
+                action: A::CopyLastReply,
+            });
+            items.push(PaletteItem {
+                label: "Copy full transcript".into(),
+                detail: "Copy entire chat to clipboard".into(),
+                category: "Copy",
+                action: A::CopyTranscript,
+            });
+        }
+        items.push(PaletteItem {
+            label: if self.mouse_capture {
+                "Disable mouse capture (terminal select)".into()
+            } else {
+                "Enable mouse capture (clicks & drag-copy)".into()
+            },
+            detail: "Or drag directly with mouse to copy".into(),
+            category: "Copy",
+            action: A::ToggleMouseCapture,
+        });
         items.push(PaletteItem {
             label: "Manage accounts".into(),
             detail: "Isolated logins & quota fallback".into(),
@@ -1070,6 +1115,9 @@ impl App {
                     });
                 }
             }
+            A::CopyLastReply => self.copy_last_reply(),
+            A::CopyTranscript => self.copy_transcript(),
+            A::ToggleMouseCapture => self.toggle_mouse_capture(),
             A::BackToProject => self.back(),
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);
@@ -1096,6 +1144,10 @@ impl App {
                 }
                 if k.code == KeyCode::Char('k') && k.modifiers.contains(KeyModifiers::CONTROL) {
                     self.open_palette();
+                    return;
+                }
+                if k.code == KeyCode::Char('y') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.copy_last_reply();
                     return;
                 }
                 if self.palette.open {
@@ -1139,6 +1191,38 @@ impl App {
                 }
             }
             Event::Mouse(m) => {
+                use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+                match m.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        self.selection = Some(clipboard::Selection {
+                            anchor: (m.column, m.row),
+                            head: (m.column, m.row),
+                            dragging: true,
+                        });
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(sel) = self.selection.as_mut().filter(|s| s.dragging) {
+                            sel.head = (m.column, m.row);
+                        }
+                        return;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(sel) = self.selection.take() {
+                            if sel.is_dragged() {
+                                if let Some(buf) = &self.last_buf {
+                                    let text = clipboard::extract_selection(buf, sel);
+                                    if !text.is_empty() {
+                                        if let Ok(n) = clipboard::copy(&text) {
+                                            self.show_toast(format!("Copied {n} chars"));
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if self.palette.open {
                     if let palette::PaletteEvent::Run(act) = self.palette.on_mouse(m) {
                         self.run_palette_action(act);
@@ -1307,6 +1391,92 @@ impl App {
         if self.palette.open {
             let area = f.area();
             self.palette.draw(f.buffer_mut(), area);
+        }
+        // Snapshot the clean buffer before overlaying drag-selection highlight & toast.
+        self.last_buf = Some(f.buffer_mut().clone());
+        if let Some(sel) = self.selection.filter(|s| s.is_dragged()) {
+            clipboard::highlight_selection(f.buffer_mut(), sel);
+        }
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(2) {
+                let area = f.area();
+                let label = format!(" ✓ {msg} ");
+                let w = widgets::width(&label);
+                if area.width > w + 4 && area.height > 3 {
+                    let x = area.right().saturating_sub(w + 2);
+                    let y = area.bottom().saturating_sub(2);
+                    let st = ratatui::style::Style::new()
+                        .fg(theme::GREEN)
+                        .bg(theme::SELECT_BG)
+                        .add_modifier(ratatui::style::Modifier::BOLD);
+                    widgets::put(f.buffer_mut(), x, y, area.right(), &vec![(label.as_str(), st)]);
+                }
+            }
+        }
+    }
+
+    fn show_toast(&mut self, msg: String) {
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    fn copy_last_reply(&mut self) {
+        let text = match self.screen() {
+            Screen::Project(_) => self.project.as_ref().and_then(|p| p.last_reply()),
+            Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.last_reply()),
+            Screen::Home => None,
+        };
+        match text {
+            Some(t) if !t.trim().is_empty() => match clipboard::copy(&t) {
+                Ok(n) => self.show_toast(format!("Copied last reply ({n} chars)")),
+                Err(e) => self.show_toast(format!("Copy failed: {e}")),
+            },
+            _ => self.show_toast("Nothing to copy yet".into()),
+        }
+    }
+
+    fn copy_transcript(&mut self) {
+        let text = match self.screen() {
+            Screen::Project(_) => self.project.as_ref().map(|p| p.full_transcript()),
+            Screen::Thread(_) => self.thread.as_ref().map(|t| t.full_transcript()),
+            Screen::Home => None,
+        };
+        match text {
+            Some(t) if !t.trim().is_empty() => match clipboard::copy(&t) {
+                Ok(n) => self.show_toast(format!("Copied transcript ({n} chars)")),
+                Err(e) => self.show_toast(format!("Copy failed: {e}")),
+            },
+            _ => self.show_toast("Nothing to copy yet".into()),
+        }
+    }
+
+    fn toggle_mouse_capture(&mut self) {
+        self.mouse_capture = !self.mouse_capture;
+        if self.mouse_capture {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            self.show_toast("Mouse capture ON (drag to copy)".into());
+        } else {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            self.show_toast("Mouse capture OFF (terminal native select)".into());
+        }
+    }
+
+    /// If a model menu is currently open for a harness we haven't live-probed yet,
+    /// ask the daemon to discover all live models in the background (`Event::ModelsDiscovered`).
+    fn check_model_discovery(&mut self) {
+        let open_h = match self.screen() {
+            Screen::Home => self.home.open_model_harness(),
+            Screen::Project(_) => self.project.as_ref().and_then(|p| p.open_model_harness()),
+            Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.open_model_harness()),
+        };
+        if let Some(hid) = open_h {
+            if self.probed_models.insert(hid.clone()) {
+                std::thread::spawn(move || {
+                    let _ = ipc::call_with_timeout(
+                        &Request::DiscoverModels { harness: hid },
+                        Duration::from_secs(30),
+                    );
+                });
+            }
         }
     }
 }

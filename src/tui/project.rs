@@ -169,6 +169,28 @@ impl ProjectScreen {
     }
 
     /// The snapshot from `OpenProject`, merged with anything streamed meanwhile.
+    pub fn open_model_harness(&self) -> Option<String> {
+        self.model_menu.open.then(|| self.coordinator.clone())
+    }
+
+    /// Raw text of the most recent coordinator or thread message (for Ctrl+Y copy).
+    pub fn last_reply(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, Role::Coordinator | Role::Thread))
+            .map(|m| m.body.clone())
+    }
+
+    /// Clean plain-text transcript of the project chat.
+    pub fn full_transcript(&self) -> String {
+        self.messages
+            .iter()
+            .map(|m| format!("[{}]\n{}", m.role.as_str(), m.body.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     pub fn loaded(&mut self, v: ProjectView) {
         let streamed = std::mem::replace(&mut self.messages, v.messages);
         for m in streamed {
@@ -635,6 +657,11 @@ impl ProjectScreen {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = m.kind == MouseEventKind::ScrollUp;
+                if self.model_menu.open {
+                    let models = self.coordinator_models();
+                    self.model_menu.wheel(up, &models);
+                    return Action::None;
+                }
                 // the wheel over the cards scrolls the cards
                 if self.hits.iter().any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread | Hit::Tab(_)) && r.contains(pos)) {
                     self.card_top = if up { self.card_top.saturating_sub(1) } else { self.card_top + 1 };
@@ -893,7 +920,7 @@ impl ProjectScreen {
         }
         if self.model_menu.open {
             let models = self.coordinator_models();
-            let def = self.coordinator_choice().and_then(|c| c.model.as_deref());
+            let def = self.coordinator_choice().and_then(|c| c.model.clone());
             let (_, mhits) = self.model_menu.draw(
                 buf,
                 area,
@@ -901,7 +928,7 @@ impl ProjectScreen {
                 2,
                 "model",
                 self.coordinator_model.as_deref(),
-                def,
+                def.as_deref(),
                 &models,
                 None,
             );
