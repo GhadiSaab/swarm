@@ -10,7 +10,7 @@ keywords = ["ai", "agents", "tui", "acp", "ratatui"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace]
-exclude = ["spikes/acp-probe"]
+exclude = ["spikes/acp-probe", "spikes/native-rpc-probe"]
 
 [dependencies]
 agent-client-protocol = "5.6"
