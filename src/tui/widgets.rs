@@ -1160,7 +1160,6 @@ pub fn card_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, bg: rata
     md_lines(out, text, w, Some(bar), Some(bg), style);
 }
 
-#[cfg(test)]
 pub fn barred_md(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, style: Style) {
     md_lines(out, text, w, Some(bar), None, style);
 }

@@ -22,6 +22,8 @@ pub enum PaletteAction {
     ManageRemotes,
     AddRemote,
     ManageMods,
+    ShareProject,
+    JoinProject,
     EnableTokenSaver,
     EnableTokenSaverCodeMcps,
     DisableTokenSaver,

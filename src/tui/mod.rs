@@ -5,8 +5,10 @@ mod clipboard;
 mod home;
 mod mods_modal;
 mod palette;
+mod peer_thread;
 mod project;
 mod remotes_modal;
+mod share_modal;
 pub mod theme;
 mod thread;
 mod widgets;
@@ -28,6 +30,7 @@ pub enum Screen {
     Home,
     Project(i64),
     Thread(i64),
+    PeerThread(i64),
 }
 
 /// Side effect to apply on `ProjectScreen` when a project request succeeds.
@@ -62,6 +65,10 @@ enum Msg {
     RemoteRemoved(Result<String, String>),
     /// Token-saver mods replies
     ModsLoaded(Result<ipc::ModsState, String>),
+    /// Project sharing replies
+    ShareLoaded(Result<crate::share::ShareStatus, String>, Option<String>),
+    JoinedProject(Result<(i64, crate::share::ShareStatus), String>),
+    PeerThreadOpened(i64, Result<ipc::PeerThreadView, String>),
     /// Thread handoff reply
     ThreadNote(i64, Result<String, String>),
     /// Background toast notification (e.g. worktree GC result)
@@ -87,6 +94,8 @@ struct App {
     project: Option<project::ProjectScreen>,
     /// the open thread screen (on top of `project`)
     thread: Option<thread::ThreadScreen>,
+    /// the open read-only teammate thread screen (on top of `project`)
+    peer_thread: Option<peer_thread::PeerThreadScreen>,
     /// Spotlight-style command palette (`Ctrl+K`)
     palette: palette::CommandPalette,
     /// Multi-account management modal (`Ctrl+K` → Manage accounts)
@@ -95,6 +104,8 @@ struct App {
     remotes: remotes_modal::RemotesModal,
     /// Opt-in token-saver mods modal (`Ctrl+K` → Token-saver mods)
     mods: mods_modal::ModsModal,
+    /// E2EE project sharing & join modal (`Ctrl+K` → Share project / Join shared project)
+    share_modal: share_modal::ShareModal,
     /// Base harnesses from `HomeInfo` (for "Add account" / "Add remote")
     base_harnesses: Vec<ipc::HarnessChoice>,
     /// Account id queued for interactive terminal-handoff vendor login on the main loop
@@ -172,10 +183,12 @@ impl App {
             last_refresh: None,
             project: None,
             thread: None,
+            peer_thread: None,
             palette: palette::CommandPalette::default(),
             accounts: accounts_modal::AccountsModal::default(),
             remotes: remotes_modal::RemotesModal::default(),
             mods: mods_modal::ModsModal::default(),
+            share_modal: share_modal::ShareModal::default(),
             base_harnesses: Vec::new(),
             pending_login: None,
             last_buf: None,
@@ -243,6 +256,11 @@ impl App {
             Screen::Home => true,
             Screen::Project(_) => self.project.as_ref().is_some_and(|p| p.animating()),
             Screen::Thread(_) => self.thread.as_ref().is_some_and(|t| t.animating()),
+            Screen::PeerThread(_) => self
+                .peer_thread
+                .as_ref()
+                .and_then(|pt| pt.thread.as_ref())
+                .is_some_and(|t| t.online && t.status == crate::store::ThreadStatus::Working),
         }
     }
 
@@ -392,6 +410,9 @@ impl App {
                 if let Some(id) = self.thread.as_ref().map(|t| t.id) {
                     self.fetch_thread(id);
                 }
+                if let Some(id) = self.peer_thread.as_ref().map(|pt| pt.id) {
+                    self.fetch_peer_thread(id);
+                }
             }
             Msg::Opened(id, r) => {
                 if let Some(p) = self.project.as_mut().filter(|p| p.id == id) {
@@ -517,6 +538,43 @@ impl App {
                 Ok(st) => self.mods.set_state(st),
                 Err(e) => self.mods.set_notice(format!("couldn't load mods: {e}"), true),
             },
+            Msg::ShareLoaded(r, ok_msg) => match r {
+                Ok(st) => {
+                    if let Some(p) = self.project.as_mut() {
+                        p.share = st.clone();
+                    }
+                    self.share_modal.set_status(st);
+                    if let Some(msg) = ok_msg {
+                        self.share_modal.set_notice(msg, false);
+                    }
+                }
+                Err(e) => self.share_modal.set_notice(e, true),
+            },
+            Msg::JoinedProject(r) => match r {
+                Ok((pid, st)) => {
+                    self.share_modal.set_status(st);
+                    self.share_modal.close();
+                    self.show_toast("Joined shared project".into());
+                    self.refresh();
+                    if self.project.as_ref().map(|p| p.id) == Some(pid) {
+                        self.fetch_project(pid);
+                    } else {
+                        self.thread = None;
+                        self.peer_thread = None;
+                        self.stack.truncate(1);
+                        self.open(pid);
+                    }
+                }
+                Err(e) => self.share_modal.set_notice(e, true),
+            },
+            Msg::PeerThreadOpened(id, r) => {
+                if let Some(pt) = self.peer_thread.as_mut().filter(|pt| pt.id == id) {
+                    match r {
+                        Ok(v) => pt.load(v),
+                        Err(e) => self.show_toast(format!("couldn't open teammate thread: {e}")),
+                    }
+                }
+            }
             Msg::ThreadNote(id, r) => {
                 if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
                     match r {
@@ -547,8 +605,16 @@ impl App {
                         self.fetch_remotes();
                     }
                 }
+                if let ipc::Event::ShareChanged { project, status } = &ev {
+                    if self.share_modal.open && self.project.as_ref().map(|p| p.id) == Some(*project) {
+                        self.share_modal.set_status(status.clone());
+                    }
+                }
                 if let Some(t) = self.thread.as_mut() {
                     t.on_event(ev.clone());
+                }
+                if let Some(pt) = self.peer_thread.as_mut() {
+                    pt.on_event(ev.clone());
                 }
                 if let Some(p) = self.project.as_mut() {
                     p.on_event(ev);
@@ -599,6 +665,145 @@ impl App {
         });
     }
 
+    fn open_peer_thread(&mut self, id: i64) {
+        self.peer_thread = Some(peer_thread::PeerThreadScreen::new(id));
+        self.stack.push(Screen::PeerThread(id));
+        self.fetch_peer_thread(id);
+    }
+
+    fn fetch_peer_thread(&self, id: i64) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::OpenPeerThread { id }) {
+                Ok(Response::PeerThreadView(v)) => Ok(v),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::PeerThreadOpened(id, r));
+        });
+    }
+
+    fn fetch_share_status(&self, project: i64) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::ShareStatus { project }) {
+                Ok(Response::Share(st)) => Ok(st),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::ShareLoaded(r, None));
+        });
+    }
+
+    fn open_share_modal(&mut self) {
+        if let Some(p) = &self.project {
+            let pid = p.id;
+            self.share_modal.open_share((pid, p.name().to_string()), p.share.clone());
+            self.fetch_share_status(pid);
+        } else {
+            self.share_modal.open_join(None);
+        }
+    }
+
+    fn share_act(&mut self, a: share_modal::ShareAction) {
+        use share_modal::ShareAction as A;
+        match a {
+            A::None | A::Close => {}
+            A::Start { project, mode, endpoint, handle, share_activity } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ShareProject {
+                        project,
+                        mode,
+                        endpoint,
+                        handle,
+                        share_activity,
+                    }) {
+                        Ok(Response::Share(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::ShareLoaded(r, Some("Sharing live — press c to copy invite link".into())));
+                });
+            }
+            A::SetActivity { project, share_activity } => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ShareSetActivity { project, share_activity }) {
+                        Ok(Response::Share(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let msg = if share_activity {
+                        "Live tool activity sharing ON"
+                    } else {
+                        "Switched to reports & changed files only"
+                    };
+                    let _ = tx.send(Msg::ShareLoaded(r, Some(msg.into())));
+                });
+            }
+            A::CopyInvite(link) => {
+                if link.trim().is_empty() {
+                    self.share_modal.set_notice("No invite link available.".into(), true);
+                } else {
+                    match clipboard::copy(&link) {
+                        Ok(_) => {
+                            self.share_modal.set_notice("Invite link copied to clipboard!".into(), false);
+                            self.show_toast("Copied invite link".into());
+                        }
+                        Err(e) => self.share_modal.set_notice(format!("Copy failed: {e}"), true),
+                    }
+                }
+            }
+            A::Revoke(project) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ShareRevoke { project }) {
+                        Ok(Response::Share(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::ShareLoaded(r, Some("256-bit key rotated — old invite revoked".into())));
+                });
+            }
+            A::Stop(project) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::ShareStop { project }) {
+                        Ok(Response::Share(st)) => Ok(st),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::ShareLoaded(r, Some("Sharing stopped".into())));
+                });
+            }
+            A::Join { invite, handle, project } => {
+                let tx = self.tx.clone();
+                let folder = self.cwd.clone();
+                std::thread::spawn(move || {
+                    let r = match ipc::call(&Request::JoinProject {
+                        invite,
+                        handle,
+                        folder,
+                        project,
+                    }) {
+                        Ok(Response::Joined { project_id, status }) => Ok((project_id, status)),
+                        Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    let _ = tx.send(Msg::JoinedProject(r));
+                });
+            }
+        }
+    }
+
+    fn peer_thread_act(&mut self, a: peer_thread::PeerThreadAction) {
+        match a {
+            peer_thread::PeerThreadAction::None => {}
+            peer_thread::PeerThreadAction::Back => self.back(),
+        }
+    }
+
     fn back(&mut self) {
         if self.stack.len() > 1 {
             let left = self.stack.pop();
@@ -607,6 +812,9 @@ impl App {
                 if let Some(p) = self.project.as_mut() {
                     p.select_thread(id);
                 }
+            }
+            if let Some(Screen::PeerThread(_)) = left {
+                self.peer_thread = None;
             }
             if let (Some(Screen::Project(id)), Screen::Home) = (left, self.screen()) {
                 self.home.highlight(id, &self.projects);
@@ -868,6 +1076,12 @@ impl App {
             Screen::Project(_) => {
                 if let Some(p) = &self.project {
                     items.push(PaletteItem {
+                        label: if p.share.active { "Share settings / invite…".into() } else { "Share project…".into() },
+                        detail: "E2EE live sync (Direct laptop or Relay)".into(),
+                        category: "Share",
+                        action: A::ShareProject,
+                    });
+                    items.push(PaletteItem {
                         label: "New thread".into(),
                         detail: "Start a background AI thread".into(),
                         category: "Action",
@@ -939,6 +1153,20 @@ impl App {
                     action: A::BackToProjects,
                 });
             }
+            Screen::PeerThread(_) => {
+                items.push(PaletteItem {
+                    label: "Back to project".into(),
+                    detail: "Esc".into(),
+                    category: "Navigate",
+                    action: A::BackToProject,
+                });
+                items.push(PaletteItem {
+                    label: "Back to projects".into(),
+                    detail: "Home".into(),
+                    category: "Navigate",
+                    action: A::BackToProjects,
+                });
+            }
             Screen::Home => {}
         }
         for p in &self.projects {
@@ -952,6 +1180,12 @@ impl App {
                 action: A::OpenProject(p.id),
             });
         }
+        items.push(PaletteItem {
+            label: "Join shared project…".into(),
+            detail: "Paste an E2EE swarm:// invite link".into(),
+            category: "Share",
+            action: A::JoinProject,
+        });
         items.push(PaletteItem {
             label: "Token-saver mode…".into(),
             detail: "Switch between Normal and Token Saver bundle".into(),
@@ -976,7 +1210,7 @@ impl App {
             category: "Tokens",
             action: A::DisableTokenSaver,
         });
-        if matches!(self.screen(), Screen::Project(_) | Screen::Thread(_)) {
+        if matches!(self.screen(), Screen::Project(_) | Screen::Thread(_) | Screen::PeerThread(_)) {
             items.push(PaletteItem {
                 label: "Copy last reply".into(),
                 detail: "Ctrl+Y".into(),
@@ -1073,11 +1307,12 @@ impl App {
                         t.open_model_picker();
                     }
                 }
-                Screen::Home => {}
+                Screen::Home | Screen::PeerThread(_) => {}
             },
             A::OpenThread(tid) => self.open_thread(tid),
             A::OpenProject(pid) => {
                 self.thread = None;
+                self.peer_thread = None;
                 self.stack.truncate(1);
                 self.open(pid);
             }
@@ -1102,6 +1337,11 @@ impl App {
                 let pid = ctx.as_ref().map(|(id, _)| *id);
                 self.mods.open_for(ctx);
                 self.fetch_mods(pid);
+            }
+            A::ShareProject => self.open_share_modal(),
+            A::JoinProject => {
+                let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
+                self.share_modal.open_join(ctx);
             }
             A::EnableTokenSaver => {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
@@ -1177,6 +1417,7 @@ impl App {
             A::BackToProjects => {
                 let prev_proj = self.project.as_ref().map(|p| p.id);
                 self.thread = None;
+                self.peer_thread = None;
                 self.project = None;
                 self.stack.truncate(1);
                 if let Some(id) = prev_proj {
@@ -1226,6 +1467,11 @@ impl App {
                     self.mods_act(act);
                     return;
                 }
+                if self.share_modal.open {
+                    let act = self.share_modal.on_key(k);
+                    self.share_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_key(k, &self.projects, tick);
@@ -1241,6 +1487,12 @@ impl App {
                         if let Some(t) = self.thread.as_mut() {
                             let a = t.on_key(k);
                             self.thread_act(a);
+                        }
+                    }
+                    Screen::PeerThread(_) => {
+                        if let Some(pt) = self.peer_thread.as_mut() {
+                            let a = pt.on_key(k);
+                            self.peer_thread_act(a);
                         }
                     }
                 }
@@ -1299,6 +1551,11 @@ impl App {
                     self.mods_act(act);
                     return;
                 }
+                if self.share_modal.open {
+                    let act = self.share_modal.on_mouse(m);
+                    self.share_act(act);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => {
                         let a = self.home.on_mouse(m, &self.projects);
@@ -1316,6 +1573,12 @@ impl App {
                             self.thread_act(a);
                         }
                     }
+                    Screen::PeerThread(_) => {
+                        if let Some(pt) = self.peer_thread.as_mut() {
+                            let a = pt.on_mouse(m);
+                            self.peer_thread_act(a);
+                        }
+                    }
                 }
             }
             Event::Paste(s) => {
@@ -1331,6 +1594,10 @@ impl App {
                     self.remotes.on_paste(&s);
                     return;
                 }
+                if self.share_modal.open {
+                    self.share_modal.on_paste(&s);
+                    return;
+                }
                 match self.screen() {
                     Screen::Home => self.home.on_paste(&s),
                     Screen::Project(_) => {
@@ -1343,6 +1610,7 @@ impl App {
                             t.on_paste(&s);
                         }
                     }
+                    Screen::PeerThread(_) => {}
                 }
             }
             _ => {}
@@ -1368,6 +1636,8 @@ impl App {
                 ProjectUpdate::CoordinatorModel(m),
             ),
             project::Action::OpenThread(t) => self.open_thread(t),
+            project::Action::OpenPeerThread(pt) => self.open_peer_thread(pt),
+            project::Action::OpenShare => self.open_share_modal(),
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
             project::Action::NewThread { harness, task, model } => self.project_call(
                 id,
@@ -1430,6 +1700,12 @@ impl App {
                     t.draw(f, tick);
                 }
             }
+            Screen::PeerThread(_) => {
+                if let Some(pt) = self.peer_thread.as_mut() {
+                    let area = f.area();
+                    pt.draw(f.buffer_mut(), area, tick);
+                }
+            }
         }
         if self.accounts.open {
             let area = f.area();
@@ -1442,6 +1718,10 @@ impl App {
         if self.mods.open {
             let area = f.area();
             self.mods.draw(f.buffer_mut(), area);
+        }
+        if self.share_modal.open {
+            let area = f.area();
+            self.share_modal.draw(f.buffer_mut(), area);
         }
         if self.palette.open {
             let area = f.area();
@@ -1478,6 +1758,7 @@ impl App {
         let text = match self.screen() {
             Screen::Project(_) => self.project.as_ref().and_then(|p| p.last_reply()),
             Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.last_reply()),
+            Screen::PeerThread(_) => self.peer_thread.as_ref().and_then(|pt| pt.last_reply()),
             Screen::Home => None,
         };
         match text {
@@ -1493,6 +1774,7 @@ impl App {
         let text = match self.screen() {
             Screen::Project(_) => self.project.as_ref().map(|p| p.full_transcript()),
             Screen::Thread(_) => self.thread.as_ref().map(|t| t.full_transcript()),
+            Screen::PeerThread(_) => self.peer_thread.as_ref().map(|pt| pt.full_transcript()),
             Screen::Home => None,
         };
         match text {
@@ -1522,6 +1804,7 @@ impl App {
             Screen::Home => self.home.open_model_harness(),
             Screen::Project(_) => self.project.as_ref().and_then(|p| p.open_model_harness()),
             Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.open_model_harness()),
+            Screen::PeerThread(_) => None,
         };
         if let Some(hid) = open_h {
             if self.probed_models.insert(hid.clone()) {

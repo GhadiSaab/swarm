@@ -2,6 +2,7 @@
 pub mod coordinator;
 pub mod finish;
 pub mod projects;
+pub mod share;
 pub mod threads;
 pub mod tools;
 pub mod worktree;
@@ -35,6 +36,8 @@ pub struct State {
     pub coordinators: coordinator::Coordinators,
     /// Thread agents and their inboxes.
     pub threads: threads::Threads,
+    /// Active E2EE shared project rooms (Direct host or Relay client).
+    pub shares: share::Shares,
     /// TUIs connected right now (open `Subscribe` streams): 0 means the user is away
     pub watchers: std::sync::atomic::AtomicUsize,
     /// Models discovered live from spawned agents (keyed by base harness family id).
@@ -751,6 +754,38 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     .map(Response::GcReport);
                 send(&mut w, &reply(r)).await
             }
+            Request::ShareProject { project, mode, endpoint, handle, share_activity } => {
+                let r = share::start_share(&st, project, &mode, endpoint, handle, share_activity)
+                    .await
+                    .map(Response::Share);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ShareStatus { project } => {
+                let s = share::status(&st, project);
+                send(&mut w, &reply(Ok(Response::Share(s)))).await
+            }
+            Request::ShareSetActivity { project, share_activity } => {
+                let r = share::set_share_activity(&st, project, share_activity).map(Response::Share);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ShareRevoke { project } => {
+                let r = share::revoke_share(&st, project).await.map(Response::Share);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ShareStop { project } => {
+                let r = share::stop_share(&st, project).map(Response::Share);
+                send(&mut w, &reply(r)).await
+            }
+            Request::JoinProject { folder, invite, handle, project } => {
+                let r = share::join_share(&st, &folder, &invite, handle, project)
+                    .await
+                    .map(|(project_id, status)| Response::Joined { project_id, status });
+                send(&mut w, &reply(r)).await
+            }
+            Request::OpenPeerThread { id } => {
+                let r = open_peer_thread(&st, id);
+                send(&mut w, &reply(r)).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection
@@ -788,27 +823,46 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
 }
 
 fn open_project(st: &State, id: i64) -> Result<Response> {
-    let db = st.db();
-    projects::mark_seen(&db, id)?;
-    let project = projects::get(&db, id)?;
-    let p = db.project(id)?;
+    let (project, p, messages, threads, peer_threads) = {
+        let db = st.db();
+        projects::mark_seen(&db, id)?;
+        let project = projects::get(&db, id)?;
+        let p = db.project(id)?;
+        let messages = coordinator::messages(&db, id)?;
+        let threads = db.threads(id)?;
+        let peer_threads = db.peer_threads(id).unwrap_or_default();
+        (project, p, messages, threads, peer_threads)
+    };
     let cfg = st.cfg();
+    let harnesses = cfg
+        .harnesses
+        .iter()
+        .filter(|h| harness_available(h))
+        .map(|h| st.harness_choice(h))
+        .collect();
+    let names = cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect();
+    drop(cfg);
     Ok(Response::ProjectView(ProjectView {
         project,
         coordinator: p.coordinator,
         coordinator_model: p.coordinator_model,
         coordinators: coordinator::choices_for(st),
-        messages: coordinator::messages(&db, id)?,
+        messages,
         busy: st.coordinators.busy(id),
-        threads: db.threads(id)?,
-        harnesses: cfg
-            .harnesses
-            .iter()
-            .filter(|h| harness_available(h))
-            .map(|h| st.harness_choice(h))
-            .collect(),
-        names: cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect(),
+        threads,
+        harnesses,
+        names,
+        peer_threads,
+        share: share::status(st, id),
     }))
+}
+
+fn open_peer_thread(st: &State, id: i64) -> Result<Response> {
+    let db = st.db();
+    let thread = db.peer_thread(id).map_err(|_| anyhow::anyhow!("no teammate thread {id}"))?;
+    let project_name = db.project(thread.project_id)?.name;
+    let messages = db.peer_thread_messages(id)?;
+    Ok(Response::PeerThreadView(crate::ipc::PeerThreadView { thread, project_name, messages }))
 }
 
 fn open_thread(st: &State, id: i64) -> Result<Response> {
@@ -1026,11 +1080,13 @@ pub fn run() -> Result<()> {
             store: Mutex::new(store),
             coordinators: coordinator::Coordinators::default(),
             threads: threads::Threads::default(),
+            shares: share::Shares::default(),
             watchers: std::sync::atomic::AtomicUsize::new(0),
             discovered_models: Mutex::new(HashMap::new()),
             quota_cooldowns: Mutex::new(HashMap::new()),
         });
         threads::mark_interrupted(&st);
+        share::start_all(&st).await;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut reap = tokio::time::interval(std::time::Duration::from_secs(60));
         let mut gc_tick: u64 = 0;
@@ -1064,6 +1120,7 @@ pub fn run() -> Result<()> {
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(paths::pid_file());
         drop(lock);
+        st.shares.stop_all();
         tokio::join!(st.coordinators.stop_all(), st.threads.stop_all());
         Ok(())
     })

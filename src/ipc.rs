@@ -185,6 +185,36 @@ pub enum Request {
         #[serde(default)]
         project: Option<i64>,
     },
+    /// Start sharing a project in `"direct"` (laptop host) or `"relay"` mode → `Response::Share`.
+    ShareProject {
+        project: i64,
+        mode: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        handle: Option<String>,
+        #[serde(default)]
+        share_activity: bool,
+    },
+    /// Query live sharing status & connected peers for a project → `Response::Share`.
+    ShareStatus { project: i64 },
+    /// Toggle live tool-activity streaming on a shared project → `Response::Share`.
+    ShareSetActivity { project: i64, share_activity: bool },
+    /// Rotate the 256-bit room key and disconnect existing peers → `Response::Share`.
+    ShareRevoke { project: i64 },
+    /// Stop sharing (or leave a joined room) → `Response::Share`.
+    ShareStop { project: i64 },
+    /// Join a teammate's shared project room from an invite link → `Response::Joined`.
+    JoinProject {
+        folder: PathBuf,
+        invite: String,
+        #[serde(default)]
+        handle: Option<String>,
+        #[serde(default)]
+        project: Option<i64>,
+    },
+    /// Open a teammate's read-only thread view → `Response::PeerThreadView`.
+    OpenPeerThread { id: i64 },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -208,6 +238,17 @@ pub enum Response {
     Remote(crate::remote::RemoteInfo),
     Mods(ModsState),
     GcReport(GcReport),
+    Share(crate::share::ShareStatus),
+    Joined { project_id: i64, status: crate::share::ShareStatus },
+    PeerThreadView(PeerThreadView),
+}
+
+/// Read-only view of a teammate's thread running on their machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerThreadView {
+    pub thread: crate::store::PeerThread,
+    pub project_name: String,
+    pub messages: Vec<crate::store::PeerThreadMessage>,
 }
 
 /// Result of a worktree garbage-collection / artifact-stripping pass.
@@ -291,6 +332,12 @@ pub struct ProjectView {
     /// every configured harness, installed or not (names on cards and headers)
     #[serde(default)]
     pub names: Vec<HarnessChoice>,
+    /// teammates' read-only threads observed from the shared project room
+    #[serde(default)]
+    pub peer_threads: Vec<crate::store::PeerThread>,
+    /// live sharing state for this project (inactive by default)
+    #[serde(default)]
+    pub share: crate::share::ShareStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,6 +376,9 @@ pub struct MessageView {
     pub body: String,
     /// unix seconds
     pub created_at: i64,
+    /// Optional author handle when the project is shared (`None` = local user/coordinator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -402,6 +452,12 @@ pub enum Event {
     ThreadMessage(MessageView),
     /// The tool call a thread is running now (`None`: nothing running).
     ThreadActivity { project: i64, thread: i64, line: Option<String> },
+    /// Project sharing status or live connected peers changed.
+    ShareChanged { project: i64, status: crate::share::ShareStatus },
+    /// A teammate's read-only thread was created or updated.
+    PeerThread(crate::store::PeerThread),
+    /// A teammate's read-only thread emitted a live activity/transcript line.
+    PeerThreadMessage(crate::store::PeerThreadMessage),
 }
 
 impl Event {
@@ -418,6 +474,8 @@ impl Event {
             Event::Thread(t) => Some(t.project_id),
             Event::ProjectRenamed { project, .. } => Some(*project),
             Event::CoordinatorChanged { project, .. } => Some(*project),
+            Event::ShareChanged { project, .. } => Some(*project),
+            Event::PeerThread(pt) => Some(pt.project_id),
             Event::ThreadMessage(m) => Some(m.project_id),
             Event::ThreadActivity { project, .. } => Some(*project),
             _ => None,

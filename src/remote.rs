@@ -442,8 +442,8 @@ tid = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
 COORD_TOOLS = [
   ("start_thread","Start a new worker thread on an AI harness",{"type":"object","properties":{"title":{"type":"string"},"harness":{"type":"string"},"task":{"type":"string"},"model":{"type":"string"},"readonly":{"type":"boolean"}},"required":["title","harness","task"]}),
   ("message_thread","Send a follow-up message to an existing thread",{"type":"object","properties":{"thread_id":{"type":"integer"},"text":{"type":"string"}},"required":["thread_id","text"]}),
-  ("list_threads","List all threads in this project",{"type":"object","properties":{}}),
-  ("read_thread","Read a thread's status, changed files, and last report",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
+  ("list_threads","List all threads in this project (including teammates' read-only threads when shared)",{"type":"object","properties":{}}),
+  ("read_thread","Read a thread's status, changed files, and last report (integer N or \"@owner#N\" for a teammate's read-only thread)",{"type":"object","properties":{"thread_id":{}},"required":["thread_id"]}),
   ("diff_thread","Inspect a thread's unified git diff and changed files",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
   ("stop_thread","Stop a running thread",{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"]}),
   ("update_memory","Update project memory",{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),

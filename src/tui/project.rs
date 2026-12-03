@@ -8,7 +8,8 @@ use super::widgets::{
 };
 use std::collections::HashMap;
 use crate::ipc::{Event, HarnessChoice, MessageView, ProjectSummary, ProjectView};
-use crate::store::{Role, Thread, ThreadStatus};
+use crate::share::ShareStatus;
+use crate::store::{PeerThread, Role, Thread, ThreadStatus};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -38,6 +39,10 @@ pub enum Action {
     SetCoordinatorModel(Option<String>),
     /// internal thread id
     OpenThread(i64),
+    /// read-only teammate thread id
+    OpenPeerThread(i64),
+    /// open the Project Sharing modal
+    OpenShare,
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
     NewThread { harness: String, task: String, model: Option<String> },
@@ -63,6 +68,8 @@ enum Hit {
     Tab(SidebarTab),
     Mention(usize),
     Card(usize),
+    PeerThread(i64),
+    SharePill,
     NewThread,
     OpenThread(i64),
     Apply(i64),
@@ -89,6 +96,8 @@ pub struct ProjectScreen {
     names: Vec<HarnessChoice>,
     messages: Vec<MessageView>,
     threads: Vec<Thread>,
+    peer_threads: Vec<PeerThread>,
+    pub share: ShareStatus,
     busy: bool,
     loaded: bool,
     input: TextInput,
@@ -124,6 +133,8 @@ impl ProjectScreen {
             names: Vec::new(),
             messages: Vec::new(),
             threads: Vec::new(),
+            peer_threads: Vec::new(),
+            share: ShareStatus::default(),
             busy: false,
             loaded: false,
             input: TextInput::multiline(),
@@ -206,6 +217,8 @@ impl ProjectScreen {
         self.coordinators = v.coordinators;
         self.harnesses = v.harnesses;
         self.names = v.names;
+        self.peer_threads = v.peer_threads;
+        self.share = v.share;
         self.busy = v.busy;
         self.loaded = true;
     }
@@ -412,6 +425,17 @@ impl ProjectScreen {
                 }
             }
             Event::CoordinatorBusy { project, busy } if project == self.id => self.busy = busy,
+            Event::ShareChanged { project, status } if project == self.id => {
+                self.share = status;
+            }
+            Event::PeerThread(pt) if pt.project_id == self.id => {
+                match self.peer_threads.iter_mut().find(|x| x.id == pt.id) {
+                    Some(x) => *x = pt,
+                    None => self.peer_threads.push(pt),
+                }
+                self.peer_threads
+                    .sort_by(|a, b| b.online.cmp(&a.online).then(b.updated_at.cmp(&a.updated_at)));
+            }
             _ => {}
         }
     }
@@ -643,6 +667,8 @@ impl ProjectScreen {
                         }
                     }
                     Some(Hit::Card(i)) => return self.open_card(i),
+                    Some(Hit::PeerThread(id)) => return Action::OpenPeerThread(id),
+                    Some(Hit::SharePill) => return Action::OpenShare,
                     Some(Hit::NewThread) => {
                         self.selected = Some(self.visible_indices().len());
                         self.open_form();
@@ -722,13 +748,26 @@ impl ProjectScreen {
             }
             match m.role {
                 Role::User => {
-                    out.push(ChatLine::new(vec![("  You".into(), theme::mute())]).with_bg(theme::SURFACE));
+                    let is_remote = m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
+                    let lbl = match &m.author {
+                        Some(a) if is_remote => format!("  ◉ @{a}"),
+                        Some(a) if self.share.active => format!("  You (@{a})"),
+                        _ => "  You".into(),
+                    };
+                    let st = if is_remote { theme::bold(theme::GREEN) } else { theme::mute() };
+                    out.push(ChatLine::new(vec![(lbl, st)]).with_bg(theme::SURFACE));
                     widgets::surface_lines(&mut out, m.body.trim_end(), w, theme::SURFACE, theme::fg(theme::FG));
                 }
                 Role::Coordinator => {
+                    let is_remote = m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
+                    let hdr = match &m.author {
+                        Some(a) if is_remote => format!("@{a}'s Coordinator"),
+                        _ => "Coordinator".into(),
+                    };
+                    let c = if is_remote { theme::GREEN } else { theme::GOLD };
                     out.push(ChatLine::new(vec![
-                        ("◉ ".into(), theme::fg(theme::GOLD)),
-                        ("Coordinator".into(), theme::bold(theme::GOLD)),
+                        ("◉ ".into(), theme::fg(c)),
+                        (hdr, theme::bold(c)),
                     ]));
                     widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
@@ -842,10 +881,30 @@ impl ProjectScreen {
         let name_room = px.saturating_sub(x + 6);
         let name = fit(&name, name_room);
         let nx = put(buf, x + 3, 1, px.saturating_sub(2), &vec![("✦ ", theme::fg(theme::GOLD)), (name.as_str(), theme::bold(theme::FG))]);
+        let mut cur_x = nx;
+        if self.share.active {
+            let online = self.share.peers.iter().filter(|p| p.online).count().max(1);
+            let pill = if self.share.connected {
+                format!(" ● Shared · {online} online ")
+            } else {
+                " ○ Shared · offline ".to_string()
+            };
+            let pw_pill = width(&pill);
+            if cur_x + 2 + pw_pill + 2 < px {
+                let pst = if self.share.connected {
+                    Style::new().fg(theme::GREEN).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme::GOLD).bg(theme::SELECT_BG)
+                };
+                put(buf, cur_x + 2, 1, px, &vec![(pill.as_str(), pst)]);
+                self.hits.push((Rect::new(cur_x + 2, 1, pw_pill, 1), Hit::SharePill));
+                cur_x += 2 + pw_pill;
+            }
+        }
         if let Some(p) = &self.summary {
             let folder = tilde(&p.folder);
-            if nx + 3 + width(&folder) + 2 < px {
-                put(buf, nx + 3, 1, px, &vec![(folder.as_str(), theme::faint())]);
+            if cur_x + 3 + width(&folder) + 2 < px {
+                put(buf, cur_x + 3, 1, px, &vec![(folder.as_str(), theme::faint())]);
             }
         }
         put(buf, px, 1, controls_right + 1, &vec![("coordinator: ", theme::faint()), (&picker_text["coordinator: ".len()..], theme::fg(theme::FG))]);
@@ -883,7 +942,12 @@ impl ProjectScreen {
         let chat = Rect::new(content_x, 4, content_w, chat_h);
         let boxr = Rect::new(content_x, box_y, content_w, box_h);
         let focus = !self.dropdown && !self.model_menu.open && self.form.is_none();
-        widgets::draw_composer(buf, boxr, &self.input, focus, theme::GOLD, "Message the coordinator…");
+        let placeholder = if self.share.active {
+            "Message your coordinator…  (/say to chat w/ team)"
+        } else {
+            "Message the coordinator…"
+        };
+        widgets::draw_composer(buf, boxr, &self.input, focus, theme::GOLD, placeholder);
         if let Some(n) = &self.notice {
             let msg = fit(n, pane_w.saturating_sub(4));
             widgets::put_centered(buf, pane_area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
@@ -1175,6 +1239,7 @@ impl ProjectScreen {
                 _ => None,
             };
             let room = iw.saturating_sub(ix);
+            let overlaps = crate::share::overlapping_peers(t.changes.as_deref(), &self.peer_threads);
             if let Some(e) = t.error.as_deref().filter(|_| t.status == ThreadStatus::NeedsYou) {
                 // why it's waiting, in plain words ("on Ghost · Ghost isn't available: …")
                 let line = fit(&format!("{on} · {e}"), room);
@@ -1183,6 +1248,10 @@ impl ProjectScreen {
                 let full = format!("{on} · {e}");
                 let line = if width(&full) <= room { full } else { fit(e, room) };
                 put(buf, ix, y + 2, iw, &vec![(line.as_str(), theme::fg(theme::PINK))]);
+            } else if let Some((peer_ref, files)) = overlaps.first() {
+                let first_f = files.first().map(String::as_str).unwrap_or("");
+                let warn = fit(&format!("⚠ overlaps {peer_ref}: {first_f}"), room);
+                put(buf, ix, y + 2, iw, &vec![(warn.as_str(), theme::bold(theme::GOLD))]);
             } else {
                 put(buf, ix, y + 2, iw, &vec![(on.as_str(), theme::fg(self.harness_color(&t.harness)))]);
             }
@@ -1206,8 +1275,70 @@ impl ProjectScreen {
                 buf.set_string(ix, y, "─".repeat(iw.saturating_sub(ix) as usize), theme::fg(theme::BORDER));
             }
             let style = if selected { theme::bold(theme::GOLD) } else { theme::mute() };
-            put(buf, ix, y + 1, iw, &vec![("+ New thread", style)]);
-            self.hits.push((r, Hit::NewThread));
+            let nx = put(buf, ix, y + 1, iw, &vec![("+ New thread", style)]);
+            let share_lbl = if self.share.active { "● Share" } else { "↗ Share" };
+            let sw = width(share_lbl);
+            if iw > nx + sw + 2 {
+                let sx = iw - sw;
+                let sst = if self.share.active { theme::fg(theme::GREEN) } else { theme::faint() };
+                put(buf, sx, y + 1, iw, &vec![(share_lbl, sst)]);
+                self.hits.push((Rect::new(col.x, y, sx.saturating_sub(col.x), 3), Hit::NewThread));
+                self.hits.push((Rect::new(sx, y + 1, sw, 1), Hit::SharePill));
+            } else {
+                self.hits.push((r, Hit::NewThread));
+            }
+            y += 3;
+        }
+        // Teammates' read-only threads (when shared)
+        if !self.peer_threads.is_empty() && y + 4 <= col.bottom() {
+            let hdr = format!("TEAMMATES (READ-ONLY) · {}", self.peer_threads.len());
+            let hdr = fit(&hdr, iw.saturating_sub(ix));
+            put(buf, ix, y, iw, &vec![(hdr.as_str(), theme::faint())]);
+            y += 1;
+            for pt in &self.peer_threads {
+                if y + 3 > col.bottom() {
+                    break;
+                }
+                let block = Rect::new(col.x, y, col.width, 3);
+                let ref_lbl = pt.ref_label();
+                let room = iw.saturating_sub(ix);
+                let title_room = room.saturating_sub(width(&ref_lbl) + 2);
+                let title = fit(&pt.title, title_room);
+                put(
+                    buf,
+                    ix,
+                    y,
+                    iw,
+                    &vec![
+                        (ref_lbl.as_str(), theme::bold(theme::GOLD)),
+                        (" ", Style::default()),
+                        (title.as_str(), theme::fg(theme::FG)),
+                    ],
+                );
+                let (st_text, st_style) = if !pt.online {
+                    ("○ offline".to_string(), theme::faint())
+                } else {
+                    match pt.status {
+                        ThreadStatus::Working => (
+                            format!("{} {}", widgets::spinner(tick), pt.activity.as_deref().unwrap_or("Working…")),
+                            theme::fg(theme::GREEN),
+                        ),
+                        ThreadStatus::Done => ("✔ Done".to_string(), theme::fg(theme::BLUE)),
+                        ThreadStatus::NeedsYou => ("● Waiting".to_string(), theme::fg(theme::GOLD)),
+                    }
+                };
+                let st_fit = fit(&st_text, room);
+                put(buf, ix, y + 1, iw, &vec![(st_fit.as_str(), st_style)]);
+                let files = crate::share::changed_file_paths(pt.changes.as_deref());
+                let sub = if !files.is_empty() {
+                    fit(&format!("{} · {}", pt.harness, files.join(", ")), room)
+                } else {
+                    fit(&format!("on {} · 👁 read-only", pt.harness), room)
+                };
+                put(buf, ix, y + 2, iw, &vec![(sub.as_str(), theme::faint())]);
+                self.hits.push((block, Hit::PeerThread(pt.id)));
+                y += 4;
+            }
         }
     }
 

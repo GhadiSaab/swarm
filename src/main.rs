@@ -6,6 +6,7 @@ mod ipc;
 mod mods;
 mod paths;
 mod remote;
+mod share;
 mod shim;
 mod store;
 mod tui;
@@ -57,6 +58,35 @@ enum Cmd {
         json: bool,
         #[command(subcommand)]
         cmd: ModCmd,
+    },
+    /// Share a project with teammates (E2EE room: Direct from this laptop or Always-on Relay)
+    Share {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: ShareCmd,
+    },
+    /// Join a teammate's shared project room from an invite link (`swarm://...#...`)
+    Join {
+        #[arg(long)]
+        json: bool,
+        /// Invite link (`swarm://<host>:<port>/r/<room_id>#<key>`)
+        invite: String,
+        /// Your display handle in the shared chat (default: $USER)
+        #[arg(long)]
+        handle: Option<String>,
+        /// Optional local folder (default: current directory)
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// Optional existing project id or name to attach to
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Run a tiny zero-knowledge E2EE relay server for always-on shared project rooms
+    Relay {
+        /// TCP listen address (default: 0.0.0.0:7433)
+        #[arg(long, default_value = "0.0.0.0:7433")]
+        listen: String,
     },
     /// Run a noisy command and print compacted, ANSI-stripped output (full raw log saved to /tmp)
     CompactRun {
@@ -284,6 +314,35 @@ enum ModCmd {
     Install { id: String },
 }
 
+#[derive(Subcommand)]
+enum ShareCmd {
+    /// Start sharing a project (default: Direct from this laptop; pass --relay <host:port> for Always-on Relay)
+    Start {
+        /// Project id or name
+        project: String,
+        /// Always-on relay address (`host:port`) — omit to host directly from this laptop
+        #[arg(long)]
+        relay: Option<String>,
+        /// Optional advertise host:port override for Direct mode
+        #[arg(long)]
+        host: Option<String>,
+        /// Your display handle in the shared chat (default: $USER)
+        #[arg(long)]
+        handle: Option<String>,
+        /// Also stream live tool-call/file-edit lines (off by default; secret-redacted)
+        #[arg(long)]
+        activity: bool,
+    },
+    /// Show live sharing status, invite link, and connected teammates
+    Status { project: String },
+    /// Toggle live tool-activity streaming (`on` | `off`)
+    Activity { project: String, state: String },
+    /// Rotate the 256-bit room key (immediately disconnects teammates & invalidates old invites)
+    Revoke { project: String },
+    /// Stop sharing (or leave a joined shared project)
+    Stop { project: String },
+}
+
 fn main() {
     let cli = Cli::parse();
     let _tunnel = match cli.remote.as_deref() {
@@ -311,6 +370,9 @@ fn main() {
         Cmd::Account { json, cmd } => run_account(json, cmd),
         Cmd::Remote { json, cmd } => run_remote(json, cmd),
         Cmd::Mod { json, cmd } => run_mod(json, cmd),
+        Cmd::Share { json, cmd } => run_share(json, cmd),
+        Cmd::Join { json, invite, handle, folder, project } => run_join(json, invite, handle, folder, project),
+        Cmd::Relay { listen } => share::run_relay(&listen),
         Cmd::CompactRun { command } => match mods::compact_run(&command) {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
@@ -1021,6 +1083,126 @@ fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
                 println!("{msg}");
             }
         }
+    }
+    Ok(())
+}
+
+fn print_share_status(s: &share::ShareStatus) {
+    if !s.active {
+        println!("Not shared.");
+        return;
+    }
+    let conn = if s.connected { "connected" } else { "connecting…" };
+    let mode_lbl = match s.mode.as_str() {
+        "direct" => "Direct (this laptop)",
+        "relay" => "Always-on Relay",
+        "joined" => "Joined teammate room",
+        other => other,
+    };
+    println!("Mode:       {mode_lbl} ({conn})");
+    println!("Handle:     @{}", s.handle);
+    println!(
+        "Visibility: {}",
+        if s.share_activity {
+            "Status, changed files, reports + live tool activity"
+        } else {
+            "Status, changed files & reports (secret-redacted)"
+        }
+    );
+    println!("Invite:     {}", s.invite_link);
+    if let Some(w) = &s.git_warning {
+        println!("Warning:    {w}");
+    }
+    if let Some(e) = &s.last_error {
+        println!("Last error: {e}");
+    }
+    let online: Vec<String> = s
+        .peers
+        .iter()
+        .filter(|p| p.online)
+        .map(|p| {
+            let role = if p.is_self && p.is_host {
+                " (you, host)"
+            } else if p.is_self {
+                " (you)"
+            } else if p.is_host {
+                " (host)"
+            } else {
+                ""
+            };
+            let git = match (&p.branch, &p.head_sha) {
+                (Some(b), Some(h)) => format!(" · {b}@{h}"),
+                _ => String::new(),
+            };
+            format!("@{}{role}{git}", p.handle)
+        })
+        .collect();
+    if !online.is_empty() {
+        println!("Online ({}): {}", online.len(), online.join(", "));
+    }
+}
+
+fn run_share(json: bool, cmd: ShareCmd) -> Result<()> {
+    ensure_daemon()?;
+    let req = match cmd {
+        ShareCmd::Start { project, relay, host, handle, activity } => {
+            let pid = project_id(&project)?;
+            let (mode, endpoint) = match relay {
+                Some(r) => ("relay".to_string(), Some(r)),
+                None => ("direct".to_string(), host),
+            };
+            ipc::Request::ShareProject { project: pid, mode, endpoint, handle, share_activity: activity }
+        }
+        ShareCmd::Status { project } => ipc::Request::ShareStatus { project: project_id(&project)? },
+        ShareCmd::Activity { project, state } => {
+            let on = match state.trim().to_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                other => bail!("expected `on` or `off`, got `{other}`"),
+            };
+            ipc::Request::ShareSetActivity { project: project_id(&project)?, share_activity: on }
+        }
+        ShareCmd::Revoke { project } => ipc::Request::ShareRevoke { project: project_id(&project)? },
+        ShareCmd::Stop { project } => ipc::Request::ShareStop { project: project_id(&project)? },
+    };
+    let ipc::Response::Share(s) = ipc::call(&req)? else {
+        bail!("unexpected reply from the daemon");
+    };
+    if json {
+        println!("{}", serde_json::to_string(&s)?);
+    } else {
+        print_share_status(&s);
+    }
+    Ok(())
+}
+
+fn run_join(
+    json: bool,
+    invite: String,
+    handle: Option<String>,
+    folder: Option<std::path::PathBuf>,
+    project: Option<String>,
+) -> Result<()> {
+    ensure_daemon()?;
+    let folder = match folder {
+        Some(f) => f,
+        None => std::env::current_dir().context("reading current directory")?,
+    };
+    let pid = project.as_deref().map(project_id).transpose()?;
+    let ipc::Response::Joined { project_id, status } = ipc::call(&ipc::Request::JoinProject {
+        folder,
+        invite,
+        handle,
+        project: pid,
+    })?
+    else {
+        bail!("unexpected reply from the daemon");
+    };
+    if json {
+        println!("{}", serde_json::json!({ "project_id": project_id, "status": status }));
+    } else {
+        println!("Joined shared project (local project id: {project_id}).");
+        print_share_status(&status);
     }
     Ok(())
 }

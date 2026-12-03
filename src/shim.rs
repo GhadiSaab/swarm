@@ -53,6 +53,12 @@ struct MessageThread {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+struct ReadThreadRef {
+    /// the thread number (#N) for your own threads, or "@owner#N" for a teammate's read-only thread in a shared project
+    thread_id: Value,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 struct ThreadRef {
     /// the thread number (#N)
     thread_id: i64,
@@ -139,10 +145,10 @@ impl Shim {
     }
 
     #[tool(
-        description = "A thread's status and last report: {status, last_report, ...}.",
+        description = "A thread's status, changed files, and last report (pass integer N for your thread, or \"@owner#N\" for a teammate's read-only thread).",
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
     )]
-    async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+    async fn read_thread(&self, Parameters(a): Parameters<ReadThreadRef>) -> Result<String, String> {
         self.call("read_thread", to_value(&a)).await
     }
 
@@ -187,10 +193,10 @@ impl ThreadShim {
     }
 
     #[tool(
-        description = "Read another thread's status, changed files, and full last report: {id, title, harness, status, changes, last_report, error}.",
+        description = "Read another thread's status, changed files, and full last report (pass integer N for your own peer thread, or \"@owner#N\" for a teammate's read-only thread in a shared project).",
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
     )]
-    async fn read_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+    async fn read_thread(&self, Parameters(a): Parameters<ReadThreadRef>) -> Result<String, String> {
         self.0.call("read_thread", to_value(&a)).await
     }
 
