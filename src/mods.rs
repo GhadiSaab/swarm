@@ -412,17 +412,24 @@ pub fn full_token_saver_bundle() -> Vec<String> {
 }
 
 /// Create (or refresh) a lightweight PATH shim directory under `$XDG_DATA_HOME/swarm/shims/rtk`
-/// that auto-proxies safe noisy read/test subcommands (`git status/log/diff/show`, `cargo test/check/clippy/build`,
-/// `pytest`, `gh pr/issue/run view|list`) through `rtk` even when an agent forgets to prefix `rtk`.
-/// Script-oriented / mutating subcommands (`git commit`, `--porcelain`, `--json`, etc.) pass straight through
-/// to the real binary untouched. Returns `Some(shim_dir)` when `rtk` is active and available.
+/// that auto-proxies safe noisy read/test subcommands (`git`, `cargo`, `pytest`, `gh`, `npm`,
+/// `pnpm`, `vitest`, `jest`, `tsc`, `docker`) through `rtk` even when an agent forgets to prefix
+/// `rtk` or passes leading flags like `git --no-pager` / `git -C <dir>`.
+/// Script-oriented / mutating subcommands (`git commit`, `--porcelain`, `--json`, etc.) pass
+/// straight through to the real binary untouched. Returns `Some(shim_dir)` when `rtk` is active.
 pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf> {
     if is_remote || !active.contains(&ModId::Rtk) {
         return None;
     }
     let rtk_bin = find_bin("rtk")?;
     let dir = crate::paths::data_dir().join("shims").join("rtk");
-    std::fs::create_dir_all(&dir).ok()?;
+    write_rtk_shims(&dir, &rtk_bin).then_some(dir)
+}
+
+fn write_rtk_shims(dir: &Path, rtk_bin: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
     let dir_s = dir.to_string_lossy().replace('\'', "'\\''");
     let rtk_s = rtk_bin.to_string_lossy().replace('\'', "'\\''");
     let header = format!(
@@ -442,14 +449,23 @@ pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf>
     let git_shim = format!(
         "{header}\
          [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec git \"$@\"\n\
-         sub=\"$1\"\n\
+         sub=\"\"; skip=0\n\
+         for a in \"$@\"; do\n\
+           if [ \"$skip\" = \"1\" ]; then skip=0; continue; fi\n\
+           case \"$a\" in\n\
+             -C|-c|--git-dir|--work-tree|--namespace|--config-env) skip=1 ;;\n\
+             --no-pager|-P|-p|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--git-dir=*|--work-tree=*|--namespace=*|--config-env=*) ;;\n\
+             -*) exec git \"$@\" ;;\n\
+             *) sub=\"$a\"; break ;;\n\
+           esac\n\
+         done\n\
          case \"$sub\" in\n\
            status|log|diff|show|branch) ;;\n\
            *) exec git \"$@\" ;;\n\
          esac\n\
          for a in \"$@\"; do\n\
            case \"$a\" in\n\
-             --porcelain*|--name-only|--name-status|--raw|-z|--format*|--pretty*|--short|--quiet|-q|--numstat|--stat|--cached|--no-index) exec git \"$@\" ;;\n\
+             --porcelain*|--name-only|--name-status|--raw|-z|--format*|--pretty*|--short|--quiet|-q|--numstat|--stat|--no-index) exec git \"$@\" ;;\n\
            esac\n\
          done\n\
          SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" git \"$@\"\n"
@@ -496,11 +512,103 @@ pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf>
          SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" gh \"$@\"\n"
     );
 
-    for (name, body) in [("git", git_shim), ("cargo", cargo_shim), ("pytest", pytest_shim), ("gh", gh_shim)] {
+    let npm_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec npm \"$@\"\n\
+         case \"$1\" in\n\
+           run|test) ;;\n\
+           *) exec npm \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --json|--silent|-s|-q|--quiet) exec npm \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" npm \"$@\"\n"
+    );
+
+    let pnpm_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec pnpm \"$@\"\n\
+         case \"$1\" in\n\
+           run|test|list|outdated|typecheck) ;;\n\
+           *) exec pnpm \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --json|--silent|-s|-q|--quiet) exec pnpm \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" pnpm \"$@\"\n"
+    );
+
+    let vitest_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec vitest \"$@\"\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --json*|--reporter*|-q|--quiet|--version|-v|--help|-h) exec vitest \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" vitest \"$@\"\n"
+    );
+
+    let jest_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec jest \"$@\"\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --json*|--outputFile*|-q|--quiet|--version|-v|--help|-h) exec jest \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" jest \"$@\"\n"
+    );
+
+    let tsc_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec tsc \"$@\"\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --version|-v|--help|-h|--showConfig|--listFiles*|--explainFiles) exec tsc \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" tsc \"$@\"\n"
+    );
+
+    let docker_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec docker \"$@\"\n\
+         case \"$1\" in\n\
+           ps|images|logs) ;;\n\
+           *) exec docker \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --format*|-q|--quiet|--json) exec docker \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" docker \"$@\"\n"
+    );
+
+    let shims = [
+        ("git", git_shim),
+        ("cargo", cargo_shim),
+        ("pytest", pytest_shim),
+        ("gh", gh_shim),
+        ("npm", npm_shim),
+        ("pnpm", pnpm_shim),
+        ("vitest", vitest_shim),
+        ("jest", jest_shim),
+        ("tsc", tsc_shim),
+        ("docker", docker_shim),
+    ];
+    for (name, body) in shims {
         let p = dir.join(name);
         let needs_write = std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str());
         if needs_write {
-            std::fs::write(&p, &body).ok()?;
+            if std::fs::write(&p, &body).is_err() {
+                return false;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -508,7 +616,7 @@ pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf>
             }
         }
     }
-    Some(dir)
+    true
 }
 
 /// Check that a binary exists and actually executes (`--version` exits 0).
@@ -819,5 +927,40 @@ mod tests {
         assert!(trimmed);
         assert!(out.contains("../exports/out.mp4 12.4 MB"));
         assert!(out.lines().count() < 10, "expected heavy compaction, got:\n{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_rtk_shim_proxies_global_flags_and_cached_diffs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("swarm-rtk-shim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shim_dir = root.join("shims");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_rtk = bin_dir.join("rtk");
+        let fake_git = bin_dir.join("git");
+        std::fs::write(&fake_rtk, "#!/bin/sh\necho \"RTK:$*\"\n").unwrap();
+        std::fs::write(&fake_git, "#!/bin/sh\necho \"GIT:$*\"\n").unwrap();
+        for p in [&fake_rtk, &fake_git] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(write_rtk_shims(&shim_dir, &fake_rtk));
+
+        let run = |args: &[&str]| {
+            let path = format!("{}:{}:/usr/bin:/bin", shim_dir.display(), bin_dir.display());
+            let out = std::process::Command::new(shim_dir.join("git"))
+                .args(args)
+                .env("PATH", path)
+                .env_remove("SWARM_RTK_ACTIVE")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(run(&["--no-pager", "diff", "--cached"]).starts_with("RTK:git --no-pager diff --cached"));
+        assert!(run(&["-C", "/tmp", "status"]).starts_with("RTK:git -C /tmp status"));
+        assert!(run(&["status", "--porcelain"]).starts_with("GIT:status --porcelain"));
+        assert!(run(&["commit", "-m", "hi"]).starts_with("GIT:commit -m hi"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

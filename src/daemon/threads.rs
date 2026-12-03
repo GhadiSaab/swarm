@@ -82,8 +82,8 @@ struct Slot {
     perm: Mutex<Option<(String, String)>>,
     /// direct user messages injected live mid-turn (attached to the coordinator report)
     steered_user_notes: Mutex<Vec<String>>,
-    /// last cumulative (total_tokens, output_tokens) reported by the current live agent session
-    last_cum_usage: Mutex<(u64, u64)>,
+    /// last cumulative (total_tokens, cached_tokens, output_tokens) reported by the current live agent session
+    last_cum_usage: Mutex<(u64, u64, u64)>,
 }
 
 #[derive(Default)]
@@ -689,6 +689,9 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut first_attempt = !recorded;
+        let mut turn_prompt = text.clone();
+        let mut reconnect_attempts: u32 = 0;
+        const RECONNECT_BACKOFF_SECS: [u64; 2] = [3, 8];
         let result = loop {
             if let Err(e) = ensure_workdir(st, id) {
                 break Err(e);
@@ -720,7 +723,12 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     break Err(anyhow!("syncing workspace to remote host failed: {e:#}"));
                 }
             }
-            let r = turn(st, slot, id, text.clone(), from, first_attempt).await;
+            let msg_count_before: i64 = st
+                .db()
+                .conn
+                .query_row("SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'", [id], |r| r.get(0))
+                .unwrap_or(0);
+            let r = turn(st, slot, id, turn_prompt.clone(), from, first_attempt).await;
             first_attempt = false;
             if slot.generation.load(Ordering::SeqCst) != generation {
                 break r;
@@ -768,6 +776,50 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                         }
                     }
                 }
+                if crate::agent::is_transient_disconnect(&err_s)
+                    && (reconnect_attempts as usize) < RECONNECT_BACKOFF_SECS.len()
+                {
+                    let delay = RECONNECT_BACKOFF_SECS[reconnect_attempts as usize];
+                    reconnect_attempts += 1;
+                    // Save any partial worktree edits already on disk before reconnecting.
+                    record_changes(st, id);
+                    let old_agent = slot.agent.lock().unwrap().take();
+                    if let Some(a) = old_agent {
+                        a.shutdown().await;
+                    }
+                    let msg_count_after: i64 = st
+                        .db()
+                        .conn
+                        .query_row("SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'", [id], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or(0);
+                    let had_progress = msg_count_after > msg_count_before + 1;
+                    if had_progress && !handoff {
+                        turn_prompt = "Your previous turn was interrupted by a transient connection drop. \
+                            Check current state (`git status` if editing) and continue from where you left off \
+                            without redoing completed work."
+                            .to_string();
+                    }
+                    if let Ok(t) = st.db().thread(id) {
+                        let short = user_steering_summary(&err_s);
+                        coordinator::store_thread_message(
+                            st,
+                            t.project_id,
+                            id,
+                            Role::System,
+                            &format!(
+                                "↻ Connection interrupted ({short}); reconnecting in {delay}s (attempt {reconnect_attempts}/{})…",
+                                RECONNECT_BACKOFF_SECS.len()
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    if slot.generation.load(Ordering::SeqCst) != generation {
+                        break r;
+                    }
+                    continue;
+                }
             }
             break r;
         };
@@ -775,9 +827,8 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         if slot.generation.load(Ordering::SeqCst) != generation {
             continue; // stopped meanwhile: no report
         }
-        if result.is_ok() {
-            record_changes(st, id);
-        }
+        // Always capture worktree changes on disk (even after an error/disconnect) so partial edits stay visible.
+        record_changes(st, id);
         let Ok(t) = st.db().thread(id) else { return };
         if handoff {
             match result {
@@ -788,7 +839,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     if let Some(a) = old_agent {
                         a.shutdown().await;
                     }
-                    *slot.last_cum_usage.lock().unwrap() = (0, 0);
+                    *slot.last_cum_usage.lock().unwrap() = (0, 0, 0);
                     let _ = st.db().conn.execute(
                         "UPDATE threads SET acp_session_id = NULL, updated_at = ?1 WHERE id = ?2",
                         params![now(), id],
@@ -1425,33 +1476,37 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
             changed(st, t.id);
         }
     }
-    *slot.last_cum_usage.lock().unwrap() = (0, 0);
     let agent = Arc::new(agent);
+    *slot.last_cum_usage.lock().unwrap() = (0, 0, 0);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))
 }
 
-fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, out: u64, cost: f64, cumulative: bool) {
-    let (dtot, dout) = if cumulative {
+fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, cached: u64, out: u64, cost: f64, cumulative: bool) {
+    let (dtot, dcached, dout) = if cumulative {
         let mut prev = slot.last_cum_usage.lock().unwrap();
         let dt = total.saturating_sub(prev.0);
-        let do_ = out.saturating_sub(prev.1);
+        let dc = cached.saturating_sub(prev.1);
+        let do_ = out.saturating_sub(prev.2);
         if total >= prev.0 {
             prev.0 = total;
         }
-        if out >= prev.1 {
-            prev.1 = out;
+        if cached >= prev.1 {
+            prev.1 = cached;
         }
-        (dt, do_)
+        if out >= prev.2 {
+            prev.2 = out;
+        }
+        (dt, dc, do_)
     } else {
-        (total, out)
+        (total, cached, out)
     };
-    if dtot == 0 && dout == 0 && cost <= 0.0 {
+    if dtot == 0 && dcached == 0 && dout == 0 && cost <= 0.0 {
         return;
     }
     let r = st.db().conn.execute(
-        "UPDATE threads SET tokens_total = tokens_total + ?1, tokens_out = tokens_out + ?2, cost_usd = cost_usd + ?3 WHERE id = ?4",
-        params![dtot as i64, dout as i64, cost.max(0.0), id],
+        "UPDATE threads SET tokens_total = tokens_total + ?1, tokens_cached = tokens_cached + ?2, tokens_out = tokens_out + ?3, cost_usd = cost_usd + ?4 WHERE id = ?5",
+        params![dtot as i64, dcached as i64, dout as i64, cost.max(0.0), id],
     );
     if let Err(e) = r {
         eprintln!("swarm: saving thread {id} usage: {e:#}");
@@ -1459,16 +1514,34 @@ fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, out: u64, cost: f6
     changed(st, id);
 }
 
-/// The latest handoff summary or report for seeding a fresh session of thread `id`.
+/// Recent handoff summary / progress messages for seeding a fresh session if the previous
+/// session could not be resumed (skips transient retry-spam lines and caps length).
 fn last_seed_summary(st: &State, id: i64) -> Option<String> {
-    st.db()
+    let db = st.db();
+    let mut stmt = db
         .conn
-        .query_row(
-            "SELECT body FROM messages WHERE thread_id = ?1 AND role = 'thread' ORDER BY id DESC LIMIT 1",
-            [id],
-            |r| r.get(0),
-        )
-        .ok()
+        .prepare("SELECT body FROM messages WHERE thread_id = ?1 AND role = 'thread' ORDER BY id DESC LIMIT 6")
+        .ok()?;
+    let rows: Vec<String> = stmt
+        .query_map([id], |r| r.get::<_, String>(0))
+        .ok()?
+        .flatten()
+        .filter(|b| {
+            let t = b.trim();
+            !t.is_empty() && !t.starts_with("Info: Response was interrupted")
+        })
+        .take(4)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let joined = rows.into_iter().rev().collect::<Vec<_>>().join("\n\n");
+    if joined.chars().count() <= 2400 {
+        Some(joined)
+    } else {
+        let tail: String = joined.chars().rev().take(2400).collect::<Vec<_>>().into_iter().rev().collect();
+        Some(format!("…\n{tail}"))
+    }
 }
 
 /// The last report (a `finished` message) in the chat for thread `id` (internal id).
@@ -1653,8 +1726,8 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                     *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
                     set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
                 }
-                Ok(AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative }) => {
-                    record_usage(st, slot, id, total_tokens, output_tokens, cost_usd, cumulative);
+                Ok(AgentEvent::Usage { total_tokens, cached_tokens, output_tokens, cost_usd, cumulative }) => {
+                    record_usage(st, slot, id, total_tokens, cached_tokens, output_tokens, cost_usd, cumulative);
                 }
                 Ok(AgentEvent::ModelResolved(live)) => {
                     let cur = st.db().thread(id).ok().and_then(|t| t.model);
@@ -2141,7 +2214,7 @@ mod tests {
             id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None, effort: None,
             status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
             error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
-            finish: None, changes: None, tokens_total: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,
+            finish: None, changes: None, tokens_total: 0, tokens_cached: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,
         };
         let p = super::preamble(&t, "p", &[]);
         assert!(p.contains("no Co-authored-by"));

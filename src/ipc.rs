@@ -373,6 +373,15 @@ pub struct ProjectView {
     /// optional effort override for the coordinator (None = provider default)
     #[serde(default)]
     pub coordinator_effort: Option<String>,
+    /// cumulative tokens processed by the project's coordinator
+    #[serde(default)]
+    pub coordinator_tokens_total: u64,
+    /// cumulative cached input tokens reported for the coordinator
+    #[serde(default)]
+    pub coordinator_tokens_cached: u64,
+    /// cumulative estimated cost in USD for the coordinator
+    #[serde(default)]
+    pub coordinator_cost_usd: f64,
     /// harnesses that can coordinate (the header dropdown)
     pub coordinators: Vec<HarnessChoice>,
     /// oldest first

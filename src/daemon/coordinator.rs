@@ -299,6 +299,8 @@ struct Slot {
     auto_hops: AtomicU32,
     /// the project's one turn worker: turns run strictly in the order they were queued
     worker: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Turn>>>,
+    /// last cumulative (total_tokens, cached_tokens) reported by the current live coordinator session
+    last_cum_usage: Mutex<(u64, u64)>,
 }
 
 /// What a coordinator turn carries.
@@ -667,6 +669,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                 }
                 slot.in_report_turn.store(reports, Ordering::SeqCst);
                 let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut retried_disconnect = false;
                 loop {
                     let cur_coord = st.db().project(project).map(|p| p.coordinator).unwrap_or_default();
                     tried.insert(cur_coord.clone());
@@ -709,6 +712,16 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                                     );
                                     continue;
                                 }
+                            }
+                            if !retried_disconnect && crate::agent::is_transient_disconnect(&err_s) {
+                                retried_disconnect = true;
+                                let old_agent = slot.agent.lock().unwrap().take();
+                                if let Some(a) = old_agent {
+                                    a.shutdown().await;
+                                }
+                                note(&st, project, "↻ Coordinator connection dropped — reconnecting in 3s…");
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                continue;
                             }
                             // a missing harness is said plainly, not as an internal problem
                             let msg = match e.downcast_ref::<Unavailable>() {
@@ -1021,8 +1034,44 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     }
     st.record_models(&project.coordinator, agent.discovered_models());
     let agent = Arc::new(agent);
+    *slot.last_cum_usage.lock().unwrap() = (0, 0);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))
+}
+
+fn record_coordinator_usage(
+    st: &State,
+    slot: &Slot,
+    project: i64,
+    total: u64,
+    cached: u64,
+    cost: f64,
+    cumulative: bool,
+) {
+    let (dtot, dcached) = if cumulative {
+        let mut prev = slot.last_cum_usage.lock().unwrap();
+        let dt = total.saturating_sub(prev.0);
+        let dc = cached.saturating_sub(prev.1);
+        if total >= prev.0 {
+            prev.0 = total;
+        }
+        if cached >= prev.1 {
+            prev.1 = cached;
+        }
+        (dt, dc)
+    } else {
+        (total, cached)
+    };
+    if dtot == 0 && dcached == 0 && cost <= 0.0 {
+        return;
+    }
+    let r = st.db().conn.execute(
+        "UPDATE projects SET coordinator_tokens_total = coordinator_tokens_total + ?1, coordinator_tokens_cached = coordinator_tokens_cached + ?2, coordinator_cost_usd = coordinator_cost_usd + ?3 WHERE id = ?4",
+        params![dtot as i64, dcached as i64, cost.max(0.0), project],
+    );
+    if let Err(e) = r {
+        eprintln!("swarm: saving coordinator usage for project {project}: {e:#}");
+    }
 }
 
 /// The project still carries the slug made from its first message.
@@ -1130,6 +1179,9 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
                         failed_tools.push(title);
                     }
                 }
+                Ok(AgentEvent::Usage { total_tokens, cached_tokens, cost_usd, cumulative, .. }) => {
+                    record_coordinator_usage(st, slot, project_id, total_tokens, cached_tokens, cost_usd, cumulative);
+                }
                 Ok(AgentEvent::Error(e)) => problems.push(e),
                 Ok(AgentEvent::TurnEnded { .. }) => break,
                 Ok(AgentEvent::Exited { error }) => {
@@ -1201,6 +1253,9 @@ mod tests {
             coordinator_effort: None,
             acp_session_id: None,
             mods: None,
+            coordinator_tokens_total: 0,
+            coordinator_tokens_cached: 0,
+            coordinator_cost_usd: 0.0,
         };
         let ctx = PromptContext {
             threads: &[],

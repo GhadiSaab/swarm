@@ -1316,7 +1316,7 @@ impl ProjectScreen {
                     status.push((format!("  {mins} min"), theme::faint()));
                 }
             }
-            if let Some((tok, st)) = widgets::token_badge(t.tokens_total, t.cost_usd) {
+            if let Some((tok, st)) = widgets::token_badge(t.tokens_total, t.tokens_cached, t.cost_usd) {
                 status.push((format!("  {tok}"), st));
             }
             let spans: Spans = status.iter().map(|(s, st)| (s.as_str(), *st)).collect();

@@ -403,7 +403,9 @@ impl ThreadScreen {
         let show_effort = area.width >= 76;
         let mut status: Vec<(String, ratatui::style::Style)> =
             self.thread.as_ref().map(|t| widgets::status_spans(t.status, tick)).unwrap_or_default();
-        if let Some((tok, st)) = self.thread.as_ref().and_then(|t| widgets::token_badge(t.tokens_total, t.cost_usd)) {
+        if let Some((tok, st)) =
+            self.thread.as_ref().and_then(|t| widgets::token_badge(t.tokens_total, t.tokens_cached, t.cost_usd))
+        {
             status.push((format!("  {tok}"), st));
         }
         status.push(("  ".into(), Style::default()));
@@ -457,6 +459,12 @@ impl ThreadScreen {
         if let Some(n) = &self.notice {
             let msg = fit(n, area.width.saturating_sub(4));
             widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
+        } else if let Some(t) = self.thread.as_ref() {
+            if t.tokens_total >= 1_000_000 && t.status != ThreadStatus::Done {
+                let st = if t.tokens_total >= 5_000_000 { theme::fg(theme::PINK) } else { theme::fg(theme::GOLD) };
+                let hint = fit("↺ Heavy context — Ctrl+K → Handoff to distill & reset cleanly", area.width.saturating_sub(4));
+                widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(hint.as_str(), st)]);
+            }
         }
         key_hints(buf, area, y_keys, &[("⏎", "send"), ("esc", "back to the project"), ("pgup/pgdn", "scroll")]);
 

@@ -737,6 +737,7 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                 if total > 0 || cost > 0.0 {
                     sh.emit(AgentEvent::Usage {
                         total_tokens: total,
+                        cached_tokens: cr,
                         output_tokens: out,
                         cost_usd: cost,
                         cumulative: false,
@@ -856,7 +857,7 @@ for line in sys.stdin:
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 AgentEvent::Text(t) => text.push_str(&t),
-                AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative } => {
+                AgentEvent::Usage { total_tokens, output_tokens, cost_usd, cumulative, .. } => {
                     usage = Some((total_tokens, output_tokens, cost_usd, cumulative));
                 }
                 _ => {}

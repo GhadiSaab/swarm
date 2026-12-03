@@ -755,6 +755,7 @@ impl AcpDriver {
                                     if total > 0 || cost > 0.0 {
                                         self.shared.emit(AgentEvent::Usage {
                                             total_tokens: total,
+                                            cached_tokens: cr,
                                             output_tokens: out,
                                             cost_usd: cost,
                                             cumulative: false,
@@ -768,6 +769,7 @@ impl AcpDriver {
                                     if used > 0 || cost > 0.0 {
                                         self.shared.emit(AgentEvent::Usage {
                                             total_tokens: used,
+                                            cached_tokens: 0,
                                             output_tokens: 0,
                                             cost_usd: cost,
                                             cumulative: true,

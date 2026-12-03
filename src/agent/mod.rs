@@ -24,7 +24,7 @@ pub enum AgentEvent {
     /// Emitted for every permission request. With `Allow` it is already answered.
     Permission { id: String, title: String },
     /// Token usage / cost reported by the harness (turn delta or session cumulative).
-    Usage { total_tokens: u64, output_tokens: u64, cost_usd: f64, cumulative: bool },
+    Usage { total_tokens: u64, cached_tokens: u64, output_tokens: u64, cost_usd: f64, cumulative: bool },
     /// Live resolved model ID reported by the harness (e.g. `claude-sonnet-5-5`).
     ModelResolved(String),
     /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.
@@ -471,6 +471,64 @@ pub(crate) fn is_auth_text(t: &str) -> bool {
     PHRASES.iter().any(|p| norm.contains(&format!(" {p} ")))
 }
 
+/// True when an agent error looks like a transient connection/network/server drop or
+/// unexpected process exit that is safe to auto-reconnect and retry (never auth, quota,
+/// invalid model, or user-cancelled errors).
+pub(crate) fn is_transient_disconnect(err: &str) -> bool {
+    if is_auth_text(err) || crate::accounts::is_quota_error(err) {
+        return false;
+    }
+    let low = err.to_lowercase();
+    const NON_RETRYABLE: &[&str] = &[
+        "not offered",
+        "unknown harness",
+        "unknown coordinator",
+        "not installed",
+        "isn't installed",
+        "cancelled by user",
+        "canceled by user",
+        "permission denied",
+        "invalid model",
+        "model not found",
+    ];
+    if NON_RETRYABLE.iter().any(|p| low.contains(p)) {
+        return false;
+    }
+    const TRANSIENT: &[&str] = &[
+        "stopped unexpectedly",
+        "agent exited",
+        "no activity from",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "broken pipe",
+        "unexpected eof",
+        "stream closed",
+        "transport closed",
+        "channel closed",
+        "econnreset",
+        "etimedout",
+        "enotfound",
+        "eai_again",
+        "epipe",
+        "socket hang up",
+        "network error",
+        "dns",
+        "server error",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        " 502",
+        " 503",
+        " 504",
+        "overloaded",
+        "response was interrupted",
+        "timed out",
+    ];
+    TRANSIENT.iter().any(|p| low.contains(p))
+}
+
 pub(crate) async fn wait_exit(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
@@ -896,5 +954,17 @@ mod tests {
         h.protocol = Some(Protocol::Claude);
         h.command = vec!["claude-code-acp".into()];
         assert_eq!(h.effective_protocol(), Protocol::Acp);
+    }
+
+    #[test]
+    fn transient_disconnect_classification() {
+        assert!(is_transient_disconnect("Copilot stopped unexpectedly: connection reset by peer"));
+        assert!(is_transient_disconnect("no activity from codex for 300s, turn ended"));
+        assert!(is_transient_disconnect("HTTP 503 Service Unavailable"));
+        assert!(is_transient_disconnect("DNS lookup failed: ENOTFOUND"));
+        assert!(!is_transient_disconnect("authentication required: please login"));
+        assert!(!is_transient_disconnect("You have hit your usage limit (429)"));
+        assert!(!is_transient_disconnect("model `foo` not offered by claude"));
+        assert!(!is_transient_disconnect("Info: Operation cancelled by user"));
     }
 }

@@ -116,9 +116,9 @@ pub fn keys_row(area: Rect) -> u16 {
     area.bottom().saturating_sub(if area.height >= 20 { 2 } else { 1 })
 }
 
-/// Compact token/cost badge for a thread (e.g. `"48k tok"` or `"48k tok · $0.42"`).
+/// Compact token/cost badge for a thread (e.g. `"48k tok"`, `"4.5M tok · 82% cached"`, or `"48k tok · $0.42"`).
 /// Highlighted in gold at >= 1M tokens and pink at >= 5M tokens so runaway loops stand out.
-pub fn token_badge(total_tokens: u64, cost_usd: f64) -> Option<(String, Style)> {
+pub fn token_badge(total_tokens: u64, cached_tokens: u64, cost_usd: f64) -> Option<(String, Style)> {
     if total_tokens == 0 && cost_usd < 0.005 {
         return None;
     }
@@ -131,11 +131,17 @@ pub fn token_badge(total_tokens: u64, cost_usd: f64) -> Option<(String, Style)> 
     } else {
         format!("{total_tokens} tok")
     };
-    let label = if cost_usd >= 0.01 {
-        format!("{tok} · ${cost_usd:.2}")
-    } else {
-        tok
-    };
+    let mut parts = vec![tok];
+    if cached_tokens > 0 && total_tokens > 0 {
+        let pct = ((cached_tokens.min(total_tokens) as f64 / total_tokens as f64) * 100.0).round() as u64;
+        if pct >= 5 {
+            parts.push(format!("{pct}% cached"));
+        }
+    }
+    if cost_usd >= 0.01 {
+        parts.push(format!("${cost_usd:.2}"));
+    }
+    let label = parts.join(" · ");
     let style = if total_tokens >= 5_000_000 {
         theme::fg(theme::PINK)
     } else if total_tokens >= 1_000_000 {
@@ -1750,15 +1756,16 @@ mod tests {
 
     #[test]
     fn token_badge_formats_and_highlights() {
-        assert!(super::token_badge(0, 0.0).is_none());
-        let (lbl, _) = super::token_badge(850, 0.0).unwrap();
+        assert!(super::token_badge(0, 0, 0.0).is_none());
+        let (lbl, _) = super::token_badge(850, 0, 0.0).unwrap();
         assert_eq!(lbl, "850 tok");
-        let (lbl, _) = super::token_badge(48_200, 0.42).unwrap();
+        let (lbl, _) = super::token_badge(48_200, 0, 0.42).unwrap();
         assert_eq!(lbl, "48.2k tok · $0.42");
-        let (lbl, st) = super::token_badge(2_300_000, 0.0).unwrap();
-        assert_eq!(lbl, "2.3M tok");
+        let (lbl, st) = super::token_badge(2_300_000, 1_840_000, 0.0).unwrap();
+        assert_eq!(lbl, "2.3M tok · 80% cached");
         assert_eq!(st, crate::tui::theme::fg(crate::tui::theme::GOLD));
-        let (_, st_hi) = super::token_badge(6_000_000, 1.5).unwrap();
+        let (lbl_hi, st_hi) = super::token_badge(6_000_000, 5_100_000, 1.5).unwrap();
+        assert_eq!(lbl_hi, "6.0M tok · 85% cached · $1.50");
         assert_eq!(st_hi, crate::tui::theme::fg(crate::tui::theme::PINK));
     }
 

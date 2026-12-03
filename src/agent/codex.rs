@@ -757,10 +757,15 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
         "thread/tokenUsage/updated" => {
             let tot = &params["tokenUsage"]["total"];
             let total = tot["totalTokens"].as_u64().unwrap_or(0);
+            let cached = tot["cachedInputTokens"]
+                .as_u64()
+                .or_else(|| tot["cachedReadTokens"].as_u64())
+                .unwrap_or(0);
             let out = tot["outputTokens"].as_u64().unwrap_or(0);
             if total > 0 {
                 sh.emit(AgentEvent::Usage {
                     total_tokens: total,
+                    cached_tokens: cached,
                     output_tokens: out,
                     cost_usd: 0.0,
                     cumulative: true,
