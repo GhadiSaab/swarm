@@ -89,7 +89,69 @@ pub fn highlight_selection(buf: &mut Buffer, sel: Selection) {
     }
 }
 
-/// Extract clean text from the selected cells of `buf`.
+/// Inspect a full pane row `left..=right` to find:
+/// - `content_start`: column of first non-space text cell (after any `▎` accent bar)
+/// - `content_end`: column of last non-space text cell (inclusive), or `None` if blank
+/// - `bar_end`: if the row starts with a TUI left accent bar (`▎` + optional single space), the
+///   first column after that bar so continuation rows never copy the bar itself.
+fn inspect_pane_row(buf: &Buffer, row: u16, left: u16, right: u16) -> (u16, Option<u16>, Option<u16>) {
+    let mut x = left;
+    while x <= right && buf.cell((x, row)).is_none_or(|c| c.symbol().trim().is_empty()) {
+        x += 1;
+    }
+    if x > right {
+        return (right + 1, None, None);
+    }
+    let mut bar_end = None;
+    if buf.cell((x, row)).is_some_and(|c| c.symbol() == "▎") {
+        x += 1;
+        if x <= right && buf.cell((x, row)).is_some_and(|c| c.symbol() == " ") {
+            x += 1;
+        }
+        bar_end = Some(x);
+        while x <= right && buf.cell((x, row)).is_none_or(|c| c.symbol().trim().is_empty()) {
+            x += 1;
+        }
+        if x > right {
+            return (right + 1, None, bar_end);
+        }
+    }
+    let content_start = x;
+    let mut content_end = content_start;
+    for cx in (content_start..=right).rev() {
+        if buf.cell((cx, row)).is_some_and(|c| !c.symbol().trim().is_empty()) {
+            content_end = cx;
+            break;
+        }
+    }
+    (content_start, Some(content_end), bar_end)
+}
+
+/// True when `line` starts with a structural marker (bullet, numbered item, heading, box border,
+/// code fence) that should always begin on its own newline rather than joining the previous line.
+fn starts_new_block(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    for p in ["- ", "* ", "+ ", "• ", "▸ ", "› ", "● ", "○ ", "✔ ", "✗ ", "◉ ", "❓ ", "✎ ", "↺ ", "# ", "## ", "### ", "```", "┌", "├", "└", "│", "─", "╭", "╰", "|"] {
+        if trimmed.starts_with(p) {
+            return true;
+        }
+    }
+    // Numbered list item like "1. " or "12) "
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i + 1 < bytes.len() && matches!(bytes[i], b'.' | b')') && bytes[i + 1] == b' '
+}
+
+/// Extract clean text from the selected cells of `buf`:
+/// - Clips horizontally to the pane containing the drag anchor (never grabs the sidebar).
+/// - Strips TUI left margin & `▎` card gutter while preserving relative indentation (e.g. code blocks).
+/// - Unwraps soft-wrapped prose lines back into clean single spaces while preserving intentional
+///   newlines, blank lines, lists, and code blocks.
 pub fn extract_selection(buf: &Buffer, sel: Selection) -> String {
     if !sel.is_dragged() {
         return String::new();
@@ -99,27 +161,113 @@ pub fn extract_selection(buf: &Buffer, sel: Selection) -> String {
     let area = buf.area;
     let y_start = r1.max(area.y);
     let y_end = r2.min(area.bottom().saturating_sub(1));
-    let mut lines = Vec::new();
-    for r in y_start..=y_end {
+
+    // Estimate the pane's text right wrap column from visible rows in this pane.
+    let mut max_pane_end = left;
+    let scan_top = area.y.saturating_add(2).min(y_start);
+    let scan_bot = area.bottom().saturating_sub(1).max(y_end);
+    for r in scan_top..=scan_bot {
+        let (_, end, _) = inspect_pane_row(buf, r, left, right);
+        if let Some(e) = end {
+            // Ignore full-width horizontal rule lines (`───`).
+            let is_rule = buf.cell((e, r)).is_some_and(|c| matches!(c.symbol(), "─" | "━" | "═" | "╮" | "╯"));
+            if !is_rule {
+                max_pane_end = max_pane_end.max(e);
+            }
+        }
+    }
+    let pane_w = right.saturating_sub(left) + 1;
+    let wrap_right = max_pane_end.max(left + pane_w.min(86).saturating_sub(6));
+
+    // Inspect each selected row in the full pane to find the common TUI left margin.
+    struct RowInfo {
+        text: String,
+        indent: u16,
+        end_col: u16,
+        full_row_right: bool,
+        blank: bool,
+    }
+    let meta: Vec<(u16, u16, Option<u16>, Option<u16>)> = (y_start..=y_end)
+        .map(|r| {
+            let (cs, ce, be) = inspect_pane_row(buf, r, left, right);
+            (r, cs, ce, be)
+        })
+        .collect();
+    let common_margin = meta
+        .iter()
+        .filter(|(_, _, ce, _)| ce.is_some())
+        .map(|(_, cs, _, _)| *cs)
+        .min()
+        .unwrap_or(left);
+
+    let mut rows = Vec::with_capacity(meta.len());
+    for (r, cs, ce, be) in meta {
         let (x0, x1) = row_span(r, r1, c1, r2, c2, left, right);
+        // Strip the shared TUI margin and any `▎ ` gutter on rows starting in the margin.
+        let floor = be.map_or(common_margin, |b| b.max(common_margin));
+        let eff_x0 = if r > r1 || x0 <= floor { x0.max(floor) } else { x0 };
         let mut line = String::new();
-        for x in x0..=x1 {
-            if let Some(cell) = buf.cell((x, r)) {
-                let sym = cell.symbol();
-                if !sym.is_empty() {
-                    line.push_str(sym);
+        if eff_x0 <= x1 {
+            for x in eff_x0..=x1 {
+                if let Some(cell) = buf.cell((x, r)) {
+                    let sym = cell.symbol();
+                    if !sym.is_empty() {
+                        line.push_str(sym);
+                    }
                 }
             }
         }
-        lines.push(line.trim_end().to_string());
+        let trimmed = line.trim_end().to_string();
+        let blank = trimmed.is_empty();
+        rows.push(RowInfo {
+            text: trimmed,
+            indent: cs.saturating_sub(floor),
+            end_col: ce.unwrap_or(eff_x0).min(x1),
+            full_row_right: r < r2,
+            blank,
+        });
     }
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
+
+    while rows.first().is_some_and(|r| r.blank) {
+        rows.remove(0);
     }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
+    while rows.last().is_some_and(|r| r.blank) {
+        rows.pop();
     }
-    lines.join("\n")
+    if rows.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    for i in 0..rows.len() {
+        if i == 0 {
+            out.push_str(&rows[0].text);
+            continue;
+        }
+        let prev = &rows[i - 1];
+        let cur = &rows[i];
+        let join_soft_wrap = !prev.blank
+            && !cur.blank
+            && prev.full_row_right
+            && prev.text.chars().count() >= 24
+            && cur.indent == prev.indent
+            && !starts_new_block(cur.text.trim_start())
+            && {
+                let first_word = cur.text.trim_start().split_whitespace().next().unwrap_or("");
+                let fw = unicode_width::UnicodeWidthStr::width(first_word) as u16;
+                fw > 0 && prev.end_col.saturating_add(1).saturating_add(fw) >= wrap_right.saturating_sub(2)
+            };
+        if join_soft_wrap {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(cur.text.trim_start());
+        } else {
+            out.push('\n');
+            out.push_str(&cur.text);
+        }
+    }
+    out
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -213,5 +361,40 @@ mod tests {
         let text = extract_selection(&buf, sel);
         assert_eq!(text, "chat line 1\nchat line 2\nchat line 3");
         assert!(!text.contains("SIDEBAR"));
+    }
+
+    #[test]
+    fn extract_selection_unwraps_soft_wrapped_prose_and_strips_tui_margin() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 10));
+        for y in 0..10 {
+            buf.set_string(74, y, "│", Style::default());
+            buf.set_string(76, y, "SIDEBAR", Style::default());
+        }
+        // 3-space chat margin, soft-wrapped right near col 71
+        buf.set_string(
+            3,
+            2,
+            "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best",
+            Style::default(),
+        );
+        buf.set_string(3, 3, "model is locked.”", Style::default());
+
+        let sel = Selection { anchor: (3, 2), head: (22, 3), dragging: false };
+        let text = extract_selection(&buf, sel);
+        assert_eq!(
+            text,
+            "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best model is locked.”"
+        );
+    }
+
+    #[test]
+    fn extract_selection_strips_card_gutter_and_preserves_code_indent() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
+        buf.set_string(3, 1, "▎ fn main() {", Style::default());
+        buf.set_string(3, 2, "▎     let x = 1;", Style::default());
+        buf.set_string(3, 3, "▎ }", Style::default());
+        let sel = Selection { anchor: (5, 1), head: (10, 3), dragging: false };
+        let text = extract_selection(&buf, sel);
+        assert_eq!(text, "fn main() {\n    let x = 1;\n}");
     }
 }
