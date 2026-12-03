@@ -694,6 +694,7 @@ impl WireClient {
 
 pub async fn connect_wire(addr: &str) -> Result<WireClient> {
     if addr.starts_with("wss://") || addr.starts_with("ws://") {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
         let (ws, _) = tokio_tungstenite::connect_async(addr)
@@ -759,9 +760,9 @@ pub async fn connect_wire(addr: &str) -> Result<WireClient> {
 }
 
 async fn handle_hub_conn(mut stream: TcpStream, hub: Arc<RoomHub>) {
-    // Peek initial bytes to auto-detect HTTP WebSocket upgrades (Cloudflare Tunnel / Caddy / Nginx)
-    // vs plain HTTP health checks vs raw TCP NDJSON (Direct laptop / Tailscale).
-    let mut head = [0u8; 512];
+    // Peek initial bytes (up to 4 KiB to cover Cloudflare / reverse-proxy headers) to auto-detect
+    // HTTP WebSocket upgrades vs plain HTTP health checks vs raw TCP NDJSON.
+    let mut head = [0u8; 4096];
     let n = match tokio::time::timeout(std::time::Duration::from_secs(10), stream.peek(&mut head)).await {
         Ok(Ok(n)) if n > 0 => n,
         _ => return,
