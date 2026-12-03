@@ -123,9 +123,9 @@ pub fn readonly_allows(kind: Option<&str>, title: &str) -> bool {
     }
 }
 
-/// Split a shell command into pipeline segments (`|`), rejecting dangerous syntax:
-/// newlines, redirections (`<`, `>`), chaining (`;`, `&&`, `||`, `&`), subshells (`(...)`,
-/// `$(...)`, backticks), and unclosed quotes.
+/// Split a shell command into pipeline / `&&`-chained segments (`|`, `&&`), rejecting
+/// dangerous syntax: newlines, redirections (`<`, `>`), `;`, `||`, background `&`,
+/// subshells (`(...)`, `$(...)`, backticks), and unclosed quotes.
 fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
     let cmd = cmd.trim();
     if cmd.is_empty() || cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
@@ -188,7 +188,21 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
                 }
                 segments.push(std::mem::take(&mut words));
             }
-            ';' | '&' | '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
+            '&' => {
+                if chars.peek() != Some(&'&') {
+                    return None; // background `&`
+                }
+                chars.next(); // consume second `&`
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                if words.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut words));
+            }
+            ';' | '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
             '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
             c if c.is_whitespace() => {
                 if in_word {
@@ -230,7 +244,10 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
     match prog.as_str() {
         "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat"
         | "file" | "basename" | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du"
-        | "df" | "rev" | "column" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "jq" => true,
+        | "df" | "rev" | "column" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "jq"
+        | "echo" => true,
+        "printf" => !args.iter().any(|a| a == "-v" || a.starts_with("-v")),
+        "cd" => args.len() <= 2 && args.iter().filter(|a| *a != "--").count() <= 1,
         "sort" => !args.iter().any(|a| a == "-o" || a.starts_with("-o") || a == "--output" || a.starts_with("--output=")),
         "uniq" => {
             // `uniq INPUT OUTPUT` writes OUTPUT; allow at most 1 positional argument.
@@ -832,7 +849,19 @@ mod tests {
         assert!(coordinator_allows(Some("execute"), "ls -la /home/ghadi/perso/video-edit"));
         assert!(coordinator_allows(Some("execute"), "gh issue view 6"));
         assert!(coordinator_allows(Some("execute"), "find . -type f | sort"));
+        assert!(coordinator_allows(
+            Some("execute"),
+            "git -C /home/ghadi/perso/tvos remote -v && cd /home/ghadi/perso/tvos && gh issue list --limit 50 --json number,title,state,labels,assignees,updatedAt"
+        ));
+        assert!(readonly_allows(
+            Some("execute"),
+            "git status -s && ls -la && echo \"--- GIT LOG ---\" && git log --oneline -n 40"
+        ));
         assert!(!coordinator_allows(Some("execute"), "ls -la && rm -rf /"));
+        assert!(!coordinator_allows(Some("execute"), "cd /tmp && rm -rf ."));
+        assert!(!coordinator_allows(Some("execute"), "git status & ls"));
+        assert!(!coordinator_allows(Some("execute"), "git status &&"));
+        assert!(!coordinator_allows(Some("execute"), "echo hi > out.txt"));
         assert!(!coordinator_allows(Some("execute"), "cat README.md > out.txt"));
     }
 

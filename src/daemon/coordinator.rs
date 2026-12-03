@@ -849,11 +849,30 @@ struct Reply {
     body: String,
     flushed: Option<Instant>,
     dirty: bool,
+    needs_break: bool,
+}
+
+fn append_with_tool_break(body: &mut String, text: &str, needs_break: &mut bool) {
+    if *needs_break && !text.is_empty() {
+        *needs_break = false;
+        let trailing_nl = body.bytes().rev().take_while(|&b| b == b'\n').count();
+        let leading_nl = text.bytes().take_while(|&b| b == b'\n').count();
+        for _ in (trailing_nl + leading_nl)..2 {
+            body.push('\n');
+        }
+    }
+    body.push_str(text);
 }
 
 impl Reply {
+    fn mark_tool_break(&mut self) {
+        if !self.body.trim().is_empty() {
+            self.needs_break = true;
+        }
+    }
+
     fn push(&mut self, st: &State, text: &str) {
-        self.body.push_str(text);
+        append_with_tool_break(&mut self.body, text, &mut self.needs_break);
         self.dirty = true;
         if self.flushed.is_none_or(|t| t.elapsed() >= FLUSH_EVERY) {
             self.flush(st);
@@ -1091,7 +1110,7 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     };
 
     let mut rx = agent.events();
-    let mut reply = Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false };
+    let mut reply = Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false, needs_break: false };
     let mut problems: Vec<String> = Vec::new();
     let mut failed_tools: Vec<String> = Vec::new();
     let mut ran_tool = false;
@@ -1105,6 +1124,7 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
                 Ok(AgentEvent::Text(t)) => reply.push(st, &t),
                 Ok(AgentEvent::ToolCall { title, status }) => {
                     ran_tool = true;
+                    reply.mark_tool_break();
                     let title = title.trim().to_string();
                     if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
                         failed_tools.push(title);
@@ -1268,5 +1288,19 @@ name = "Codex · perso"
         // Resetting on next user turn restores budget
         slot.auto_hops.store(0, Ordering::SeqCst);
         assert!(coords.consume_auto_hop(7, 2).is_ok());
+    }
+
+    #[test]
+    fn tool_break_inserts_clean_paragraph_separator() {
+        let mut body = "Checking repo.".to_string();
+        let mut br = true;
+        append_with_tool_break(&mut body, "Got it!", &mut br);
+        assert_eq!(body, "Checking repo.\n\nGot it!");
+        assert!(!br);
+
+        let mut body2 = "Checking repo.\n".to_string();
+        let mut br2 = true;
+        append_with_tool_break(&mut body2, "\nGot it!", &mut br2);
+        assert_eq!(body2, "Checking repo.\n\nGot it!");
     }
 }
