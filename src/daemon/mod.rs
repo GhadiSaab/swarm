@@ -180,6 +180,8 @@ impl State {
             available: harness_available(h),
             model: h.model.clone(),
             models: self.models_for(&h.id),
+            effort: h.effort.clone(),
+            efforts: h.supported_efforts(),
             host: h.host.clone(),
         }
     }
@@ -474,7 +476,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 };
                 send(&mut w, &reply(Ok(Response::HomeInfo(info)))).await
             }
-            Request::CreateProject { folder, first_message, coordinator, coordinator_model } => {
+            Request::CreateProject { folder, first_message, coordinator, coordinator_model, coordinator_effort } => {
                 let r = {
                     let cfg = st.cfg();
                     projects::create(
@@ -484,6 +486,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                         &first_message,
                         coordinator.as_deref(),
                         coordinator_model.as_deref(),
+                        coordinator_effort.as_deref(),
                     )
                 };
                 if let Ok(p) = &r {
@@ -520,8 +523,16 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = coordinator::set_coordinator_model(&st, project, model.as_deref()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
+            Request::SetCoordinatorEffort { project, effort } => {
+                let r = coordinator::set_coordinator_effort(&st, project, effort.as_deref()).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
             Request::SetThreadModel { thread, model } => {
                 let r = threads::set_model(&st, thread, model.as_deref()).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetThreadEffort { thread, effort } => {
+                let r = threads::set_effort(&st, thread, effort.as_deref()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::Tool { project, from_thread, name, args } => {
@@ -565,10 +576,20 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::apply(&st, id).await.map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
-            Request::StartThread { project, harness, task, title, model } => {
+            Request::StartThread { project, harness, task, title, model, effort } => {
                 let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| threads::title_from(&task));
-                let r = threads::start(&st, project, &title, &harness, &task, model.as_deref(), false, store::Role::User)
-                    .map(|_| Response::Ok);
+                let r = threads::start(
+                    &st,
+                    project,
+                    &title,
+                    &harness,
+                    &task,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    false,
+                    store::Role::User,
+                )
+                .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::ListAccounts => {
@@ -936,6 +957,7 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         project,
         coordinator: p.coordinator,
         coordinator_model: p.coordinator_model,
+        coordinator_effort: p.coordinator_effort,
         coordinators: coordinator::choices_for(st),
         messages,
         busy: st.coordinators.busy(id),
@@ -1009,13 +1031,17 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
     let db = st.db();
     let thread = db.thread(id).map_err(|_| anyhow::anyhow!("no thread {id}"))?;
     let project_name = db.project(thread.project_id)?.name;
-    let (harness_name, harness_color, default_model) = {
+    let (harness_name, harness_color, default_model, default_effort, efforts) = {
         let cfg = st.cfg();
         let harness_def = cfg.harness(&thread.harness);
         (
             harness_def.map(|h| h.name.clone()).unwrap_or_else(|| thread.harness.clone()),
             harness_def.map(|h| h.color.clone()).unwrap_or_default(),
             harness_def.and_then(|h| h.model.clone()),
+            harness_def.and_then(|h| h.effort.clone()),
+            harness_def
+                .map(|h| h.supported_efforts())
+                .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "max".into()]),
         )
     };
     let models = st.models_for(&thread.harness);
@@ -1028,6 +1054,8 @@ fn open_thread(st: &State, id: i64) -> Result<Response> {
         harness_color,
         default_model,
         models,
+        default_effort,
+        efforts,
     }))
 }
 

@@ -51,6 +51,7 @@ pub async fn call(
             let max_hops = st.cfg().defaults.max_auto_hops;
             st.coordinators.consume_auto_hop(project, max_hops)?;
             let model = args.get("model").and_then(Value::as_str);
+            let effort = args.get("effort").and_then(Value::as_str);
             let readonly = args.get("readonly").and_then(Value::as_bool).unwrap_or(false);
             let t = threads::start(
                 st,
@@ -59,6 +60,7 @@ pub async fn call(
                 str_arg(args, "harness")?,
                 str_arg(args, "task")?,
                 model,
+                effort,
                 readonly,
                 Role::Coordinator,
             )?;

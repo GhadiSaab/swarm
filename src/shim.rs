@@ -37,6 +37,9 @@ struct StartThread {
     /// optional model id for that agent; omit to use its default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// optional reasoning/thinking effort (low, medium, high, xhigh, max); omit to use provider default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     /// true for threads that only read and report (research, questions): they work in the
     /// project folder itself. Omit for anything that may change files: those get their own
     /// copy, and the user applies the changes.

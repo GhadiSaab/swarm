@@ -1,8 +1,8 @@
 //! Home: starfield, "What are you working on?", the prompt, your projects.
 use super::theme;
 use super::widgets::{
-    self, fit, fit_left, key_hints, put, put_centered, tilde, width, ModelHit, ModelMenu, ModelMenuAction, Spans,
-    Starfield,
+    self, fit, fit_left, key_hints, put, put_centered, tilde, width, EffortMenu, EffortMenuAction, ModelHit,
+    ModelMenu, ModelMenuAction, Spans, Starfield,
 };
 use crate::ipc::{HarnessChoice, HomeInfo, ProjectSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -25,6 +25,7 @@ pub enum Action {
         text: String,
         coordinator: Option<String>,
         model: Option<String>,
+        effort: Option<String>,
     },
     Open(i64),
     RequestDelete(i64),
@@ -34,9 +35,11 @@ pub enum Action {
 enum Hit {
     CoordPicker,
     ModelPicker,
+    EffortPicker,
     Coordinator(String),
     ModelPick(Option<String>),
     ModelCustom,
+    EffortPick(Option<String>),
 }
 
 pub struct Home {
@@ -59,9 +62,11 @@ pub struct Home {
     coordinators: Vec<HarnessChoice>,
     coordinator: String,
     model: Option<String>,
+    effort: Option<String>,
     coord_menu: bool,
     coord_selected: usize,
     model_menu: ModelMenu,
+    effort_menu: EffortMenu,
     // hit-testing, filled by `draw`
     rows: Vec<(Rect, i64)>,
     hits: Vec<(Rect, Hit)>,
@@ -85,9 +90,11 @@ impl Home {
             coordinators: Vec::new(),
             coordinator: String::new(),
             model: None,
+            effort: None,
             coord_menu: false,
             coord_selected: 0,
             model_menu: ModelMenu::default(),
+            effort_menu: EffortMenu::default(),
             rows: Vec::new(),
             hits: Vec::new(),
             prompt: Rect::default(),
@@ -105,6 +112,17 @@ impl Home {
         if self.coordinator.is_empty() || !self.coordinators.iter().any(|c| c.id == self.coordinator) {
             self.coordinator = info.default_coordinator;
             self.model = None;
+            self.effort = None;
+        }
+    }
+
+    pub fn open_effort_picker(&mut self) {
+        self.coord_menu = false;
+        self.model_menu.close();
+        if !self.coordinators.is_empty() {
+            let efforts = self.current_efforts();
+            let cur = self.effort.clone();
+            self.effort_menu.open(cur.as_deref(), &efforts);
         }
     }
 
@@ -122,6 +140,13 @@ impl Home {
         self.current_choice().map(|c| c.models.clone()).unwrap_or_default()
     }
 
+    fn current_efforts(&self) -> Vec<String> {
+        self.current_choice()
+            .map(|c| c.efforts.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "max".into()])
+    }
+
     fn select_coordinator(&mut self, id: String) {
         let Some(c) = self.coordinators.iter().find(|c| c.id == id) else { return };
         if !c.available {
@@ -131,6 +156,7 @@ impl Home {
         if self.coordinator != id {
             self.coordinator = id;
             self.model = None;
+            self.effort = None;
         }
     }
 
@@ -187,6 +213,13 @@ impl Home {
         if k.code == KeyCode::Char('c') && ctrl {
             return Action::Quit;
         }
+        if self.effort_menu.open {
+            let efforts = self.current_efforts();
+            if let EffortMenuAction::Picked(e) = self.effort_menu.on_key(k, &efforts) {
+                self.effort = e;
+            }
+            return Action::None;
+        }
         if self.model_menu.open {
             let models = self.current_models();
             if let ModelMenuAction::Picked(m) = self.model_menu.on_key(k, &models) {
@@ -225,6 +258,7 @@ impl Home {
                         text: text.trim().to_string(),
                         coordinator: (!self.coordinator.is_empty()).then(|| self.coordinator.clone()),
                         model: self.model.clone(),
+                        effort: self.effort.clone(),
                     };
                 }
             }
@@ -317,8 +351,10 @@ impl Home {
                 let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
                 let was_coord = self.coord_menu;
                 let was_model = self.model_menu.open;
+                let was_effort = self.effort_menu.open;
                 self.coord_menu = false;
                 self.model_menu.close();
+                self.effort_menu.close();
                 match hit {
                     Some(Hit::Coordinator(id)) => {
                         self.select_coordinator(id);
@@ -328,13 +364,17 @@ impl Home {
                         self.model = m;
                         return Action::None;
                     }
+                    Some(Hit::EffortPick(e)) => {
+                        self.effort = e;
+                        return Action::None;
+                    }
                     Some(Hit::ModelCustom) => {
                         let models = self.current_models();
                         self.model_menu.open = true;
                         self.model_menu.focus_custom(&models);
                         return Action::None;
                     }
-                    _ if was_coord || was_model => return Action::None,
+                    _ if was_coord || was_model || was_effort => return Action::None,
                     Some(Hit::CoordPicker) => {
                         if !self.coordinators.is_empty() {
                             self.coord_selected =
@@ -349,6 +389,10 @@ impl Home {
                             let cur = self.model.clone();
                             self.model_menu.open(cur.as_deref(), &models);
                         }
+                        return Action::None;
+                    }
+                    Some(Hit::EffortPicker) => {
+                        self.open_effort_picker();
                         return Action::None;
                     }
                     None => {}
@@ -418,9 +462,10 @@ impl Home {
             }
         }
 
-        // top-right coordinator + model pickers (same language as the project header)
+        // top-right coordinator + model + effort pickers (same language as the project header)
         let mut coord_px = area.right().saturating_sub(2);
         let mut model_px = coord_px;
+        let mut effort_px = coord_px;
         if !self.coordinators.is_empty() && h >= 10 {
             let right = area.right().saturating_sub(2);
             let shown_model = self
@@ -430,12 +475,22 @@ impl Home {
                 .unwrap_or("default");
             let model_val = fit(shown_model, 22);
             let model_text = format!("model: {model_val} ▾");
+            let shown_effort = self
+                .effort
+                .as_deref()
+                .or_else(|| self.current_choice().and_then(|c| c.effort.as_deref()))
+                .unwrap_or("default");
+            let effort_text = format!("effort: {shown_effort} ▾");
             let coord_val = if self.coordinator.is_empty() { "…" } else { self.coordinator.as_str() };
             let coord_text = format!("coordinator: {coord_val} ▾");
+            let ew = width(&effort_text);
             let mw = width(&model_text);
             let cw = width(&coord_text);
             let show_model = w >= cw + mw + 6;
-            let total_w = if show_model { cw + 2 + mw } else { cw };
+            let show_effort = show_model && w >= cw + mw + ew + 10;
+            let total_w = cw
+                + if show_model { 2 + mw } else { 0 }
+                + if show_effort { 2 + ew } else { 0 };
             let start_x = right.saturating_sub(total_w);
             coord_px = start_x;
             put(
@@ -461,6 +516,18 @@ impl Home {
                 );
                 self.hits.push((Rect::new(model_px, 1, mw, 1), Hit::ModelPicker));
             }
+            if show_effort {
+                effort_px = model_px + mw + 2;
+                let e_style = if self.effort.is_some() { theme::fg(theme::GOLD) } else { theme::mute() };
+                put(
+                    buf,
+                    effort_px,
+                    1,
+                    right + 1,
+                    &vec![("effort: ", theme::faint()), (&effort_text["effort: ".len()..], e_style)],
+                );
+                self.hits.push((Rect::new(effort_px, 1, ew, 1), Hit::EffortPicker));
+            }
             clear.push(widgets::pad(Rect::new(start_x, 1, total_w, 1), 2, 0));
         }
 
@@ -471,7 +538,11 @@ impl Home {
         clear.push(widgets::pad(q, 2, 0));
 
         // Spotlight-style elevated prompt bar
-        let focused = self.focus == Focus::Prompt && !self.help && !self.coord_menu && !self.model_menu.open;
+        let focused = self.focus == Focus::Prompt
+            && !self.help
+            && !self.coord_menu
+            && !self.model_menu.open
+            && !self.effort_menu.open;
         let boxr = Rect::new(col.x, y_box, col.width, 3).intersection(area);
         self.prompt = boxr;
         clear.push(widgets::pad(boxr, 2, 0));
@@ -594,6 +665,23 @@ impl Home {
                         ModelHit::Custom => Hit::ModelCustom,
                     },
                 ));
+            }
+        }
+        if self.effort_menu.open {
+            let efforts = self.current_efforts();
+            let def = self.current_choice().and_then(|c| c.effort.clone());
+            let (_, ehits) = self.effort_menu.draw(
+                buf,
+                area,
+                effort_px,
+                2,
+                "effort",
+                self.effort.as_deref(),
+                def.as_deref(),
+                &efforts,
+            );
+            for (r, e) in ehits {
+                self.hits.push((r, Hit::EffortPick(e)));
             }
         }
         if self.help {

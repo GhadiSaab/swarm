@@ -32,6 +32,8 @@ pub enum Request {
         coordinator: Option<String>,
         #[serde(default)]
         coordinator_model: Option<String>,
+        #[serde(default)]
+        coordinator_effort: Option<String>,
     },
     /// Permanently remove a project from swarm (stops agents/sharing, removes isolated worktrees & DB rows; never touches the real project folder) → `Response::Note`.
     DeleteProject { id: i64 },
@@ -49,8 +51,12 @@ pub enum Request {
     },
     /// Switch the project's coordinator model (`None` = harness default); preserves session.
     SetCoordinatorModel { project: i64, model: Option<String> },
+    /// Switch the project's coordinator reasoning/thinking effort (`None` = provider default).
+    SetCoordinatorEffort { project: i64, effort: Option<String> },
     /// Switch a thread's model (`None` = harness default); preserves session.
     SetThreadModel { thread: i64, model: Option<String> },
+    /// Switch a thread's reasoning/thinking effort (`None` = provider default).
+    SetThreadEffort { thread: i64, effort: Option<String> },
     /// A coordinator or thread tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
     Tool {
         project: i64,
@@ -88,6 +94,8 @@ pub enum Request {
         title: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
     },
     /// List all configured accounts and their live auth / quota status → `Response::Accounts`.
     ListAccounts,
@@ -345,6 +353,12 @@ pub struct ThreadView {
     /// selectable models for the thread's harness (config + live-discovered)
     #[serde(default)]
     pub models: Vec<String>,
+    /// configured default effort of the thread's harness (when thread.effort is None)
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// supported effort levels for the thread's harness
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 /// The project screen's initial state.
@@ -356,6 +370,9 @@ pub struct ProjectView {
     /// optional model override for the coordinator (None = harness default)
     #[serde(default)]
     pub coordinator_model: Option<String>,
+    /// optional effort override for the coordinator (None = provider default)
+    #[serde(default)]
+    pub coordinator_effort: Option<String>,
     /// harnesses that can coordinate (the header dropdown)
     pub coordinators: Vec<HarnessChoice>,
     /// oldest first
@@ -395,6 +412,12 @@ pub struct HarnessChoice {
     /// selectable models (configured + live-discovered)
     #[serde(default)]
     pub models: Vec<String>,
+    /// configured default effort for this harness (if any)
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// supported effort levels for this provider
+    #[serde(default)]
+    pub efforts: Vec<String>,
     /// optional SSH host when this harness runs remotely
     #[serde(default)]
     pub host: Option<String>,
@@ -480,8 +503,14 @@ pub enum Event {
     ProjectRenamed { project: i64, name: String },
     /// A project was deleted from swarm.
     ProjectDeleted { project: i64 },
-    /// The project's coordinator harness or model changed.
-    CoordinatorChanged { project: i64, harness: String, model: Option<String> },
+    /// The project's coordinator harness, model, or effort changed.
+    CoordinatorChanged {
+        project: i64,
+        harness: String,
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+    },
     /// Live-discovered models for a harness (broadcast so open pickers update immediately).
     ModelsDiscovered { harness: String, models: Vec<String> },
     /// Configured accounts or their status changed (broadcast so open TUIs refresh pickers).

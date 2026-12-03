@@ -482,6 +482,7 @@ mod tests {
             protocol: proto,
             command: vec![id.into()],
             model: None,
+            effort: None,
             models: vec![],
             color: "#ffffff".into(),
             coordinator: true,

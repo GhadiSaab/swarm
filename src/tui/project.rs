@@ -3,8 +3,8 @@
 //! and the prompt box. Everything clickable is in `hits`, rebuilt every frame.
 use super::theme;
 use super::widgets::{
-    self, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ChatLog, ModelHit, ModelMenu, ModelMenuAction, Spans,
-    TextInput,
+    self, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ChatLog, EffortMenu, EffortMenuAction, ModelHit,
+    ModelMenu, ModelMenuAction, Spans, TextInput,
 };
 use std::collections::HashMap;
 use crate::ipc::{Event, HarnessChoice, MessageView, ProjectSummary, ProjectView};
@@ -37,6 +37,7 @@ pub enum Action {
     Send(String),
     SetCoordinator(String),
     SetCoordinatorModel(Option<String>),
+    SetCoordinatorEffort(Option<String>),
     /// internal thread id
     OpenThread(i64),
     /// read-only teammate thread id
@@ -45,7 +46,7 @@ pub enum Action {
     OpenShare,
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
-    NewThread { harness: String, task: String, model: Option<String> },
+    NewThread { harness: String, task: String, model: Option<String>, effort: Option<String> },
 }
 
 /// Sidebar tab filter: active (`Working` / `NeedsYou`) vs finished (`Done`) threads.
@@ -61,9 +62,11 @@ enum Hit {
     Back,
     Picker,
     ModelPicker,
+    EffortPicker,
     Coordinator(String),
     ModelPick(Option<String>),
     ModelCustom,
+    EffortPick(Option<String>),
     ToggleSidebar,
     Tab(SidebarTab),
     Mention(usize),
@@ -75,14 +78,17 @@ enum Hit {
     Apply(i64),
     Harness(usize),
     FormModel,
+    FormEffort,
     CloseForm,
 }
 
-/// "+ New thread": pick an AI (and optional model), say what it should do.
+/// "+ New thread": pick an AI (and optional model / effort), say what it should do.
 struct NewThreadForm {
     harness: usize,
     /// 0 = harness default, 1..=models.len() = selected model for `harness`
     model_idx: usize,
+    /// 0 = provider default, 1..=efforts.len() = selected effort for `harness`
+    effort_idx: usize,
     input: TextInput,
 }
 
@@ -91,6 +97,7 @@ pub struct ProjectScreen {
     summary: Option<ProjectSummary>,
     coordinator: String,
     coordinator_model: Option<String>,
+    coordinator_effort: Option<String>,
     coordinators: Vec<HarnessChoice>,
     harnesses: Vec<HarnessChoice>,
     names: Vec<HarnessChoice>,
@@ -104,6 +111,7 @@ pub struct ProjectScreen {
     log: ChatLog,
     dropdown: bool,
     model_menu: ModelMenu,
+    effort_menu: EffortMenu,
     form: Option<NewThreadForm>,
     /// highlighted card in the active sidebar tab; `visible.len()` is "+ New thread"
     selected: Option<usize>,
@@ -128,6 +136,7 @@ impl ProjectScreen {
             summary,
             coordinator: String::new(),
             coordinator_model: None,
+            coordinator_effort: None,
             coordinators: Vec::new(),
             harnesses: Vec::new(),
             names: Vec::new(),
@@ -141,6 +150,7 @@ impl ProjectScreen {
             log: ChatLog::default(),
             dropdown: false,
             model_menu: ModelMenu::default(),
+            effort_menu: EffortMenu::default(),
             form: None,
             selected: None,
             card_top: 0,
@@ -214,6 +224,7 @@ impl ProjectScreen {
         self.summary = Some(v.project);
         self.coordinator = v.coordinator;
         self.coordinator_model = v.coordinator_model;
+        self.coordinator_effort = v.coordinator_effort;
         self.coordinators = v.coordinators;
         self.harnesses = v.harnesses;
         self.names = v.names;
@@ -226,10 +237,15 @@ impl ProjectScreen {
     pub fn coordinator_set(&mut self, harness: String) {
         self.coordinator = harness;
         self.coordinator_model = None;
+        self.coordinator_effort = None;
     }
 
     pub fn coordinator_model_set(&mut self, model: Option<String>) {
         self.coordinator_model = model;
+    }
+
+    pub fn coordinator_effort_set(&mut self, effort: Option<String>) {
+        self.coordinator_effort = effort;
     }
 
     fn coordinator_choice(&self) -> Option<&HarnessChoice> {
@@ -238,6 +254,13 @@ impl ProjectScreen {
 
     fn coordinator_models(&self) -> Vec<String> {
         self.coordinator_choice().map(|c| c.models.clone()).unwrap_or_default()
+    }
+
+    fn coordinator_efforts(&self) -> Vec<String> {
+        self.coordinator_choice()
+            .map(|c| c.efforts.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "max".into()])
     }
 
     fn tab_of(t: &Thread) -> SidebarTab {
@@ -296,12 +319,14 @@ impl ProjectScreen {
 
     pub fn open_coordinator_picker(&mut self) {
         self.model_menu.close();
+        self.effort_menu.close();
         self.form = None;
         self.dropdown = !self.coordinators.is_empty();
     }
 
     pub fn open_model_picker(&mut self) {
         self.dropdown = false;
+        self.effort_menu.close();
         self.form = None;
         if self.loaded {
             let models = self.coordinator_models();
@@ -310,9 +335,20 @@ impl ProjectScreen {
         }
     }
 
+    pub fn open_effort_picker(&mut self) {
+        self.dropdown = false;
+        self.model_menu.close();
+        self.form = None;
+        if self.loaded {
+            let efforts = self.coordinator_efforts();
+            let cur = self.coordinator_effort.clone();
+            self.effort_menu.open(cur.as_deref(), &efforts);
+        }
+    }
+
     /// Active `@query` mention matches `(at_char_idx, thread_indices)` when the composer is focused.
     fn mention_matches(&self) -> Option<(usize, Vec<usize>)> {
-        if self.dropdown || self.model_menu.open || self.form.is_some() || self.threads.is_empty() {
+        if self.dropdown || self.model_menu.open || self.effort_menu.open || self.form.is_some() || self.threads.is_empty() {
             return None;
         }
         let (at, query) = self.input.active_mention()?;
@@ -413,9 +449,10 @@ impl ProjectScreen {
                     s.name = name;
                 }
             }
-            Event::CoordinatorChanged { project, harness, model } if project == self.id => {
+            Event::CoordinatorChanged { project, harness, model, effort } if project == self.id => {
                 self.coordinator = harness;
                 self.coordinator_model = model;
+                self.coordinator_effort = effort;
             }
             Event::ModelsDiscovered { harness, models } => {
                 for list in [&mut self.coordinators, &mut self.harnesses, &mut self.names] {
@@ -471,7 +508,8 @@ impl ProjectScreen {
         }
         self.dropdown = false;
         self.model_menu.close();
-        self.form = Some(NewThreadForm { harness: 0, model_idx: 0, input: TextInput::default() });
+        self.effort_menu.close();
+        self.form = Some(NewThreadForm { harness: 0, model_idx: 0, effort_idx: 0, input: TextInput::default() });
     }
 
     fn form_key(&mut self, k: KeyEvent) -> Action {
@@ -479,15 +517,18 @@ impl ProjectScreen {
         let Some(f) = self.form.as_mut() else { return Action::None };
         let hidx = f.harness.min(n - 1);
         let mcount = self.harnesses.get(hidx).map_or(0, |h| h.models.len()) + 1;
+        let ecount = self.harnesses.get(hidx).map_or(0, |h| h.efforts.len()) + 1;
         match k.code {
             KeyCode::Esc => self.form = None,
             KeyCode::Tab | KeyCode::Down => {
                 f.harness = (f.harness + 1) % n;
                 f.model_idx = 0;
+                f.effort_idx = 0;
             }
             KeyCode::BackTab | KeyCode::Up => {
                 f.harness = (f.harness + n - 1) % n;
                 f.model_idx = 0;
+                f.effort_idx = 0;
             }
             KeyCode::Right if f.input.is_empty() && mcount > 1 => {
                 f.model_idx = (f.model_idx + 1) % mcount;
@@ -495,16 +536,20 @@ impl ProjectScreen {
             KeyCode::Left if f.input.is_empty() && mcount > 1 => {
                 f.model_idx = (f.model_idx + mcount - 1) % mcount;
             }
+            KeyCode::Char('e') if k.modifiers.contains(KeyModifiers::CONTROL) && ecount > 1 => {
+                f.effort_idx = (f.effort_idx + 1) % ecount;
+            }
             KeyCode::Enter => {
                 let task = f.input.text().trim().to_string();
                 if !task.is_empty() {
                     let hc = &self.harnesses[hidx];
                     let harness = hc.id.clone();
                     let model = f.model_idx.checked_sub(1).and_then(|i| hc.models.get(i)).cloned();
+                    let effort = f.effort_idx.checked_sub(1).and_then(|i| hc.efforts.get(i)).cloned();
                     self.form = None;
                     self.tab = None;
                     self.selected = None;
-                    return Action::NewThread { harness, task, model };
+                    return Action::NewThread { harness, task, model, effort };
                 }
             }
             _ => {
@@ -518,6 +563,13 @@ impl ProjectScreen {
         self.notice = None;
         if self.form.is_some() {
             return self.form_key(k);
+        }
+        if self.effort_menu.open {
+            let efforts = self.coordinator_efforts();
+            if let EffortMenuAction::Picked(e) = self.effort_menu.on_key(k, &efforts) {
+                return Action::SetCoordinatorEffort(e);
+            }
+            return Action::None;
         }
         if self.model_menu.open {
             let models = self.coordinator_models();
@@ -610,9 +662,10 @@ impl ProjectScreen {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
-                let was_open = self.dropdown || self.model_menu.open;
+                let was_open = self.dropdown || self.model_menu.open || self.effort_menu.open;
                 self.dropdown = false;
                 self.model_menu.close();
+                self.effort_menu.close();
                 if self.form.is_some() {
                     match hit {
                         Some(Hit::Harness(i)) => {
@@ -620,6 +673,7 @@ impl ProjectScreen {
                                 if f.harness != i {
                                     f.harness = i;
                                     f.model_idx = 0;
+                                    f.effort_idx = 0;
                                 }
                             }
                         }
@@ -628,6 +682,14 @@ impl ProjectScreen {
                                 let mcount = self.harnesses.get(f.harness).map_or(0, |h| h.models.len()) + 1;
                                 if mcount > 1 {
                                     f.model_idx = (f.model_idx + 1) % mcount;
+                                }
+                            }
+                        }
+                        Some(Hit::FormEffort) => {
+                            if let Some(f) = self.form.as_mut() {
+                                let ecount = self.harnesses.get(f.harness).map_or(0, |h| h.efforts.len()) + 1;
+                                if ecount > 1 {
+                                    f.effort_idx = (f.effort_idx + 1) % ecount;
                                 }
                             }
                         }
@@ -644,6 +706,7 @@ impl ProjectScreen {
                     Some(Hit::Coordinator(id)) if id != self.coordinator => return Action::SetCoordinator(id),
                     Some(Hit::Coordinator(_)) => {}
                     Some(Hit::ModelPick(m)) => return Action::SetCoordinatorModel(m),
+                    Some(Hit::EffortPick(e)) => return Action::SetCoordinatorEffort(e),
                     Some(Hit::ModelCustom) => {
                         let models = self.coordinator_models();
                         self.model_menu.open = true;
@@ -652,13 +715,8 @@ impl ProjectScreen {
                     _ if was_open => {}
                     Some(Hit::Back) => return Action::Back,
                     Some(Hit::Picker) => self.dropdown = !self.coordinators.is_empty(),
-                    Some(Hit::ModelPicker) => {
-                        if self.loaded {
-                            let models = self.coordinator_models();
-                            let cur = self.coordinator_model.clone();
-                            self.model_menu.open(cur.as_deref(), &models);
-                        }
-                    }
+                    Some(Hit::ModelPicker) => self.open_model_picker(),
+                    Some(Hit::EffortPicker) => self.open_effort_picker(),
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
                     Some(Hit::Tab(tab)) => self.switch_tab(tab),
                     Some(Hit::Mention(ti)) => {
@@ -872,11 +930,25 @@ impl ProjectScreen {
         let model_val = fit(shown_model, 20);
         let model_text = format!("model: {model_val} ▾");
         let mw = width(&model_text);
+        let shown_effort = if self.loaded {
+            self.coordinator_effort
+                .as_deref()
+                .or_else(|| self.coordinator_choice().and_then(|c| c.effort.as_deref()))
+                .unwrap_or("default")
+        } else {
+            "…"
+        };
+        let effort_text = format!("effort: {shown_effort} ▾");
+        let ew = width(&effort_text);
         let controls_right = if can_sidebar { right.saturating_sub(3) } else { right };
         let show_model = controls_right >= x + 20 + pw + mw + 6;
-        let total_right = if show_model { pw + 2 + mw } else { pw };
+        let show_effort = show_model && controls_right >= x + 22 + pw + mw + ew + 10;
+        let total_right = pw
+            + if show_model { 2 + mw } else { 0 }
+            + if show_effort { 2 + ew } else { 0 };
         let px = controls_right.saturating_sub(total_right);
         let mpx = px + pw + 2;
+        let epx = mpx + mw + 2;
         let name = self.summary.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "…".into());
         let name_room = px.saturating_sub(x + 6);
         let name = fit(&name, name_room);
@@ -914,6 +986,11 @@ impl ProjectScreen {
             put(buf, mpx, 1, controls_right + 1, &vec![("model: ", theme::faint()), (&model_text["model: ".len()..], m_style)]);
             self.hits.push((Rect::new(mpx, 1, mw, 1), Hit::ModelPicker));
         }
+        if show_effort {
+            let e_style = if self.coordinator_effort.is_some() { theme::fg(theme::GOLD) } else { theme::mute() };
+            put(buf, epx, 1, controls_right + 1, &vec![("effort: ", theme::faint()), (&effort_text["effort: ".len()..], e_style)]);
+            self.hits.push((Rect::new(epx, 1, ew, 1), Hit::EffortPicker));
+        }
         if can_sidebar {
             let tx = right.saturating_sub(1);
             let t_style = if self.sidebar_open { theme::mute() } else { theme::faint() };
@@ -941,7 +1018,7 @@ impl ProjectScreen {
         let chat_h = box_y.saturating_sub(4).saturating_sub(if chips { 2 } else { 1 });
         let chat = Rect::new(content_x, 4, content_w, chat_h);
         let boxr = Rect::new(content_x, box_y, content_w, box_h);
-        let focus = !self.dropdown && !self.model_menu.open && self.form.is_none();
+        let focus = !self.dropdown && !self.model_menu.open && !self.effort_menu.open && self.form.is_none();
         let placeholder = if self.share.active {
             "Message your coordinator…  (/say to chat w/ team)"
         } else {
@@ -1004,6 +1081,23 @@ impl ProjectScreen {
                         ModelHit::Custom => Hit::ModelCustom,
                     },
                 ));
+            }
+        }
+        if self.effort_menu.open {
+            let efforts = self.coordinator_efforts();
+            let def = self.coordinator_choice().and_then(|c| c.effort.clone());
+            let (_, ehits) = self.effort_menu.draw(
+                buf,
+                area,
+                epx,
+                2,
+                "effort",
+                self.coordinator_effort.as_deref(),
+                def.as_deref(),
+                &efforts,
+            );
+            for (r, e) in ehits {
+                self.hits.push((r, Hit::EffortPick(e)));
             }
         }
         if let Some((_, matches)) = self.mention_matches() {
@@ -1412,28 +1506,52 @@ impl ProjectScreen {
             put(buf, ix + 1, y, iw, &spans);
             hits.push((Rect::new(ix, y, iw - ix, 1), Hit::Harness(i)));
         }
-        // model row (click or ←/→ when input is empty to cycle)
+        // model + effort row (click or ←/→ for model, click or Ctrl+E for effort)
         let my = r.bottom().saturating_sub(8);
         if my > r.y + 2 {
             let hc = self.harnesses.get(f.harness);
             let sel = f.model_idx.checked_sub(1).and_then(|i| hc.and_then(|h| h.models.get(i)));
             let label = match sel {
-                Some(m) => m.clone(),
+                Some(m) => fit(m, 22),
                 None => match hc.and_then(|h| h.model.as_deref()) {
+                    Some(d) => format!("default ({})", fit(d, 14)),
+                    None => "default".to_string(),
+                },
+            };
+            let esel = f.effort_idx.checked_sub(1).and_then(|i| hc.and_then(|h| h.efforts.get(i)));
+            let elabel = match esel {
+                Some(e) => e.clone(),
+                None => match hc.and_then(|h| h.effort.as_deref()) {
                     Some(d) => format!("default ({d})"),
                     None => "default".to_string(),
                 },
             };
-            let has_more = hc.is_some_and(|h| !h.models.is_empty());
-            let mut spans: Spans = vec![
-                ("Model: ", theme::mute()),
-                (label.as_str(), if sel.is_some() { theme::bold(theme::GOLD) } else { theme::fg(theme::FG) }),
-            ];
-            if has_more {
-                spans.push(("  ◂ click or ←→ ▸", theme::faint()));
+            let mx_end = put(
+                buf,
+                ix,
+                my,
+                iw,
+                &vec![
+                    ("Model: ", theme::mute()),
+                    (label.as_str(), if sel.is_some() { theme::bold(theme::GOLD) } else { theme::fg(theme::FG) }),
+                ],
+            );
+            hits.push((Rect::new(ix, my, mx_end.saturating_sub(ix), 1), Hit::FormModel));
+            let ex = mx_end + 3;
+            if ex + 12 < iw {
+                let ex_end = put(
+                    buf,
+                    ex,
+                    my,
+                    iw,
+                    &vec![
+                        ("Effort: ", theme::mute()),
+                        (elabel.as_str(), if esel.is_some() { theme::bold(theme::GOLD) } else { theme::fg(theme::FG) }),
+                        (" ▾", theme::faint()),
+                    ],
+                );
+                hits.push((Rect::new(ex, my, ex_end.saturating_sub(ex), 1), Hit::FormEffort));
             }
-            put(buf, ix, my, iw, &spans);
-            hits.push((Rect::new(ix, my, iw - ix, 1), Hit::FormModel));
         }
         let y = r.bottom() - 6;
         put(buf, ix, y, iw, &vec![("What should it do?", theme::bold(theme::FG))]);

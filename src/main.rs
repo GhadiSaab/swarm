@@ -150,8 +150,12 @@ enum CtlCmd {
     },
     /// Change a project's coordinator model (pass `default` to reset)
     Model { project: String, model: String },
+    /// Change a project's coordinator reasoning effort (`low|medium|high|xhigh|max|default`)
+    Effort { project: String, effort: String },
     /// Change thread #<number>'s model (pass `default` to reset)
     ThreadModel { project: String, number: i64, model: String },
+    /// Change thread #<number>'s reasoning effort (`low|medium|high|xhigh|max|default`)
+    ThreadEffort { project: String, number: i64, effort: String },
     /// Distill thread #<number>'s context into a crisp handoff summary and reset its session cleanly
     Handoff { project: String, number: i64 },
     /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget)
@@ -481,9 +485,17 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             let model = (!model.eq_ignore_ascii_case("default") && !model.trim().is_empty()).then_some(model);
             ipc::Request::SetCoordinatorModel { project: project_id(&project)?, model }
         }
+        CtlCmd::Effort { project, effort } => {
+            let effort = (!effort.eq_ignore_ascii_case("default") && !effort.trim().is_empty()).then_some(effort);
+            ipc::Request::SetCoordinatorEffort { project: project_id(&project)?, effort }
+        }
         CtlCmd::ThreadModel { project, number, model } => {
             let model = (!model.eq_ignore_ascii_case("default") && !model.trim().is_empty()).then_some(model);
             ipc::Request::SetThreadModel { thread: thread_id(project_id(&project)?, number)?, model }
+        }
+        CtlCmd::ThreadEffort { project, number, effort } => {
+            let effort = (!effort.eq_ignore_ascii_case("default") && !effort.trim().is_empty()).then_some(effort);
+            ipc::Request::SetThreadEffort { thread: thread_id(project_id(&project)?, number)?, effort }
         }
         CtlCmd::Handoff { project, number } => {
             ipc::Request::HandoffThread { thread: thread_id(project_id(&project)?, number)? }
@@ -605,7 +617,9 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         | ipc::Request::SetPermissionPolicy { .. }
         | ipc::Request::SetCoordinator { .. }
         | ipc::Request::SetCoordinatorModel { .. }
-        | ipc::Request::SetThreadModel { .. } => {
+        | ipc::Request::SetCoordinatorEffort { .. }
+        | ipc::Request::SetThreadModel { .. }
+        | ipc::Request::SetThreadEffort { .. } => {
             typed(resp)?;
             println!("sent");
         }

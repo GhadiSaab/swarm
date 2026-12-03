@@ -851,6 +851,7 @@ mod tests {
             protocol: Some(Protocol::Codex),
             command: vec!["codex".into(), "app-server".into()],
             model: None,
+            effort: None,
             models: vec![],
             color: "#000000".into(),
             coordinator: true,

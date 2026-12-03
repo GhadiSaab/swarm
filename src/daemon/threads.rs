@@ -257,6 +257,7 @@ pub fn start(
     harness: &str,
     task: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     readonly: bool,
     from: Role,
 ) -> Result<Thread> {
@@ -269,11 +270,12 @@ pub fn start(
         bail!("a thread needs a task");
     }
     let harness = harness_id(st, harness)?;
-    let (missing, name, default_model) = {
+    let (missing, name, default_model, default_effort) = {
         let cfg = st.cfg();
         let def = cfg.harness(&harness).expect("harness_id returns configured ids");
         let name = def.name.clone();
         let default_model = def.model.clone();
+        let default_effort = def.effort.clone();
         let missing = if def.is_remote() {
             let ssh = crate::remote::ssh_bin();
             (!super::which(&ssh)).then(|| format!("{name} isn't available: ssh not found ({ssh})"))
@@ -281,7 +283,7 @@ pub fn start(
             let first = def.command.first().cloned().unwrap_or_default();
             (!super::which(&first)).then(|| format!("{name} isn't available: command not found ({first})"))
         };
-        (missing, name, default_model)
+        (missing, name, default_model, default_effort)
     };
     let model = model
         .map(str::trim)
@@ -291,6 +293,11 @@ pub fn start(
             crate::agent::resolve_model(m, &avail).unwrap_or_else(|| m.to_string())
         })
         .or(default_model);
+    let effort = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        .map(str::to_lowercase)
+        .or(default_effort);
     let (id, number) = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
@@ -302,9 +309,9 @@ pub fn start(
             |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO threads(project_id, number, title, harness, model, status, workdir, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![project, number, title, harness, model, ThreadStatus::Working.as_str(), p.folder.to_string_lossy(), t],
+            "INSERT INTO threads(project_id, number, title, harness, model, effort, status, workdir, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![project, number, title, harness, model, effort, ThreadStatus::Working.as_str(), p.folder.to_string_lossy(), t],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -1300,6 +1307,33 @@ pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Change the reasoning/thinking effort of thread `id` (`None` = provider default). Takes effect on its next turn.
+pub fn set_effort(st: &State, id: i64, effort: Option<&str>) -> Result<()> {
+    let effort = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        .map(str::to_lowercase);
+    let project_id = {
+        let db = st.db();
+        let t = db.thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+        if t.effort.as_deref() == effort.as_deref() {
+            return Ok(());
+        }
+        db.conn.execute(
+            "UPDATE threads SET effort = ?1, updated_at = ?2 WHERE id = ?3",
+            params![effort, now(), id],
+        )?;
+        t.project_id
+    };
+    changed(st, id);
+    let note = match effort.as_deref() {
+        Some(e) => format!("Effort is now {e}. It takes over from the next message."),
+        None => "Effort reset to provider default. It takes over from the next message.".to_string(),
+    };
+    coordinator::store_thread_message(st, project_id, id, Role::System, &note);
+    Ok(())
+}
+
 /// The thread's live agent, started (and its session resumed or created) when needed.
 async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHandle>, bool)> {
     let (mut def, acp_settings) = {
@@ -1310,13 +1344,16 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     if t.model.is_some() {
         def.model = t.model.clone();
     }
+    if t.effort.is_some() {
+        def.effort = t.effort.clone();
+    }
     if def.base_harness.is_some() {
         let _ = crate::accounts::ensure_account_dir(&def.id);
     }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
         let model_matches = a.harness().model == def.model || (def.model.is_some() && a.active_model() == def.model);
-        if !a.has_exited() && a.harness().id == t.harness && model_matches {
+        if !a.has_exited() && a.harness().id == t.harness && model_matches && a.harness().effort == def.effort {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
@@ -2101,7 +2138,7 @@ mod tests {
     #[test]
     fn preamble_forbids_attribution() {
         let t = crate::store::Thread {
-            id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None,
+            id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None, effort: None,
             status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
             error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
             finish: None, changes: None, tokens_total: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,

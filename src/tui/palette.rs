@@ -15,6 +15,7 @@ pub enum PaletteAction {
     ToggleTab,
     SwitchCoordinator,
     SwitchModel,
+    SwitchEffort,
     OpenThread(i64),
     OpenProject(i64),
     DeleteProject(i64),

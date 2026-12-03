@@ -1540,6 +1540,149 @@ impl ModelMenu {
     }
 }
 
+/// Action returned by `EffortMenu::on_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortMenuAction {
+    None,
+    Closed,
+    /// `None` = provider default, `Some(level)` = explicit reasoning effort.
+    Picked(Option<String>),
+}
+
+/// Reusable floating picker for reasoning/thinking effort (`default` + provider-supported levels).
+#[derive(Default)]
+pub struct EffortMenu {
+    pub open: bool,
+    selected: usize,
+}
+
+impl EffortMenu {
+    pub fn open(&mut self, current: Option<&str>, choices: &[String]) {
+        self.open = true;
+        self.selected = match current {
+            None => 0,
+            Some(cur) => choices
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(cur))
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn on_key(&mut self, k: ratatui::crossterm::event::KeyEvent, choices: &[String]) -> EffortMenuAction {
+        use ratatui::crossterm::event::KeyCode;
+        let total = choices.len() + 1;
+        match k.code {
+            KeyCode::Esc => {
+                self.close();
+                EffortMenuAction::Closed
+            }
+            KeyCode::Up => {
+                self.selected = (self.selected + total - 1) % total;
+                EffortMenuAction::None
+            }
+            KeyCode::Down => {
+                self.selected = (self.selected + 1) % total;
+                EffortMenuAction::None
+            }
+            KeyCode::Enter => {
+                let picked = if self.selected == 0 {
+                    None
+                } else {
+                    choices.get(self.selected - 1).cloned()
+                };
+                self.close();
+                EffortMenuAction::Picked(picked)
+            }
+            _ => EffortMenuAction::None,
+        }
+    }
+
+    pub fn draw(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        anchor_x: u16,
+        anchor_y: u16,
+        title: &str,
+        current: Option<&str>,
+        default_effort: Option<&str>,
+        choices: &[String],
+    ) -> (Rect, Vec<(Rect, Option<String>)>) {
+        let def_label = match default_effort {
+            Some(d) => format!("default ({d})"),
+            None => "default (provider)".to_string(),
+        };
+        let max_item = choices
+            .iter()
+            .map(|c| width(c))
+            .max()
+            .unwrap_or(8)
+            .max(width(&def_label))
+            .max(width(title) + 2);
+        let w = (max_item + 6).clamp(22, 34).min(area.width.saturating_sub(2));
+        let wanted_h = choices.len() as u16 + 3;
+        let below = area.bottom().saturating_sub(anchor_y + 1);
+        let max_total = area.height.saturating_sub(2);
+        let (y0, h) = if wanted_h <= below || below >= max_total / 2 {
+            (anchor_y, wanted_h.min(below.max(4)))
+        } else {
+            let h = wanted_h.min(max_total.max(4));
+            let y0 = area.bottom().saturating_sub(h + 1).max(area.y + 1);
+            (y0, h)
+        };
+        let x = anchor_x.min(area.right().saturating_sub(w + 1));
+        let r = Rect::new(x, y0, w, h);
+
+        use ratatui::widgets::{Block, BorderType, Clear, Widget};
+        Clear.render(r, buf);
+        buf.set_style(r, theme::surface());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::BORDER))
+            .title(ratatui::text::Span::styled(format!(" {title} "), theme::bold(theme::FG)))
+            .render(r, buf);
+
+        let mut hits = Vec::new();
+        let inner_x = r.x + 2;
+        let inner_r = r.right().saturating_sub(1);
+        let max_y = r.bottom().saturating_sub(1);
+        let mut y = r.y + 1;
+
+        if y < max_y {
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            if self.selected == 0 {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            let mark = if current.is_none() { "● " } else { "  " };
+            let st = if current.is_none() { theme::bold(theme::FG) } else { theme::fg(theme::FG) };
+            put(buf, inner_x, y, inner_r, &vec![(mark, theme::fg(theme::GOLD)), (def_label.as_str(), st)]);
+            hits.push((row, None));
+            y += 1;
+        }
+        for (i, lvl) in choices.iter().enumerate() {
+            if y >= max_y {
+                break;
+            }
+            let row = Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1);
+            if self.selected == i + 1 {
+                buf.set_style(row, Style::new().bg(theme::SELECT_BG));
+            }
+            let is_cur = current.is_some_and(|c| c.eq_ignore_ascii_case(lvl));
+            let mark = if is_cur { "● " } else { "  " };
+            let st = if is_cur { theme::bold(theme::GOLD) } else { theme::fg(theme::FG) };
+            put(buf, inner_x, y, inner_r, &vec![(mark, theme::fg(theme::GOLD)), (lvl.as_str(), st)]);
+            hits.push((row, Some(lvl.clone())));
+            y += 1;
+        }
+        (r, hits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::wrap;
@@ -1668,6 +1811,42 @@ mod tests {
         let (rect3, hits3) = menu.draw(&mut buf3, tall, 2, 20, "copilot", Some("auto"), None, &choices, None);
         assert!(rect3.y < 10, "expected menu to expand upward, got rect={rect3:?}");
         assert!(hits3.len() >= 16, "expected almost all choices visible when expanding upward, got {}", hits3.len());
+    }
+
+    #[test]
+    fn effort_menu_navigation_and_selection() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        let choices: Vec<String> = ["low", "medium", "high", "xhigh"].into_iter().map(String::from).collect();
+        let mut menu = super::EffortMenu::default();
+        menu.open(Some("high"), &choices);
+        assert!(menu.open);
+        assert_eq!(menu.selected, 3); // 0=default, 1=low, 2=medium, 3=high
+        let area = Rect::new(0, 0, 50, 14);
+        let mut buf = Buffer::empty(area);
+        let (_, hits) = menu.draw(&mut buf, area, 10, 2, "codex effort", Some("high"), None, &choices);
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].1, None);
+        assert_eq!(hits[3].1.as_deref(), Some("high"));
+
+        // Down moves to xhigh, Enter picks it and closes
+        assert_eq!(
+            menu.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &choices),
+            super::EffortMenuAction::None
+        );
+        assert_eq!(
+            menu.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &choices),
+            super::EffortMenuAction::Picked(Some("xhigh".into()))
+        );
+        assert!(!menu.open);
+
+        // Selecting index 0 returns Picked(None) = provider default
+        menu.open(None, &choices);
+        assert_eq!(
+            menu.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &choices),
+            super::EffortMenuAction::Picked(None)
+        );
     }
 
     #[test]

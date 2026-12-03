@@ -99,6 +99,12 @@ impl CodexDriver {
             def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
         let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         let mut args: Vec<String> = base_args.to_vec();
+        if let Some(e) = def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !args.iter().any(|a| a.contains("model_reasoning_effort")) {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort=\"{e}\""));
+            }
+        }
         // Attach stdio MCP servers via Codex's `-c mcp_servers.<name>=...` config overrides.
         for m in &mcp {
             if let Some(cfg_arg) = format_mcp_toml_override(m) {
@@ -338,6 +344,9 @@ impl CodexDriver {
         if let Some(m) = &self.def.model {
             params["model"] = json!(m);
         }
+        if let Some(e) = self.def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params["effort"] = json!(e);
+        }
         let resp = self.call("thread/resume", params, self.opts.startup_timeout).await?;
         if let Some(m) = resp["model"]
             .as_str()
@@ -372,6 +381,9 @@ impl CodexDriver {
         });
         if let Some(m) = &self.def.model {
             params["model"] = json!(m);
+        }
+        if let Some(e) = self.def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params["effort"] = json!(e);
         }
         match self.call("turn/start", params, self.opts.startup_timeout).await {
             Ok(resp) => {
@@ -850,6 +862,7 @@ for line in sys.stdin:
             protocol: Some(Protocol::Codex),
             command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
             model: None,
+            effort: None,
             models: vec![],
             color: "#10a37f".into(),
             coordinator: false,
@@ -962,6 +975,7 @@ for line in sys.stdin:
             protocol: Some(Protocol::Codex),
             command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
             model: Some("gpt-6-luna".into()),
+            effort: None,
             models: vec![],
             color: "#10a37f".into(),
             coordinator: true,

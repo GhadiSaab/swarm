@@ -40,6 +40,7 @@ enum ProjectUpdate {
     None,
     Coordinator(String),
     CoordinatorModel(Option<String>),
+    CoordinatorEffort(Option<String>),
 }
 
 /// Results of daemon requests made off the UI thread.
@@ -373,7 +374,13 @@ impl App {
         });
     }
 
-    fn create(&mut self, first_message: String, coordinator: Option<String>, coordinator_model: Option<String>) {
+    fn create(
+        &mut self,
+        first_message: String,
+        coordinator: Option<String>,
+        coordinator_model: Option<String>,
+        coordinator_effort: Option<String>,
+    ) {
         if self.home.busy {
             return;
         }
@@ -386,6 +393,7 @@ impl App {
                 first_message,
                 coordinator,
                 coordinator_model,
+                coordinator_effort,
             }) {
                 Ok(Response::Project(p)) => Ok(p),
                 Ok(_) => Err("unexpected reply from the daemon".to_string()),
@@ -469,6 +477,7 @@ impl App {
                     match r {
                         Ok(ProjectUpdate::Coordinator(harness)) => p.coordinator_set(harness),
                         Ok(ProjectUpdate::CoordinatorModel(model)) => p.coordinator_model_set(model),
+                        Ok(ProjectUpdate::CoordinatorEffort(effort)) => p.coordinator_effort_set(effort),
                         Ok(ProjectUpdate::None) => {}
                         Err(e) => p.notice = Some(e),
                     }
@@ -1245,6 +1254,12 @@ impl App {
                         category: "Settings",
                         action: A::SwitchModel,
                     });
+                    items.push(PaletteItem {
+                        label: "Switch coordinator effort".into(),
+                        detail: "Reasoning effort (default / low / medium / high / xhigh / max)".into(),
+                        category: "Settings",
+                        action: A::SwitchEffort,
+                    });
                     for t in p.threads() {
                         items.push(PaletteItem {
                             label: format!("Thread #{} · {}", t.number, t.title),
@@ -1281,6 +1296,12 @@ impl App {
                     action: A::SwitchModel,
                 });
                 items.push(PaletteItem {
+                    label: "Switch thread effort".into(),
+                    detail: "Reasoning effort (default / low / medium / high / xhigh / max)".into(),
+                    category: "Settings",
+                    action: A::SwitchEffort,
+                });
+                items.push(PaletteItem {
                     label: "Back to project".into(),
                     detail: "Esc".into(),
                     category: "Navigate",
@@ -1308,6 +1329,12 @@ impl App {
                 });
             }
             Screen::Home => {
+                items.push(PaletteItem {
+                    label: "Switch coordinator effort".into(),
+                    detail: "Reasoning effort for new projects".into(),
+                    category: "Settings",
+                    action: A::SwitchEffort,
+                });
                 if let Some(id) = self.home.selected_id(&self.projects) {
                     if let Some(p) = self.projects.iter().find(|p| p.id == id) {
                         items.push(PaletteItem {
@@ -1466,6 +1493,20 @@ impl App {
                     }
                 }
                 Screen::Home | Screen::Setup | Screen::PeerThread(_) => {}
+            },
+            A::SwitchEffort => match self.screen() {
+                Screen::Home => self.home.open_effort_picker(),
+                Screen::Project(_) => {
+                    if let Some(p) = self.project.as_mut() {
+                        p.open_effort_picker();
+                    }
+                }
+                Screen::Thread(_) => {
+                    if let Some(t) = self.thread.as_mut() {
+                        t.open_effort_picker();
+                    }
+                }
+                Screen::Setup | Screen::PeerThread(_) => {}
             },
             A::OpenThread(tid) => self.open_thread(tid),
             A::OpenProject(pid) => {
@@ -1812,13 +1853,18 @@ impl App {
                 Request::SetCoordinatorModel { project: id, model: m.clone() },
                 ProjectUpdate::CoordinatorModel(m),
             ),
+            project::Action::SetCoordinatorEffort(e) => self.project_call(
+                id,
+                Request::SetCoordinatorEffort { project: id, effort: e.clone() },
+                ProjectUpdate::CoordinatorEffort(e),
+            ),
             project::Action::OpenThread(t) => self.open_thread(t),
             project::Action::OpenPeerThread(pt) => self.open_peer_thread(pt),
             project::Action::OpenShare => self.open_share_modal(),
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
-            project::Action::NewThread { harness, task, model } => self.project_call(
+            project::Action::NewThread { harness, task, model, effort } => self.project_call(
                 id,
-                Request::StartThread { project: id, harness, task, title: None, model },
+                Request::StartThread { project: id, harness, task, title: None, model, effort },
                 ProjectUpdate::None,
             ),
         }
@@ -1850,6 +1896,13 @@ impl App {
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
+            thread::Action::SetEffort(effort) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::SetThreadEffort { thread: id, effort }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::ThreadDone(id, r));
+                });
+            }
         }
     }
 
@@ -1857,7 +1910,7 @@ impl App {
         match a {
             home::Action::None => {}
             home::Action::Quit => self.quit = true,
-            home::Action::Create { text, coordinator, model } => self.create(text, coordinator, model),
+            home::Action::Create { text, coordinator, model, effort } => self.create(text, coordinator, model, effort),
             // ignore opens while a create is in flight: it opens its own project
             home::Action::Open(id) if !self.home.busy => self.open(id),
             home::Action::Open(_) => {}

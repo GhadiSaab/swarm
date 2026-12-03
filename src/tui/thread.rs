@@ -4,7 +4,8 @@
 //! edits, tool lines, a spinner on the running tool).
 use super::theme;
 use super::widgets::{
-    self, fit, key_hints, put, width, Btn, ChatLine, ChatLog, ModelHit, ModelMenu, ModelMenuAction, Spans, TextInput,
+    self, fit, key_hints, put, width, Btn, ChatLine, ChatLog, EffortMenu, EffortMenuAction, ModelHit, ModelMenu,
+    ModelMenuAction, Spans, TextInput,
 };
 use crate::ipc::{Event, MessageView, ThreadView};
 use crate::store::{Role, Thread, ThreadStatus};
@@ -24,15 +25,19 @@ pub enum Action {
     Answer(bool),
     /// change the model used by this thread (`None` = harness default)
     SetModel(Option<String>),
+    /// change the reasoning/thinking effort used by this thread (`None` = provider default)
+    SetEffort(Option<String>),
 }
 
 #[derive(Clone, PartialEq)]
 enum Hit {
     Back,
     Harness,
+    EffortPicker,
     Answer(bool),
     ModelPick(Option<String>),
     ModelCustom,
+    EffortPick(Option<String>),
 }
 
 pub struct ThreadScreen {
@@ -45,6 +50,9 @@ pub struct ThreadScreen {
     default_model: Option<String>,
     models: Vec<String>,
     model_menu: ModelMenu,
+    default_effort: Option<String>,
+    efforts: Vec<String>,
+    effort_menu: EffortMenu,
     messages: Vec<MessageView>,
     activity: Option<String>,
     input: TextInput,
@@ -66,6 +74,9 @@ impl ThreadScreen {
             default_model: None,
             models: Vec::new(),
             model_menu: ModelMenu::default(),
+            default_effort: None,
+            efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            effort_menu: EffortMenu::default(),
             messages: Vec::new(),
             activity: None,
             input: TextInput::multiline(),
@@ -114,6 +125,10 @@ impl ThreadScreen {
         self.harness_color = v.harness_color;
         self.default_model = v.default_model;
         self.models = v.models;
+        self.default_effort = v.default_effort;
+        if !v.efforts.is_empty() {
+            self.efforts = v.efforts;
+        }
         self.activity = v.activity;
     }
 
@@ -160,13 +175,28 @@ impl ThreadScreen {
     }
 
     pub fn open_model_picker(&mut self) {
+        self.effort_menu.close();
         let cur = self.thread.as_ref().and_then(|t| t.model.clone());
         let models = self.models.clone();
         self.model_menu.open(cur.as_deref(), &models);
     }
 
+    pub fn open_effort_picker(&mut self) {
+        self.model_menu.close();
+        let cur = self.thread.as_ref().and_then(|t| t.effort.clone());
+        let efforts = self.efforts.clone();
+        self.effort_menu.open(cur.as_deref(), &efforts);
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
         self.notice = None;
+        if self.effort_menu.open {
+            let efforts = self.efforts.clone();
+            if let EffortMenuAction::Picked(e) = self.effort_menu.on_key(k, &efforts) {
+                return Action::SetEffort(e);
+            }
+            return Action::None;
+        }
         if self.model_menu.open {
             let models = self.models.clone();
             if let ModelMenuAction::Picked(m) = self.model_menu.on_key(k, &models) {
@@ -208,10 +238,12 @@ impl ThreadScreen {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 let hit = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, h)| h.clone());
-                let was_open = self.model_menu.open;
+                let was_open = self.model_menu.open || self.effort_menu.open;
                 self.model_menu.close();
+                self.effort_menu.close();
                 match hit {
                     Some(Hit::ModelPick(m)) => return Action::SetModel(m),
+                    Some(Hit::EffortPick(e)) => return Action::SetEffort(e),
                     Some(Hit::ModelCustom) => {
                         let models = self.models.clone();
                         self.model_menu.open = true;
@@ -220,11 +252,8 @@ impl ThreadScreen {
                     _ if was_open => {}
                     Some(Hit::Back) => return Action::Back,
                     Some(Hit::Answer(allow)) => return Action::Answer(allow),
-                    Some(Hit::Harness) => {
-                        let cur = self.thread.as_ref().and_then(|t| t.model.clone());
-                        let models = self.models.clone();
-                        self.model_menu.open(cur.as_deref(), &models);
-                    }
+                    Some(Hit::Harness) => self.open_model_picker(),
+                    Some(Hit::EffortPicker) => self.open_effort_picker(),
                     None => {}
                 }
             }
@@ -364,13 +393,22 @@ impl ThreadScreen {
             Some(m) => format!("on {} · {} ▾", self.harness_name, fit(m, 20)),
             None => format!("on {} ▾", self.harness_name),
         };
+        let shown_effort = self
+            .thread
+            .as_ref()
+            .and_then(|t| t.effort.as_deref())
+            .or(self.default_effort.as_deref())
+            .unwrap_or("default");
+        let effort_lbl = format!("effort: {shown_effort} ▾");
+        let show_effort = area.width >= 76;
         let mut status: Vec<(String, ratatui::style::Style)> =
             self.thread.as_ref().map(|t| widgets::status_spans(t.status, tick)).unwrap_or_default();
         if let Some((tok, st)) = self.thread.as_ref().and_then(|t| widgets::token_badge(t.tokens_total, t.cost_usd)) {
             status.push((format!("  {tok}"), st));
         }
         status.push(("  ".into(), Style::default()));
-        let sw: u16 = status.iter().map(|(s, _)| width(s)).sum::<u16>() + width(&on);
+        let ew = if show_effort { 2 + width(&effort_lbl) } else { 0 };
+        let sw: u16 = status.iter().map(|(s, _)| width(s)).sum::<u16>() + width(&on) + ew;
         let sx = right.saturating_sub(sw);
         let ex = {
             let spans: Spans = status.iter().map(|(s, st)| (s.as_str(), *st)).collect();
@@ -381,8 +419,24 @@ impl ThreadScreen {
         } else {
             theme::mute()
         };
-        put(buf, ex, 1, right + 1, &vec![(on.as_str(), on_style)]);
+        let after_on = put(buf, ex, 1, right + 1, &vec![(on.as_str(), on_style)]);
         self.hits.push((Rect::new(ex, 1, width(&on), 1), Hit::Harness));
+        let eff_x = after_on + 2;
+        if show_effort {
+            let eff_st = if self.thread.as_ref().and_then(|t| t.effort.as_ref()).is_some() {
+                theme::fg(theme::GOLD)
+            } else {
+                theme::mute()
+            };
+            put(
+                buf,
+                eff_x,
+                1,
+                right + 1,
+                &vec![("effort: ", theme::faint()), (&effort_lbl["effort: ".len()..], eff_st)],
+            );
+            self.hits.push((Rect::new(eff_x, 1, width(&effort_lbl), 1), Hit::EffortPicker));
+        }
         let title = self.thread.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "…".into());
         let title = fit(&title, sx.saturating_sub(x + 6));
         put(buf, x + 3, 1, sx.saturating_sub(2), &vec![("◆ ", theme::fg(theme::GREEN)), (title.as_str(), theme::bold(theme::FG))]);
@@ -397,7 +451,7 @@ impl ThreadScreen {
 
         let chat = Rect::new(content_x, 4, content_w, box_y.saturating_sub(5));
         let boxr = Rect::new(content_x, box_y, content_w, box_h);
-        let focus = !self.model_menu.open;
+        let focus = !self.model_menu.open && !self.effort_menu.open;
         let placeholder = format!("Message {} in this thread…", self.harness_name);
         widgets::draw_composer(buf, boxr, &self.input, focus, theme::GREEN, &placeholder);
         if let Some(n) = &self.notice {
@@ -434,6 +488,23 @@ impl ThreadScreen {
                         ModelHit::Custom => Hit::ModelCustom,
                     },
                 ));
+            }
+        }
+        if self.effort_menu.open {
+            let cur = self.thread.as_ref().and_then(|t| t.effort.as_deref());
+            let title = format!("{} effort", self.harness_name);
+            let (_, ehits) = self.effort_menu.draw(
+                buf,
+                area,
+                eff_x,
+                2,
+                &title,
+                cur,
+                self.default_effort.as_deref(),
+                &self.efforts,
+            );
+            for (r, e) in ehits {
+                self.hits.push((r, Hit::EffortPick(e)));
             }
         }
     }

@@ -26,6 +26,9 @@ pub struct HarnessDef {
     pub command: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// optional default reasoning/thinking effort (e.g. "low", "medium", "high", "xhigh", "max"; None = provider default)
+    #[serde(default)]
+    pub effort: Option<String>,
     /// selectable models offered in the TUI model picker (merged with live-discovered models)
     #[serde(default)]
     pub models: Vec<String>,
@@ -101,6 +104,28 @@ impl HarnessDef {
     /// The harness family id (base harness for an account profile, or `self.id` for a base harness).
     pub fn family_id(&self) -> &str {
         self.base_harness.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Supported reasoning/thinking effort levels for this provider (shown in the TUI effort picker).
+    pub fn supported_efforts(&self) -> Vec<String> {
+        let fam = self.family_id().to_lowercase();
+        let bin = self
+            .command
+            .first()
+            .and_then(|c| std::path::Path::new(c).file_name())
+            .and_then(|f| f.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let list: &[&str] = if fam.contains("copilot") || bin.contains("copilot") {
+            &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        } else if fam.contains("codex") || bin.contains("codex") {
+            &["low", "medium", "high", "xhigh"]
+        } else if fam.contains("claude") || bin.contains("claude") || fam.contains("agy") || bin.contains("agy") {
+            &["low", "medium", "high", "xhigh", "max"]
+        } else {
+            &["low", "medium", "high", "max"]
+        };
+        list.iter().map(|s| (*s).to_string()).collect()
     }
 
     /// Resolve the transport protocol. If a user overrode `command` to an ACP adapter
@@ -360,6 +385,7 @@ impl Config {
                 protocol: rem.protocol,
                 command: rem.command.clone(),
                 model: rem.model.clone(),
+                effort: None,
                 models: rem.models.clone(),
                 color: rem.color.clone(),
                 coordinator: rem.coordinator,
@@ -392,6 +418,7 @@ impl Config {
                 protocol: base.protocol,
                 command: base.command.clone(),
                 model: acct.model.clone().or_else(|| base.model.clone()),
+                effort: base.effort.clone(),
                 models: base.models.clone(),
                 color: acct.color.clone().unwrap_or_else(|| base.color.clone()),
                 coordinator: base.coordinator,
@@ -577,5 +604,33 @@ mod tests {
         assert_eq!(cfg.worktrees.max_copy_mb, 900);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supported_efforts_per_provider() {
+        let mk = |id: &str, cmd: &str| HarnessDef {
+            id: id.into(),
+            base_harness: None,
+            name: id.into(),
+            protocol: None,
+            command: vec![cmd.into()],
+            env: Default::default(),
+            model: None,
+            effort: None,
+            models: vec![],
+            color: "#ffffff".into(),
+            coordinator: true,
+            host: None,
+            remote_dir: None,
+            remote_path: None,
+        };
+        assert_eq!(mk("claude", "claude").supported_efforts(), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(mk("codex", "codex").supported_efforts(), vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            mk("copilot", "copilot").supported_efforts(),
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(mk("agy", "agy").supported_efforts(), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(mk("opencode", "opencode").supported_efforts(), vec!["low", "medium", "high", "max"]);
     }
 }

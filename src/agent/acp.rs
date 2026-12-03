@@ -241,6 +241,20 @@ impl AcpDriver {
                 _ => {}
             }
         }
+        if let Some(e) = def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match kind {
+                Kind::Copilot if !args.iter().any(|a| a == "--reasoning-effort") => {
+                    args.extend(["--reasoning-effort".into(), e.to_string()]);
+                }
+                Kind::Agy if !args.iter().any(|a| a == "--effort") => {
+                    args.extend(["--effort".into(), e.to_string()]);
+                }
+                Kind::Codex if !args.iter().any(|a| a.contains("model_reasoning_effort")) => {
+                    args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
+                }
+                _ => {}
+            }
+        }
         // Coordinator lean mode: strip unused built-in MCPs/customizations without lowering
         // reasoning effort or forcing context compaction.
         if opts.permissions == Permissions::Coordinator {
@@ -534,9 +548,40 @@ impl AcpDriver {
                 Err(e) => return Err(self.fatal(e)),
             }
         }
+        self.apply_effort(&sid, &resp).await;
         self.apply_read_only(&sid, &resp).await?;
         *self.session.lock().unwrap() = Some(sid.clone());
         Ok(sid)
+    }
+
+    /// Best-effort ACP reasoning/thought-level config option sync (non-fatal if the agent or model
+    /// does not expose a thought_level / reasoning_effort config option).
+    async fn apply_effort(&self, sid: &str, resp: &Value) {
+        let Some(effort) = self.def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(opts) = resp["configOptions"].as_array() else {
+            return;
+        };
+        let Some(opt) = opts.iter().find(|o| {
+            let id = o["id"].as_str().unwrap_or("").to_lowercase();
+            let cat = o["category"].as_str().unwrap_or("").to_lowercase();
+            matches!(id.as_str(), "reasoning_effort" | "effort" | "thought_level" | "thinking_effort")
+                || cat == "thought_level"
+        }) else {
+            return;
+        };
+        let Some(cfg_id) = opt["id"].as_str() else { return };
+        if opt["currentValue"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(effort)) {
+            return;
+        }
+        eprintln!("swarm: {} effort -> `{effort}` via session/set_config_option({cfg_id})", self.def.id);
+        if let Ok(req) = UntypedMessage::new(
+            "session/set_config_option",
+            json!({ "sessionId": sid, "configId": cfg_id, "value": effort }),
+        ) {
+            let _ = self.call_typed(req, Some(self.opts.startup_timeout), "session/set_config_option").await;
+        }
     }
 
     async fn apply_read_only(&self, sid: &str, resp: &Value) -> Result<()> {
@@ -587,6 +632,7 @@ impl AcpDriver {
                 }
             }
         }
+        self.apply_effort(&id.to_string(), &resp).await;
         self.apply_read_only(&id.to_string(), &resp).await?;
         *self.session.lock().unwrap() = Some(id);
         Ok(())
@@ -887,6 +933,7 @@ mod tests {
             protocol: None,
             command: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e/fake-acp-agent.py").into()],
             model: None,
+            effort: None,
             models: Vec::new(),
             color: "#000000".into(),
             coordinator: false,

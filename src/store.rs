@@ -71,14 +71,15 @@ pub struct Store {
 }
 
 /// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, folder TEXT NOT NULL,
   coordinator TEXT NOT NULL, finish_policy TEXT NOT NULL, permission_policy TEXT NOT NULL,
   created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, acp_session_id TEXT,
-  seen_message_id INTEGER NOT NULL DEFAULT 0, coordinator_model TEXT, mods TEXT);
+  seen_message_id INTEGER NOT NULL DEFAULT 0, coordinator_model TEXT, mods TEXT,
+  coordinator_effort TEXT);
 CREATE TABLE IF NOT EXISTS threads(
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT,
@@ -87,7 +88,7 @@ CREATE TABLE IF NOT EXISTS threads(
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT,
   number INTEGER NOT NULL DEFAULT 0, kind TEXT, base TEXT, finish TEXT, changes TEXT,
   tokens_total INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-  cost_usd REAL NOT NULL DEFAULT 0.0);
+  cost_usd REAL NOT NULL DEFAULT 0.0, effort TEXT);
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -279,6 +280,23 @@ impl Store {
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS messages_remote_id ON messages(project_id, remote_id) WHERE remote_id IS NOT NULL;",
         )?;
+        // v11: optional reasoning/thinking effort override on projects (coordinator_effort) and threads (effort)
+        let has_coord_effort: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = 'coordinator_effort'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_coord_effort {
+            conn.execute_batch("ALTER TABLE projects ADD COLUMN coordinator_effort TEXT;")?;
+        }
+        let has_thread_effort: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'effort'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_thread_effort {
+            conn.execute_batch("ALTER TABLE threads ADD COLUMN effort TEXT;")?;
+        }
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;")?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
@@ -295,6 +313,8 @@ pub struct Project {
     pub coordinator: String,
     /// optional model override for the coordinator (None = harness default)
     pub coordinator_model: Option<String>,
+    /// optional reasoning/thinking effort override for the coordinator (None = provider default)
+    pub coordinator_effort: Option<String>,
     /// the coordinator's ACP session on that harness, if one was started
     pub acp_session_id: Option<String>,
     /// optional per-project token-saver mods override (None = inherit global)
@@ -311,6 +331,9 @@ pub struct Thread {
     pub title: String,
     pub harness: String,
     pub model: Option<String>,
+    /// optional reasoning/thinking effort override (None = provider default)
+    #[serde(default)]
+    pub effort: Option<String>,
     pub status: ThreadStatus,
     pub workdir: Option<String>,
     pub acp_session_id: Option<String>,
@@ -348,7 +371,7 @@ pub struct Thread {
 }
 
 const THREAD_COLS: &str =
-    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd";
+    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort";
 
 fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     let status: String = r.get(5)?;
@@ -358,6 +381,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         title: r.get(2)?,
         harness: r.get(3)?,
         model: r.get(4)?,
+        effort: r.get(20)?,
         status: ThreadStatus::parse(&status).unwrap_or(ThreadStatus::Working),
         workdir: r.get(6)?,
         acp_session_id: r.get(7)?,
@@ -380,7 +404,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
 impl Store {
     pub fn project(&self, id: i64) -> Result<Project> {
         Ok(self.conn.query_row(
-            "SELECT id, name, folder, coordinator, coordinator_model, acp_session_id, mods FROM projects WHERE id = ?1",
+            "SELECT id, name, folder, coordinator, coordinator_model, acp_session_id, mods, coordinator_effort FROM projects WHERE id = ?1",
             [id],
             |r| {
                 let mods_raw: Option<String> = r.get(6)?;
@@ -391,6 +415,7 @@ impl Store {
                     folder: r.get::<_, String>(2)?.into(),
                     coordinator: r.get(3)?,
                     coordinator_model: r.get(4)?,
+                    coordinator_effort: r.get(7)?,
                     acp_session_id: r.get(5)?,
                     mods,
                 })
@@ -732,7 +757,7 @@ mod tests {
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         for col in ["author", "remote_id"] {
             let has: bool = s
                 .conn

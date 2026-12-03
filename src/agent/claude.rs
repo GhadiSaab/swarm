@@ -115,6 +115,11 @@ impl ClaudeDriver {
         if let Some(m) = &def.model {
             args.extend(["--model".into(), m.clone()]);
         }
+        if let Some(e) = def.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !args.iter().any(|a| a == "--effort") {
+                args.extend(["--effort".into(), e.to_string()]);
+            }
+        }
         if let Some(sid) = &resume {
             args.extend(["--resume".into(), sid.clone()]);
         }
@@ -829,6 +834,7 @@ for line in sys.stdin:
             protocol: Some(Protocol::Claude),
             command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
             model: Some("haiku".into()),
+            effort: None,
             models: vec![],
             color: "#d97757".into(),
             coordinator: true,

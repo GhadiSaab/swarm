@@ -75,6 +75,7 @@ pub fn create(
     first_message: &str,
     coordinator: Option<&str>,
     coordinator_model: Option<&str>,
+    coordinator_effort: Option<&str>,
 ) -> Result<ProjectSummary> {
     let first_message = first_message.trim();
     if first_message.is_empty() {
@@ -98,14 +99,15 @@ pub fn create(
         None => config.resolve_default(&d.coordinator).to_string(),
     };
     let coord_model = coordinator_model.map(str::trim).filter(|m| !m.is_empty());
+    let coord_effort = coordinator_effort.map(str::trim).filter(|e| !e.is_empty());
     let finish = serde_json::to_string(&d.finish_policy)?;
     let permission = serde_json::to_value(d.permission_policy)?.as_str().unwrap_or("auto").to_string();
     let t = now();
     let tx = store.conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO projects(name, folder, coordinator, coordinator_model, finish_policy, permission_policy, created_at, last_active_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-        params![provisional_name(first_message), folder_str, coord, coord_model, finish, permission, t],
+        "INSERT INTO projects(name, folder, coordinator, coordinator_model, coordinator_effort, finish_policy, permission_policy, created_at, last_active_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+        params![provisional_name(first_message), folder_str, coord, coord_model, coord_effort, finish, permission, t],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(

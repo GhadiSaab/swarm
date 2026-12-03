@@ -268,6 +268,8 @@ pub fn choices(cfg: &Config) -> Vec<HarnessChoice> {
             available: h.command.first().is_some_and(|c| super::which(c)),
             model: h.model.clone(),
             models: h.models.clone(),
+            effort: h.effort.clone(),
+            efforts: h.supported_efforts(),
             host: h.host.clone(),
         })
         .collect()
@@ -688,10 +690,14 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                                     if let Some(a) = old_agent {
                                         a.shutdown().await;
                                     }
-                                    let model = st.db().project(project).ok().and_then(|p| p.coordinator_model);
+                                    let (model, effort) = st
+                                        .db()
+                                        .project(project)
+                                        .map(|p| (p.coordinator_model, p.coordinator_effort))
+                                        .unwrap_or((None, None));
                                     publish(
                                         &st,
-                                        Event::CoordinatorChanged { project, harness: sib.id.clone(), model },
+                                        Event::CoordinatorChanged { project, harness: sib.id.clone(), model, effort },
                                     );
                                     note(
                                         &st,
@@ -745,7 +751,7 @@ pub fn set_coordinator(st: &State, project: i64, harness: &str, model: Option<&s
             return set_coordinator_model(st, project, model);
         }
         db.conn.execute(
-            "UPDATE projects SET coordinator = ?1, coordinator_model = ?2, acp_session_id = NULL WHERE id = ?3",
+            "UPDATE projects SET coordinator = ?1, coordinator_model = ?2, coordinator_effort = NULL, acp_session_id = NULL WHERE id = ?3",
             params![harness, model, project],
         )?;
         true
@@ -757,6 +763,7 @@ pub fn set_coordinator(st: &State, project: i64, harness: &str, model: Option<&s
                 project,
                 harness: harness.to_string(),
                 model: model.map(str::to_string),
+                effort: None,
             },
         );
         let msg = match model {
@@ -771,7 +778,7 @@ pub fn set_coordinator(st: &State, project: i64, harness: &str, model: Option<&s
 /// Switch the project's coordinator model (`None` = harness default); preserves the session.
 pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> Result<()> {
     let model = model.map(str::trim).filter(|m| !m.is_empty());
-    let harness = {
+    let (harness, effort) = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
         if p.coordinator_model.as_deref() == model {
@@ -781,7 +788,7 @@ pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> R
             "UPDATE projects SET coordinator_model = ?1 WHERE id = ?2",
             params![model, project],
         )?;
-        p.coordinator
+        (p.coordinator, p.coordinator_effort)
     };
     publish(
         st,
@@ -789,11 +796,47 @@ pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> R
             project,
             harness,
             model: model.map(str::to_string),
+            effort,
         },
     );
     let msg = match model {
         Some(m) => format!("Coordinator model is now {m}. It takes over from your next message."),
         None => "Coordinator model reset to default. It takes over from your next message.".to_string(),
+    };
+    note(st, project, &msg);
+    Ok(())
+}
+
+/// Switch the project's coordinator reasoning/thinking effort (`None` = provider default); preserves session.
+pub fn set_coordinator_effort(st: &State, project: i64, effort: Option<&str>) -> Result<()> {
+    let effort = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        .map(str::to_lowercase);
+    let (harness, model) = {
+        let db = st.db();
+        let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        if p.coordinator_effort.as_deref() == effort.as_deref() {
+            return Ok(());
+        }
+        db.conn.execute(
+            "UPDATE projects SET coordinator_effort = ?1 WHERE id = ?2",
+            params![effort, project],
+        )?;
+        (p.coordinator, p.coordinator_model)
+    };
+    publish(
+        st,
+        Event::CoordinatorChanged {
+            project,
+            harness,
+            model,
+            effort: effort.clone(),
+        },
+    );
+    let msg = match effort.as_deref() {
+        Some(e) => format!("Coordinator effort is now {e}. It takes over from your next message."),
+        None => "Coordinator effort reset to provider default. It takes over from your next message.".to_string(),
     };
     note(st, project, &msg);
     Ok(())
@@ -897,12 +940,19 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     if project.coordinator_model.is_some() {
         def.model = project.coordinator_model.clone();
     }
+    if project.coordinator_effort.is_some() {
+        def.effort = project.coordinator_effort.clone();
+    }
     if def.base_harness.is_some() {
         let _ = crate::accounts::ensure_account_dir(&def.id);
     }
     let current = slot.agent.lock().unwrap().clone();
     if let Some(a) = current {
-        if !a.has_exited() && a.harness().id == project.coordinator && a.harness().model == def.model {
+        if !a.has_exited()
+            && a.harness().id == project.coordinator
+            && a.harness().model == def.model
+            && a.harness().effort == def.effort
+        {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
@@ -1128,6 +1178,7 @@ mod tests {
             folder: "/tmp/demo".into(),
             coordinator: "claude".into(),
             coordinator_model: None,
+            coordinator_effort: None,
             acp_session_id: None,
             mods: None,
         };
