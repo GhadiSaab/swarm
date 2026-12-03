@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "development-tools"]
 exclude = ["spikes/acp-probe", "spikes/native-rpc-probe"]
 
 [dependencies]
-agent-client-protocol = "5.6"
+agent-client-protocol = { version = "5.6", features = ["unstable_end_turn_token_usage"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"

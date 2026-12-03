@@ -23,6 +23,7 @@ pub enum PaletteAction {
     AddRemote,
     ManageMods,
     EnableTokenSaver,
+    EnableTokenSaverCodeMcps,
     DisableTokenSaver,
     HandoffThread,
     CopyLastReply,

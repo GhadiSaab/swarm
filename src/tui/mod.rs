@@ -839,11 +839,11 @@ impl App {
                     let _ = tx.send(Msg::ModsLoaded(r));
                 });
             }
-            A::EnableTokenSaver(project) => {
+            A::EnableTokenSaver { project, include_code_mcps } => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
                     let r = match ipc::call_with_timeout(
-                        &Request::EnableTokenSaver { project },
+                        &Request::EnableTokenSaver { project, include_code_mcps },
                         std::time::Duration::from_secs(300),
                     ) {
                         Ok(Response::Mods(st)) => Ok(st),
@@ -960,9 +960,15 @@ impl App {
         });
         items.push(PaletteItem {
             label: "Switch to Token Saver mode".into(),
-            detail: "Enable all 5 bundled mods (auto-installs missing tools)".into(),
+            detail: "Lean zero-MCP bundle (rtk + output-filter)".into(),
             category: "Tokens",
             action: A::EnableTokenSaver,
+        });
+        items.push(PaletteItem {
+            label: "Switch to Token Saver + Code MCPs".into(),
+            detail: "Adds Serena LSP, Context Mode, Context7 (large codebases)".into(),
+            category: "Tokens",
+            action: A::EnableTokenSaverCodeMcps,
         });
         items.push(PaletteItem {
             label: "Switch to Normal mode".into(),
@@ -1101,8 +1107,21 @@ impl App {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
                 let pid = ctx.as_ref().map(|(id, _)| *id);
                 self.mods.open_for(ctx);
-                self.mods.busy = Some("Activating Token Saver mode…".into());
-                self.mods_act(mods_modal::ModsAction::EnableTokenSaver(pid));
+                self.mods.busy = Some("Activating Token Saver (lean)…".into());
+                self.mods_act(mods_modal::ModsAction::EnableTokenSaver {
+                    project: pid,
+                    include_code_mcps: false,
+                });
+            }
+            A::EnableTokenSaverCodeMcps => {
+                let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
+                let pid = ctx.as_ref().map(|(id, _)| *id);
+                self.mods.open_for(ctx);
+                self.mods.busy = Some("Activating Token Saver + Code MCPs…".into());
+                self.mods_act(mods_modal::ModsAction::EnableTokenSaver {
+                    project: pid,
+                    include_code_mcps: true,
+                });
             }
             A::DisableTokenSaver => {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));

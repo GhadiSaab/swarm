@@ -1309,6 +1309,26 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     let mut mcps = vec![thread_shim_spec(t.project_id, t.id)?];
     let mods = active_mods(st, t.project_id);
     mcps.extend(crate::mods::mcp_servers_for(&mods, &dir, def.is_remote()));
+    // When `rtk` mod is active locally, prepend our script-safe RTK PATH shim so noisy
+    // git/cargo/pytest/gh inspection commands are auto-compacted even if the agent forgets `rtk`.
+    if let Some(shim_dir) = crate::mods::ensure_rtk_shim_dir(&mods, def.is_remote()) {
+        let base_path = def
+            .env
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let shim_s = shim_dir.to_string_lossy();
+        let already = base_path.split(':').any(|p| p == shim_s.as_ref());
+        if !already {
+            let next = if base_path.is_empty() {
+                shim_s.into_owned()
+            } else {
+                format!("{shim_s}:{base_path}")
+            };
+            def.env.insert("PATH".into(), next);
+        }
+    }
     let (agent, fresh) = AgentHandle::open(
         &def,
         &dir,

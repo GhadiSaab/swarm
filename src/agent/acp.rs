@@ -75,6 +75,8 @@ struct Shared {
     perm_seq: AtomicU64,
     stderr_tail: Mutex<VecDeque<String>>,
     shutting_down: AtomicBool,
+    /// Latest `SessionUpdate::UsageUpdate` `(used_tokens, cost_usd)` observed during the current turn.
+    last_usage_update: Mutex<Option<(u64, f64)>>,
 }
 
 impl Shared {
@@ -135,6 +137,12 @@ impl Shared {
                 }
                 if let Some(content) = &u.fields.content {
                     self.emit_diffs(content);
+                }
+            }
+            SessionUpdate::UsageUpdate(u) => {
+                let cost = u.cost.as_ref().map(|c| c.amount).unwrap_or(0.0);
+                if u.used > 0 || cost > 0.0 {
+                    *self.last_usage_update.lock().unwrap() = Some((u.used, cost));
                 }
             }
             _ => {}
@@ -302,6 +310,7 @@ impl AcpDriver {
             perm_seq: AtomicU64::new(0),
             stderr_tail: Mutex::new(VecDeque::new()),
             shutting_down: AtomicBool::new(false),
+            last_usage_update: Mutex::new(None),
         });
 
         let sh = shared.clone();
@@ -661,6 +670,7 @@ impl AcpDriver {
         let sid = self.session_id().ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
         let req = PromptRequest::new(agent_client_protocol::v1::schema::SessionId::from(sid), vec![ContentBlock::Text(TextContent::new(text))]);
         self.shared.open_tools.lock().unwrap().clear();
+        *self.shared.last_usage_update.lock().unwrap() = None;
         let stale = self.stale_turn.lock().unwrap().take();
         if let Some(stale) = stale {
             let _ = tokio::time::timeout(self.opts.startup_timeout, stale).await;
@@ -677,20 +687,44 @@ impl AcpDriver {
                 r = &mut fut => {
                     return match r {
                         Ok(resp) => {
+                            let upd = self.shared.last_usage_update.lock().unwrap().take();
+                            let mut emitted = false;
                             if let Ok(v) = serde_json::to_value(&resp) {
                                 let u = v.get("usage").or_else(|| v.pointer("/_meta/usage"));
                                 if let Some(u) = u.and_then(Value::as_object) {
                                     let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
-                                    let cr = u.get("cachedInputTokens").or_else(|| u.get("cache_read_input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+                                    let cr = u
+                                        .get("cachedReadTokens")
+                                        .or_else(|| u.get("cachedInputTokens"))
+                                        .or_else(|| u.get("cache_read_input_tokens"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
                                     let out = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
                                     let total = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(inp + cr + out);
-                                    let cost = u.get("costUsd").or_else(|| u.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+                                    let cost = u
+                                        .get("costUsd")
+                                        .or_else(|| u.get("total_cost_usd"))
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or_else(|| upd.map(|(_, c)| c).unwrap_or(0.0));
                                     if total > 0 || cost > 0.0 {
                                         self.shared.emit(AgentEvent::Usage {
                                             total_tokens: total,
                                             output_tokens: out,
                                             cost_usd: cost,
                                             cumulative: false,
+                                        });
+                                        emitted = true;
+                                    }
+                                }
+                            }
+                            if !emitted {
+                                if let Some((used, cost)) = upd {
+                                    if used > 0 || cost > 0.0 {
+                                        self.shared.emit(AgentEvent::Usage {
+                                            total_tokens: used,
+                                            output_tokens: 0,
+                                            cost_usd: cost,
+                                            cumulative: true,
                                         });
                                     }
                                 }

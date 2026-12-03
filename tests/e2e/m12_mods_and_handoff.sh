@@ -77,11 +77,16 @@ press Enter
 wait_for 'Mode  Normal' 5 || fail "Mods modal did not open in Normal mode"
 wait_for 'Token Saver' 5 || fail "Token Saver bundle toggle missing"
 wait_for 'Swarm Output Filter' 5 || fail "Output Filter mod missing in modal"
-# Press 't' to switch to the predefined Token Saver bundle (all 5 enabled at once)
+# Press 't' to switch to lean Token Saver (zero MCP overhead: rtk + output-filter)
 press t
-wait_for 'Mode  ★ Token Saver' 15 || fail "t did not activate full Token Saver mode"
+wait_for 'Mode  ★ Token Saver' 15 || fail "t did not activate lean Token Saver mode"
+swarm mod list --project "$pid" --json | jq -e '.project_override == true and ([.mods[] | select(.enabled)] | length) == 2' >/dev/null \
+  || fail "Lean Token Saver bundle did not enable exactly 2 mods (rtk + output-filter)"
+# Press 'c' to upgrade to Token Saver + Code MCPs (all 5 enabled)
+press c
+wait_for 'Mode  ⚡ Token Saver' 15 || fail "c did not activate Token Saver + Code MCPs mode"
 swarm mod list --project "$pid" --json | jq -e '.project_override == true and ([.mods[] | select(.enabled)] | length) == 5' >/dev/null \
-  || fail "Token Saver bundle did not enable all 5 mods"
+  || fail "Token Saver + Code MCPs bundle did not enable all 5 mods"
 # Press 'n' to switch cleanly back to Normal mode
 press n
 wait_for 'Mode  Normal' 5 || fail "n did not switch back to Normal mode"

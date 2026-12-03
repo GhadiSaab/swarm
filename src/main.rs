@@ -238,11 +238,14 @@ enum RemoteCmd {
 
 #[derive(Subcommand)]
 enum ModCmd {
-    /// Switch to the predefined Token Saver mode (auto-installs missing tools + enables full bundle)
+    /// Switch to Token Saver mode (default: lean rtk + output-filter with zero MCP overhead; pass --code-mcps for Serena/Context Mode/Context7)
     On {
         /// Optional project id or name (omit to update global default)
         #[arg(long)]
         project: Option<String>,
+        /// Also attach heavy-codebase MCPs (serena, context-mode, context7)
+        #[arg(long)]
+        code_mcps: bool,
     },
     /// Switch back to Normal mode (all mods off)
     Off {
@@ -912,10 +915,10 @@ fn print_mods(st: &ipc::ModsState, project: Option<&str>) {
 fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
     ensure_daemon()?;
     match cmd {
-        ModCmd::On { project } => {
+        ModCmd::On { project, code_mcps } => {
             let pid = project.as_deref().map(project_id).transpose()?;
             let ipc::Response::Mods(st) = ipc::call_with_timeout(
-                &ipc::Request::EnableTokenSaver { project: pid },
+                &ipc::Request::EnableTokenSaver { project: pid, include_code_mcps: code_mcps },
                 std::time::Duration::from_secs(300),
             )? else {
                 bail!("unexpected reply from the daemon");

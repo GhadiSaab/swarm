@@ -162,10 +162,13 @@ pub enum Request {
     },
     /// Install an installable token-saver mod (e.g. `rtk`) → `Response::Note`.
     InstallMod { id: String },
-    /// Switch to the predefined Token-Saver mode (auto-installs missing prerequisites + enables full bundle) → `Response::Mods`.
+    /// Switch to Token Saver mode: lean zero-MCP bundle (`rtk` + `output-filter`) by default,
+    /// or full bundle (`include_code_mcps: true` adds Serena LSP + Context Mode + Context7) → `Response::Mods`.
     EnableTokenSaver {
         #[serde(default)]
         project: Option<i64>,
+        #[serde(default)]
+        include_code_mcps: bool,
     },
     /// Ask a thread to distill a crisp handoff summary, then reset its session cleanly → `Response::Note`.
     HandoffThread { thread: i64 },

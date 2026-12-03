@@ -25,11 +25,15 @@ pub enum ModId {
 
 pub const ALL_MODS: &[ModId] = &[
     ModId::Rtk,
+    ModId::OutputFilter,
     ModId::Serena,
     ModId::ContextMode,
     ModId::Context7,
-    ModId::OutputFilter,
 ];
+
+/// Zero-MCP-overhead lean bundle (default "Token Saver" tier): 100% net positive on every project
+/// type with zero extra tool-schema tokens injected into the prompt.
+pub const LEAN_MODS: &[ModId] = &[ModId::Rtk, ModId::OutputFilter];
 
 impl ModId {
     pub fn as_str(self) -> &'static str {
@@ -351,9 +355,10 @@ pub fn preamble_notes(active: &[ModId]) -> String {
         match m {
             ModId::Rtk if matches!(check_status(ModId::Rtk), ModStatus::Ready { .. }) => {
                 notes.push(
-                    "Token-saver mod `rtk` is active: prefix verbose shell commands with `rtk` \
-                     (e.g. `rtk git status`, `rtk git diff`, `rtk cargo test`, `rtk npm test`, `rtk ls`) \
-                     for noise-filtered output with all errors preserved."
+                    "Token-saver mod `rtk` is active (git status/log/diff, cargo test/build/clippy, pytest, \
+                     and gh views are auto-proxied; also prefix `ls`, `find`, `tree`, `grep`/`rg`, and `npm`/`pnpm` \
+                     commands with `rtk` like `rtk ls`, `rtk find`, `rtk grep`) for noise-filtered output with \
+                     all errors preserved."
                         .to_string(),
                 );
             }
@@ -380,9 +385,9 @@ pub fn preamble_notes(active: &[ModId]) -> String {
             }
             ModId::OutputFilter => {
                 notes.push(
-                    "Token-saver mod `output-filter` is active: wrap noisy build/test commands with \
-                     `swarm compact-run -- <command>` to get ANSI-stripped, deduplicated output with all \
-                     errors preserved and the full raw log saved to /tmp."
+                    "Token-saver mod `output-filter` is active: ALWAYS wrap noisy build, render, lint, and test \
+                     commands with `swarm compact-run -- <command>` to strip progress spam and ANSI noise while \
+                     keeping all errors intact (full raw log saved to /tmp)."
                         .to_string(),
                 );
             }
@@ -396,9 +401,114 @@ pub fn preamble_notes(active: &[ModId]) -> String {
     }
 }
 
-/// All mod IDs included in the predefined "Token Saver" mode bundle.
+/// Default zero-overhead "Token Saver" bundle (`rtk` + `output-filter`, zero MCP schema overhead).
 pub fn token_saver_bundle() -> Vec<String> {
+    LEAN_MODS.iter().map(|m| m.as_str().to_string()).collect()
+}
+
+/// Full "Token Saver + Code MCPs" bundle (adds Serena LSP + Context Mode + Context7 for large codebases).
+pub fn full_token_saver_bundle() -> Vec<String> {
     ALL_MODS.iter().map(|m| m.as_str().to_string()).collect()
+}
+
+/// Create (or refresh) a lightweight PATH shim directory under `$XDG_DATA_HOME/swarm/shims/rtk`
+/// that auto-proxies safe noisy read/test subcommands (`git status/log/diff/show`, `cargo test/check/clippy/build`,
+/// `pytest`, `gh pr/issue/run view|list`) through `rtk` even when an agent forgets to prefix `rtk`.
+/// Script-oriented / mutating subcommands (`git commit`, `--porcelain`, `--json`, etc.) pass straight through
+/// to the real binary untouched. Returns `Some(shim_dir)` when `rtk` is active and available.
+pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf> {
+    if is_remote || !active.contains(&ModId::Rtk) {
+        return None;
+    }
+    let rtk_bin = find_bin("rtk")?;
+    let dir = crate::paths::data_dir().join("shims").join("rtk");
+    std::fs::create_dir_all(&dir).ok()?;
+    let dir_s = dir.to_string_lossy().replace('\'', "'\\''");
+    let rtk_s = rtk_bin.to_string_lossy().replace('\'', "'\\''");
+    let header = format!(
+        "#!/bin/sh\n\
+         SHIM_DIR='{dir_s}'\n\
+         RTK_BIN='{rtk_s}'\n\
+         NEW_PATH=\"\"\n\
+         OLD_IFS=\"$IFS\"; IFS=\":\"\n\
+         for d in $PATH; do\n\
+           [ \"$d\" = \"$SHIM_DIR\" ] && continue\n\
+           NEW_PATH=\"${{NEW_PATH:+$NEW_PATH:}}$d\"\n\
+         done\n\
+         IFS=\"$OLD_IFS\"\n\
+         export PATH=\"$NEW_PATH\"\n"
+    );
+
+    let git_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec git \"$@\"\n\
+         sub=\"$1\"\n\
+         case \"$sub\" in\n\
+           status|log|diff|show|branch) ;;\n\
+           *) exec git \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --porcelain*|--name-only|--name-status|--raw|-z|--format*|--pretty*|--short|--quiet|-q|--numstat|--stat|--cached|--no-index) exec git \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" git \"$@\"\n"
+    );
+
+    let cargo_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec cargo \"$@\"\n\
+         case \"$1\" in\n\
+           test|check|clippy|build) ;;\n\
+           *) exec cargo \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --message-format*|--quiet|-q) exec cargo \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" cargo \"$@\"\n"
+    );
+
+    let pytest_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec pytest \"$@\"\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             -q|--quiet|--junitxml*|--json*) exec pytest \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" pytest \"$@\"\n"
+    );
+
+    let gh_shim = format!(
+        "{header}\
+         [ -n \"${{SWARM_RTK_ACTIVE:-}}\" ] && exec gh \"$@\"\n\
+         case \"$1:$2\" in\n\
+           pr:view|pr:list|pr:checks|issue:view|issue:list|run:list|run:view) ;;\n\
+           *) exec gh \"$@\" ;;\n\
+         esac\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --json*|--jq*|-q|--template*) exec gh \"$@\" ;;\n\
+           esac\n\
+         done\n\
+         SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" gh \"$@\"\n"
+    );
+
+    for (name, body) in [("git", git_shim), ("cargo", cargo_shim), ("pytest", pytest_shim), ("gh", gh_shim)] {
+        let p = dir.join(name);
+        let needs_write = std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str());
+        if needs_write {
+            std::fs::write(&p, &body).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    Some(dir)
 }
 
 /// Check that a binary exists and actually executes (`--version` exits 0).
@@ -522,6 +632,11 @@ fn is_progress_noise(line: &str) -> bool {
         || t.starts_with("Downloaded ")
         || t.starts_with("Fresh ")
         || t.starts_with("Checking ")
+        || t.starts_with("Bundling ")
+        || t.starts_with("Rendered ")
+        || t.starts_with("Encoded ")
+        || t.starts_with("Encoding ")
+        || t.starts_with("frame=")
         || (t.starts_with("test ") && t.ends_with(" ... ok"))
 }
 
@@ -676,5 +791,33 @@ mod tests {
     fn normal_mode_emits_no_preamble_or_mcps() {
         assert_eq!(preamble_notes(&[]), "");
         assert!(mcp_servers_for(&[], Path::new("/tmp"), false).is_empty());
+    }
+
+    #[test]
+    fn lean_bundle_has_zero_mcp_overhead_and_full_has_all_five() {
+        let lean = token_saver_bundle();
+        assert_eq!(lean, vec!["rtk", "output-filter"]);
+        let lean_ids = parse_ids(&lean).unwrap();
+        assert!(mcp_servers_for(&lean_ids, Path::new("/tmp"), false).is_empty());
+
+        let full = full_token_saver_bundle();
+        assert_eq!(full.len(), 5);
+        assert!(full.iter().any(|s| s == "serena"));
+        assert!(full.iter().any(|s| s == "context-mode"));
+        assert!(full.iter().any(|s| s == "context7"));
+    }
+
+    #[test]
+    fn compact_output_strips_remotion_render_spam() {
+        let mut raw = String::new();
+        raw.push_str("Bundling 12%\nBundling 95%\n");
+        for i in 1..=200 {
+            raw.push_str(&format!("Rendered {i}/200, time remaining: 1s\n"));
+        }
+        raw.push_str("Encoded 200/200\n+ ../exports/out.mp4 12.4 MB\n");
+        let (out, trimmed) = compact_output(&raw, 40);
+        assert!(trimmed);
+        assert!(out.contains("../exports/out.mp4 12.4 MB"));
+        assert!(out.lines().count() < 10, "expected heavy compaction, got:\n{out}");
     }
 }
