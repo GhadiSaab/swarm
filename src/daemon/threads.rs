@@ -285,8 +285,10 @@ pub fn start(
     };
     let max_copy_mb = st.cfg().worktrees.max_copy_mb;
     let prepared = worktree::prepare(project, &project_name, &folder, number, title, readonly, max_copy_mb);
+    let mut workdir_note = None;
     let missing = match prepared {
         Ok(wd) => {
+            workdir_note = wd.note;
             st.db().conn.execute(
                 "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4 WHERE id = ?5",
                 params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, id],
@@ -296,6 +298,9 @@ pub fn start(
         Err(e) => missing.or(Some(format!("couldn't set up a separate copy of the project: {e:#}"))),
     };
     changed(st, id);
+    if let Some(note) = workdir_note {
+        coordinator::store_thread_message(st, project, id, Role::System, &note);
+    }
     let started_note = match model.as_deref() {
         Some(m) => format!("Started thread #{number} \"{title}\" on {name} ({m})."),
         None => format!("Started thread #{number} \"{title}\" on {name}."),
@@ -947,6 +952,7 @@ fn workdir_of(t: &Thread) -> Option<worktree::Workdir> {
         branch: t.branch.clone(),
         kind: worktree::Kind::parse(t.kind.as_deref()),
         base: t.base.clone(),
+        note: None,
     })
 }
 

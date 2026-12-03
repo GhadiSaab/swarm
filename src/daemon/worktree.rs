@@ -49,6 +49,8 @@ pub struct Workdir {
     pub kind: Kind,
     /// git: the commit the branch started from
     pub base: Option<String>,
+    /// optional human note about how the workspace was set up (e.g. hybrid light copy)
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +133,7 @@ pub fn prepare(
     max_copy_mb: u64,
 ) -> Result<Workdir> {
     if readonly {
-        return Ok(Workdir { path: folder.to_path_buf(), branch: None, kind: Kind::Direct, base: None });
+        return Ok(Workdir { path: folder.to_path_buf(), branch: None, kind: Kind::Direct, base: None, note: None });
     }
     let base_dest = crate::paths::worktrees_dir().join(project_id.to_string()).join(format!("{number}-{}", slug(title)));
     let dest = if base_dest.exists() {
@@ -172,7 +174,7 @@ pub fn prepare(
             git(&top, &["worktree", "add", "-q", "-b", &branch, &d, &head])?;
             // a project folder below the repo root runs at the same place in the worktree
             let rel = rel_to(folder, &top);
-            Ok(Workdir { path: dest.join(rel), branch: Some(branch), kind: Kind::Git, base: Some(head) })
+            Ok(Workdir { path: dest.join(rel), branch: Some(branch), kind: Kind::Git, base: Some(head), note: None })
         }
         _ => {
             // never copy a folder that holds swarm's own data (e.g. ~): it would copy itself,
@@ -185,21 +187,37 @@ pub fn prepare(
                     folder.display()
                 );
             }
-            if max_copy_mb > 0 {
-                let limit_bytes = max_copy_mb.saturating_mul(1024 * 1024);
-                let sz = dir_size_excluding(folder, SKIP);
-                if sz > limit_bytes {
-                    bail!(
-                        "{} is {} and is not a git repo (copy limit: {} MB). Initialize git (`git init`) for lightweight worktrees, start a readonly thread, or raise `[worktrees].max_copy_mb` in config.toml.",
-                        folder.display(),
-                        format_bytes(sz),
-                        max_copy_mb
-                    );
-                }
+            let limit_bytes = max_copy_mb.saturating_mul(1024 * 1024);
+            // Measure full copy size (excluding SKIP + SYMLINK_DIRS) first; switch to hybrid mode
+            // (symlinking heavy media/binary/model files >=128KB and any file >=5MB) whenever the
+            // folder is > 64 MB or exceeds `max_copy_mb`.
+            let (full_bytes, hybrid_copy_bytes, linked_bytes) = measure_copy_plan(&f);
+            let hybrid_threshold = if limit_bytes > 0 {
+                HYBRID_THRESHOLD_BYTES.min(limit_bytes)
+            } else {
+                HYBRID_THRESHOLD_BYTES
+            };
+            let link_large = full_bytes > hybrid_threshold;
+            let planned_copy_bytes = if link_large { hybrid_copy_bytes } else { full_bytes };
+            if limit_bytes > 0 && planned_copy_bytes > limit_bytes {
+                bail!(
+                    "{} still has {} of small editable files (even after linking {} of media/caches; limit: {} MB). Initialize git (`git init`), start a readonly thread, or raise `[worktrees].max_copy_mb` in config.toml.",
+                    folder.display(),
+                    format_bytes(planned_copy_bytes),
+                    format_bytes(linked_bytes),
+                    max_copy_mb
+                );
             }
-            copy_tree(folder, &dest)?;
+            let stats = copy_tree(&f, &dest, link_large)?;
             write_manifest(&dest, &manifest(&dest)?)?;
-            Ok(Workdir { path: dest, branch: None, kind: Kind::Copy, base: None })
+            let note = (stats.linked_bytes >= 1024 * 1024).then(|| {
+                format!(
+                    "Light workspace copy ({} copied, {} of media/caches linked — new & edited files apply normally).",
+                    format_bytes(stats.copied_bytes),
+                    format_bytes(stats.linked_bytes),
+                )
+            });
+            Ok(Workdir { path: dest, branch: None, kind: Kind::Copy, base: None, note })
         }
     }
 }
@@ -347,7 +365,9 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
     for c in &changes {
         let target = folder.join(&c.path);
         let current = hash_file(&target);
-        let unchanged = match (before.get(&c.path), &current) {
+        let unchanged = match (before.get(&c.path).map(String::as_str), &current) {
+            // A symlinked media/binary file replaced by a new regular file in the worktree: allow apply.
+            (Some(LINK_SENTINEL), _) => true,
             (Some(b), Some(h)) => b == h,
             (None, None) => true,
             _ => false,
@@ -366,6 +386,9 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
                 let _ = std::fs::remove_file(&dst);
             }
             _ => {
+                if src.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
                 if let Some(d) = dst.parent() {
                     std::fs::create_dir_all(d)?;
                 }
@@ -389,14 +412,10 @@ pub fn current_branch(folder: &Path) -> Option<String> {
     git(folder, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|b| b != "HEAD")
 }
 
-/// Never copied, listed or applied: a repo's own internals plus heavy disposable build/dep caches
-/// that would explode disk usage on non-git folder copies.
+/// Never copied, symlinked, listed, or applied: repo internals and pure build-output caches.
 const SKIP: &[&str] = &[
     ".git",
     "target",
-    "node_modules",
-    ".venv",
-    "venv",
     "__pycache__",
     ".next",
     ".nuxt",
@@ -407,6 +426,74 @@ const SKIP: &[&str] = &[
     "output",
     "dl",
 ];
+
+/// Heavy runtime dependency directories symlinked (0 bytes) into non-git copies so tools like
+/// `bin/python`, `node`, and `remotion` keep working without duplicating gigabytes.
+const SYMLINK_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
+
+/// Above this size, non-git folder copies switch to hybrid mode: heavy media/binary/model files
+/// are symlinked (0 bytes) while code, configs, markdown, and small files are real isolated copies.
+const HYBRID_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+/// Any regular file >= 5 MB is symlinked in hybrid mode regardless of extension.
+const HYBRID_ANY_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Binary/media/model/archive files >= 128 KB are symlinked in hybrid mode.
+const HYBRID_MEDIA_FILE_BYTES: u64 = 128 * 1024;
+/// Manifest marker for files symlinked into a non-git copy (never hashed until replaced by a real file).
+const LINK_SENTINEL: &str = "LINK";
+
+const MEDIA_BINARY_EXTS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "wav", "mp3", "flac", "ogg", "m4a", "aac",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "psd", "onnx", "pt", "pth", "ckpt",
+    "safetensors", "gguf", "bin", "weights", "zip", "tar", "gz", "tgz", "7z", "zst", "xz",
+    "bz2", "pdf", "iso", "dmg", "sqlite", "sqlite3", "db", "so", "dylib", "dll", "a", "rlib",
+];
+
+fn should_symlink_file(path: &Path, len: u64) -> bool {
+    if len >= HYBRID_ANY_FILE_BYTES {
+        return true;
+    }
+    if len >= HYBRID_MEDIA_FILE_BYTES {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let low = ext.to_ascii_lowercase();
+            return MEDIA_BINARY_EXTS.iter().any(|&m| m == low);
+        }
+    }
+    false
+}
+
+/// Measure `(full_copy_bytes, hybrid_copy_bytes, linked_bytes)` for a non-git folder.
+fn measure_copy_plan(root: &Path) -> (u64, u64, u64) {
+    let mut full = 0u64;
+    let mut hybrid = 0u64;
+    let mut linked = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if SKIP.iter().any(|s| name == *s) {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if SYMLINK_DIRS.iter().any(|s| name == *s) {
+                    linked = linked.saturating_add(dir_size(&e.path()));
+                } else {
+                    stack.push(e.path());
+                }
+            } else if ft.is_file() {
+                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                full = full.saturating_add(len);
+                if should_symlink_file(&e.path(), len) {
+                    linked = linked.saturating_add(len);
+                } else {
+                    hybrid = hybrid.saturating_add(len);
+                }
+            }
+        }
+    }
+    (full, hybrid, linked)
+}
 
 /// Human-friendly byte formatter (e.g. "1.4 GB", "24.2 MB", "512 KB").
 pub fn format_bytes(bytes: u64) -> String {
@@ -610,27 +697,53 @@ pub fn estimate_artifacts_bytes(wd: &Workdir) -> u64 {
     total
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+#[derive(Default)]
+struct CopyStats {
+    copied_bytes: u64,
+    linked_bytes: u64,
+}
+
+fn copy_tree(from: &Path, to: &Path, link_large: bool) -> Result<CopyStats> {
+    let mut stats = CopyStats::default();
+    copy_tree_inner(from, to, link_large, &mut stats)?;
+    Ok(stats)
+}
+
+fn copy_tree_inner(from: &Path, to: &Path, link_large: bool, stats: &mut CopyStats) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
-        if SKIP.iter().any(|s| e.file_name() == *s) {
+        let name = e.file_name();
+        if SKIP.iter().any(|s| name == *s) {
             continue;
         }
-        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let (src, dst) = (e.path(), to.join(&name));
         let ft = e.file_type()?;
         if ft.is_dir() {
-            copy_tree(&src, &dst)?;
+            if SYMLINK_DIRS.iter().any(|s| name == *s) {
+                std::os::unix::fs::symlink(&src, &dst)?;
+                stats.linked_bytes = stats.linked_bytes.saturating_add(dir_size(&src));
+            } else {
+                copy_tree_inner(&src, &dst, link_large, stats)?;
+            }
         } else if ft.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
         } else if ft.is_file() {
-            std::fs::copy(&src, &dst)?;
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if link_large && should_symlink_file(&src, len) {
+                std::os::unix::fs::symlink(&src, &dst)?;
+                stats.linked_bytes = stats.linked_bytes.saturating_add(len);
+            } else {
+                std::fs::copy(&src, &dst)?;
+                stats.copied_bytes = stats.copied_bytes.saturating_add(len);
+            }
         }
     }
     Ok(())
 }
 
-/// relative path → content hash of every regular file under `root`
+/// relative path → content hash of every regular file under `root`, plus `LINK` markers for
+/// symlinked media/binary files (directory symlinks like `.venv`/`node_modules` are skipped).
 fn manifest(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -643,6 +756,12 @@ fn manifest(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
             let ft = e.file_type()?;
             if ft.is_dir() {
                 stack.push(e.path());
+            } else if ft.is_symlink() {
+                // Track file symlinks as LINK (so replacing one with a real file applies cleanly);
+                // skip directory symlinks (.venv, node_modules).
+                if !e.path().is_dir() {
+                    out.insert(e.path().strip_prefix(root)?.to_path_buf(), LINK_SENTINEL.to_string());
+                }
             } else if ft.is_file() {
                 if let Some(h) = hash_file(&e.path()) {
                     out.insert(e.path().strip_prefix(root)?.to_path_buf(), h);
@@ -765,25 +884,50 @@ mod tests {
     }
 
     #[test]
-    fn non_git_copy_skips_caches_and_enforces_size_limit() {
+    fn non_git_copy_hybrid_links_media_and_caches_safely() {
         let dir = mk_temp_dir("nongit");
         std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        // Dependency dir (.venv / node_modules): symlinked (0 bytes) so tools still work
         std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
         std::fs::write(dir.join("node_modules/pkg/big.js"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        // Large media asset (2 MB .mp4): exceeds 1 MB limit -> triggers hybrid mode automatically
+        std::fs::create_dir_all(dir.join("videos")).unwrap();
+        std::fs::write(dir.join("videos/clip.mp4"), vec![b'v'; 2 * 1024 * 1024]).unwrap();
 
-        // Cache dir is skipped so 1 MB limit succeeds and node_modules isn't copied
         let wd = prepare(99902, "notes", &dir, 1, "Edit", false, 1).unwrap();
         assert_eq!(wd.kind, Kind::Copy);
-        assert!(wd.path.join("notes.txt").exists());
-        assert!(!wd.path.join("node_modules").exists());
+        assert!(wd.note.as_deref().is_some_and(|n| n.contains("Light workspace copy")));
+        assert!(wd.path.join("notes.txt").is_file());
+        // node_modules and videos/clip.mp4 are symlinks pointing to source (0 bytes duplicated!)
+        assert!(std::fs::symlink_metadata(wd.path.join("node_modules")).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(wd.path.join("videos/clip.mp4")).unwrap().file_type().is_symlink());
+        assert!(dir_size(&wd.path) < 1024, "expected tiny copied size, got {}", dir_size(&wd.path));
+
+        // Edit copied text file + create new file + replace symlinked media file
+        std::fs::write(wd.path.join("notes.txt"), "hello updated\n").unwrap();
+        std::fs::write(wd.path.join("videos/new.wav"), b"new-audio").unwrap();
+        std::fs::remove_file(wd.path.join("videos/clip.mp4")).unwrap();
+        std::fs::write(wd.path.join("videos/clip.mp4"), b"replaced-video").unwrap();
+
+        let outcome = apply(&wd, &dir, "Edit").unwrap();
+        assert_eq!(outcome, ApplyOutcome::Applied { files: 3 });
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "hello updated\n");
+        assert_eq!(std::fs::read(dir.join("videos/new.wav")).unwrap(), b"new-audio");
+        assert_eq!(std::fs::read(dir.join("videos/clip.mp4")).unwrap(), b"replaced-video");
+
+        // Removing the worktree NEVER touches original symlink targets!
         let _ = remove(&wd, &dir, true).unwrap();
         assert!(!wd.path.exists());
         assert!(!manifest_path(&wd.path).exists());
+        assert!(dir.join("node_modules/pkg/big.js").exists(), "symlink target must remain intact!");
 
-        // Non-cache 2 MB file triggers max_copy_mb = 1 guard
-        std::fs::write(dir.join("raw.bin"), vec![b'y'; 2 * 1024 * 1024]).unwrap();
-        let err = prepare(99902, "notes", &dir, 2, "TooBig", false, 1).unwrap_err();
-        assert!(format!("{err:#}").contains("not a git repo"), "unexpected err: {err:#}");
+        // Even small editable text files exceeding max_copy_mb still enforce the guard
+        std::fs::create_dir_all(dir.join("many")).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.join(format!("many/f{i}.txt")), vec![b'a'; 100 * 1024]).unwrap();
+        }
+        let err = prepare(99902, "notes", &dir, 2, "TooManyTexts", false, 1).unwrap_err();
+        assert!(format!("{err:#}").contains("small editable files"), "unexpected err: {err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
