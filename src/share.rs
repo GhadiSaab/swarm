@@ -302,17 +302,48 @@ pub fn verify_hello_proof(key_b64: &str, room_id: &str, peer_id: &str, nonce_b64
     plain == format!("swarm-hello:{room_id}:{peer_id}").as_bytes()
 }
 
+/// Normalize a user-supplied relay endpoint into either a WebSocket URL (`wss://...` / `ws://...`)
+/// or a `host:port` TCP address.
+pub fn normalize_relay_endpoint(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if s.starts_with("wss://") || s.starts_with("ws://") {
+        s.to_string()
+    } else if let Some(rest) = s.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if s.contains(':') {
+        s.to_string()
+    } else {
+        format!("{s}:{DEFAULT_PORT}")
+    }
+}
+
 pub fn format_invite(endpoint: &str, room_id: &str, room_key: &str) -> String {
-    format!("swarm://{endpoint}/r/{room_id}#{room_key}")
+    if let Some(rest) = endpoint.strip_prefix("wss://") {
+        format!("swarm+wss://{}/r/{room_id}#{room_key}", rest.trim_end_matches('/'))
+    } else if let Some(rest) = endpoint.strip_prefix("ws://") {
+        format!("swarm+ws://{}/r/{room_id}#{room_key}", rest.trim_end_matches('/'))
+    } else {
+        format!("swarm://{endpoint}/r/{room_id}#{room_key}")
+    }
 }
 
 pub fn parse_invite(raw: &str) -> Result<Invite> {
     let s = raw.trim();
-    let rest = s
-        .strip_prefix("swarm://")
-        .or_else(|| s.strip_prefix("ws://"))
-        .or_else(|| s.strip_prefix("wss://"))
-        .ok_or_else(|| anyhow!("invite link must start with `swarm://`"))?;
+    let (scheme_prefix, rest) = if let Some(r) = s.strip_prefix("swarm+wss://") {
+        (Some("wss://"), r)
+    } else if let Some(r) = s.strip_prefix("swarm+ws://") {
+        (Some("ws://"), r)
+    } else if let Some(r) = s.strip_prefix("wss://") {
+        (Some("wss://"), r)
+    } else if let Some(r) = s.strip_prefix("ws://") {
+        (Some("ws://"), r)
+    } else if let Some(r) = s.strip_prefix("swarm://") {
+        (None, r)
+    } else {
+        bail!("invite link must start with `swarm://` or `swarm+wss://`");
+    };
     let (before_key, room_key) = rest
         .split_once('#')
         .or_else(|| rest.split_once("?t="))
@@ -322,14 +353,25 @@ pub fn parse_invite(raw: &str) -> Result<Invite> {
     if decoded.len() != 32 {
         bail!("invalid room key length in invite link");
     }
-    let (endpoint, room_part) = before_key
+    let (ep_raw, room_part) = before_key
         .split_once("/r/")
         .ok_or_else(|| anyhow!("invite link must contain `/r/<room_id>`"))?;
-    let endpoint = endpoint.trim().to_string();
+    let ep_raw = ep_raw.trim().trim_end_matches('/');
     let room_id = room_part.trim().trim_matches('/').to_string();
-    if endpoint.is_empty() || !endpoint.contains(':') {
-        bail!("invite link endpoint must be `host:port`");
-    }
+    let endpoint = match scheme_prefix {
+        Some(prefix) => {
+            if ep_raw.is_empty() {
+                bail!("invite link endpoint host is empty");
+            }
+            format!("{prefix}{ep_raw}")
+        }
+        None => {
+            if ep_raw.is_empty() || !ep_raw.contains(':') {
+                bail!("invite link endpoint must be `host:port`");
+            }
+            ep_raw.to_string()
+        }
+    };
     if room_id.is_empty() || !room_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         bail!("invalid room id in invite link");
     }
@@ -636,38 +678,188 @@ pub async fn serve_hub(listener: TcpListener, hub: Arc<RoomHub>, mut shutdown: w
     }
 }
 
-async fn handle_hub_conn(stream: TcpStream, hub: Arc<RoomHub>) {
+/// Unified client wire connection supporting both raw TCP NDJSON (Direct / Tailscale)
+/// and WebSocket (`wss://` / `ws://`, e.g. through Cloudflare Tunnel / Nginx / Caddy).
+pub struct WireClient {
+    pub tx: mpsc::UnboundedSender<String>,
+    pub rx: mpsc::UnboundedReceiver<String>,
+}
+
+impl WireClient {
+    pub fn send_msg(&self, msg: &WireMsg) -> Result<()> {
+        let s = serde_json::to_string(msg)?;
+        self.tx.send(s).map_err(|_| anyhow!("room connection closed"))
+    }
+}
+
+pub async fn connect_wire(addr: &str) -> Result<WireClient> {
+    if addr.starts_with("wss://") || addr.starts_with("ws://") {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (ws, _) = tokio_tungstenite::connect_async(addr)
+            .await
+            .with_context(|| format!("connecting WebSocket {addr}"))?;
+        let (mut sink, mut stream) = ws.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                if sink.send(Message::Text(line.trim_end_matches('\n').to_string())).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        tokio::spawn(async move {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(Message::Text(t)) => {
+                        if t.len() <= MAX_LINE_BYTES && in_tx.send(t).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Binary(b)) if b.len() <= MAX_LINE_BYTES => {
+                        if let Ok(t) = String::from_utf8(b) {
+                            if in_tx.send(t).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+        Ok(WireClient { tx: out_tx, rx: in_rx })
+    } else {
+        let stream = TcpStream::connect(addr).await.with_context(|| format!("connecting {addr}"))?;
+        let (r, mut w) = stream.into_split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(mut line) = out_rx.recv().await {
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                if w.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.len() <= MAX_LINE_BYTES && in_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(WireClient { tx: out_tx, rx: in_rx })
+    }
+}
+
+async fn handle_hub_conn(mut stream: TcpStream, hub: Arc<RoomHub>) {
+    // Peek initial bytes to auto-detect HTTP WebSocket upgrades (Cloudflare Tunnel / Caddy / Nginx)
+    // vs plain HTTP health checks vs raw TCP NDJSON (Direct laptop / Tailscale).
+    let mut head = [0u8; 512];
+    let n = match tokio::time::timeout(std::time::Duration::from_secs(10), stream.peek(&mut head)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+
+    if head[..n].starts_with(b"GET ") || head[..n].starts_with(b"HEAD ") {
+        let preview = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+        if !preview.contains("upgrade: websocket") {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\nswarm-relay ok\n",
+                )
+                .await;
+            return;
+        }
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let (mut sink, mut ws_stream) = ws.split();
+        let (tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                let text = msg.trim_end_matches('\n').to_string();
+                if sink.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        let reader = tokio::spawn(async move {
+            while let Some(item) = ws_stream.next().await {
+                match item {
+                    Ok(Message::Text(t)) if t.len() <= MAX_LINE_BYTES => {
+                        if in_tx.send(t).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Binary(b)) if b.len() <= MAX_LINE_BYTES => {
+                        if let Ok(t) = String::from_utf8(b) {
+                            if in_tx.send(t).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+        drive_hub_session(in_rx, tx, hub).await;
+        reader.abort();
+        let _ = writer.await;
+        return;
+    }
+
     let (r, mut w) = stream.into_split();
-    let mut lines = BufReader::new(r).lines();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        while let Some(msg) = out_rx.recv().await {
             if w.write_all(msg.as_bytes()).await.is_err() {
                 break;
             }
         }
     });
-
-    // First message MUST be `WireMsg::Hello`.
-    let first = match tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await {
-        Ok(Ok(Some(l))) if l.len() <= MAX_LINE_BYTES => l,
-        _ => {
-            drop(tx);
-            let _ = writer.await;
-            return;
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.len() <= MAX_LINE_BYTES && in_tx.send(line).is_err() {
+                break;
+            }
         }
+    });
+    drive_hub_session(in_rx, tx, hub).await;
+    reader.abort();
+    let _ = writer.await;
+}
+
+async fn drive_hub_session(
+    mut in_rx: mpsc::UnboundedReceiver<String>,
+    tx: mpsc::UnboundedSender<String>,
+    hub: Arc<RoomHub>,
+) {
+    // First message MUST be `WireMsg::Hello`.
+    let first = match tokio::time::timeout(std::time::Duration::from_secs(10), in_rx.recv()).await {
+        Ok(Some(l)) if l.len() <= MAX_LINE_BYTES => l,
+        _ => return,
     };
     let Ok(WireMsg::Hello { room, peer, handle, proof_nonce, proof_ct }) = serde_json::from_str::<WireMsg>(&first) else {
         let _ = send_wire(&tx, &WireMsg::Error { message: "expected hello".into() });
-        drop(tx);
-        let _ = writer.await;
         return;
     };
     if let Some(allowed) = &hub.allowed_room {
         if &room != allowed {
             let _ = send_wire(&tx, &WireMsg::Error { message: "unknown or revoked room".into() });
-            drop(tx);
-            let _ = writer.await;
             return;
         }
     }
@@ -701,8 +893,6 @@ async fn handle_hub_conn(stream: TcpStream, hub: Arc<RoomHub>) {
         Ok(x) => x,
         Err(msg) => {
             let _ = send_wire(&tx, &WireMsg::Error { message: msg });
-            drop(tx);
-            let _ = writer.await;
             return;
         }
     };
@@ -711,7 +901,7 @@ async fn handle_hub_conn(stream: TcpStream, hub: Arc<RoomHub>) {
         let _ = send_wire(&tx, &ev);
     }
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Some(line) = in_rx.recv().await {
         if line.len() > MAX_LINE_BYTES {
             continue;
         }
@@ -776,8 +966,6 @@ async fn handle_hub_conn(stream: TcpStream, hub: Arc<RoomHub>) {
             let _ = send_wire(&t, &left);
         }
     }
-    drop(tx);
-    let _ = writer.await;
 }
 
 fn send_wire(tx: &mpsc::UnboundedSender<String>, msg: &WireMsg) -> bool {
@@ -820,6 +1008,13 @@ mod tests {
         assert_eq!(parsed.endpoint, "100.64.0.12:7433");
         assert_eq!(parsed.room_id, room_id);
         assert_eq!(parsed.room_key, key);
+
+        let wss_link = format_invite("wss://swarm.gsaab.dev", &room_id, &key);
+        assert!(wss_link.starts_with("swarm+wss://swarm.gsaab.dev/r/"));
+        let wss_parsed = parse_invite(&wss_link).unwrap();
+        assert_eq!(wss_parsed.endpoint, "wss://swarm.gsaab.dev");
+        assert_eq!(wss_parsed.room_id, room_id);
+        assert_eq!(wss_parsed.room_key, key);
 
         let ev = ShareEvent::ChatMsg {
             msg_id: "m1".into(),

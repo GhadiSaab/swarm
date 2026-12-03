@@ -136,6 +136,16 @@ impl ShareModal {
         self.share_activity = status.share_activity;
         if status.active {
             self.relay_mode = status.mode == "relay";
+        } else if !self.status.active {
+            if !status.endpoint.is_empty() && self.endpoint_input.text().trim().is_empty() {
+                self.endpoint_input.insert_str(&status.endpoint);
+                if status.mode == "relay" {
+                    self.relay_mode = true;
+                }
+            }
+            if !status.handle.is_empty() && self.handle_input.text().trim().is_empty() {
+                self.handle_input.insert_str(&status.handle);
+            }
         }
         self.status = status;
         self.busy = None;
@@ -551,7 +561,7 @@ impl ShareModal {
                 put(buf, ix, y, right, &vec![("Relay address: ", theme::mute())]);
                 let ex = ix + 15;
                 let ew = right.saturating_sub(ex);
-                self.endpoint_input.draw(buf, ex, y, ew, foc, "my-vps.ts.net:7433");
+                self.endpoint_input.draw(buf, ex, y, ew, foc, "wss://swarm.example.com");
                 self.hits.push((Rect::new(ix, y, inner_w, 1), Hit::FieldEndpoint));
                 y += 1;
             }

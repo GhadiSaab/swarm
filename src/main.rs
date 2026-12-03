@@ -316,17 +316,20 @@ enum ModCmd {
 
 #[derive(Subcommand)]
 enum ShareCmd {
-    /// Start sharing a project (default: Direct from this laptop; pass --relay <host:port> for Always-on Relay)
+    /// Start sharing a project (uses `[share]` in config.toml by default, or Direct from this laptop)
     Start {
         /// Project id or name
         project: String,
-        /// Always-on relay address (`host:port`) — omit to host directly from this laptop
+        /// Force Direct hosting from this laptop (overrides `[share].relay` in config.toml)
+        #[arg(long)]
+        direct: bool,
+        /// Always-on relay address (`host:port`) — overrides `[share].relay`
         #[arg(long)]
         relay: Option<String>,
         /// Optional advertise host:port override for Direct mode
         #[arg(long)]
         host: Option<String>,
-        /// Your display handle in the shared chat (default: $USER)
+        /// Your display handle in the shared chat (default: `[share].handle` or `$USER`)
         #[arg(long)]
         handle: Option<String>,
         /// Also stream live tool-call/file-edit lines (off by default; secret-redacted)
@@ -1145,11 +1148,14 @@ fn print_share_status(s: &share::ShareStatus) {
 fn run_share(json: bool, cmd: ShareCmd) -> Result<()> {
     ensure_daemon()?;
     let req = match cmd {
-        ShareCmd::Start { project, relay, host, handle, activity } => {
+        ShareCmd::Start { project, direct, relay, host, handle, activity } => {
             let pid = project_id(&project)?;
-            let (mode, endpoint) = match relay {
-                Some(r) => ("relay".to_string(), Some(r)),
-                None => ("direct".to_string(), host),
+            let (mode, endpoint) = if let Some(r) = relay {
+                ("relay".to_string(), Some(r))
+            } else if direct || host.is_some() {
+                ("direct".to_string(), host)
+            } else {
+                (String::new(), None)
             };
             ipc::Request::ShareProject { project: pid, mode, endpoint, handle, share_activity: activity }
         }

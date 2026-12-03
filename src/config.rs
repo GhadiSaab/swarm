@@ -224,6 +224,21 @@ impl Default for AcpSettings {
     }
 }
 
+/// Default settings for E2EE project sharing (`[share]` in `config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareSettings {
+    /// Default hosting mode when starting a share: `"direct"` or `"relay"`.
+    /// When omitted, defaults to `"relay"` if `relay` is set, otherwise `"direct"`.
+    pub mode: Option<String>,
+    /// Default Always-on Relay address (`host:port`, e.g. `my-homelab.ts.net:7433`).
+    pub relay: Option<String>,
+    /// Default display handle in shared project chats (falls back to `$USER`).
+    pub handle: Option<String>,
+    /// Default live tool-activity streaming toggle (false = status, changed files & reports only).
+    pub share_activity: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// All usable targets: base harnesses + materialized remote harnesses + account profiles.
@@ -249,6 +264,8 @@ pub struct Config {
     pub acp: AcpSettings,
     #[serde(default)]
     pub worktrees: WorktreeSettings,
+    #[serde(default)]
+    pub share: ShareSettings,
 }
 
 /// Deep-merge `over` into `base`. Tables merge recursively; `harnesses`, `accounts`, `remotes` merge by id.

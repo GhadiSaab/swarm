@@ -313,4 +313,20 @@ if grep -q 'Relay E2EE ping 777' "$E2E_TMP/relay.log"; then
   fail "Relay logged plaintext!"
 fi
 
+# ---- Part 7: WebSocket Relay mode (`ws://127.0.0.1:<port>` on the SAME dual-protocol relay port!) ----
+alice_cmd share --json stop "$pid_a" >/dev/null
+bob_cmd share --json stop "$pid_b" >/dev/null
+
+share_ws="$(alice_cmd share --json start "$pid_a" --relay "ws://127.0.0.1:$relay_port" --handle alice)"
+invite_ws="$(echo "$share_ws" | jq -r '.invite_link')"
+echo "$invite_ws" | grep -Eq "^swarm\+ws://127\.0\.0\.1:${relay_port}/r/[0-9a-f]+#.+" || fail "bad ws invite: $share_ws"
+
+bob_cmd join --json "$invite_ws" --handle bob --project "$pid_b" >/dev/null
+wait_cmd 15 '[ "$(alice_cmd share --json status "$pid_a" | jq "[.peers[] | select(.online)] | length")" -ge 2 ]' \
+  || fail "WS Relay mode: Alice does not see Bob online: $(alice_cmd share --json status "$pid_a")"
+
+alice_cmd ctl send "$pid_a" "/say WebSocket E2EE ping 888" --json >/dev/null
+wait_cmd 15 'bob_cmd ctl messages "$pid_b" --json | grep -q "WebSocket E2EE ping 888"' \
+  || fail "WS Relay mode: Bob did not receive Alice's message: $(bob_cmd ctl messages "$pid_b" --json)"
+
 echo "PASS m14_project_sharing"

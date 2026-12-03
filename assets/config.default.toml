@@ -24,6 +24,12 @@ max_copy_mb = 500               # guard non-git folder deep copies above this si
 turn_idle_timeout_secs = 300   # a turn with no agent activity this long ends with an error
 startup_timeout_secs = 60      # initialize / session/new / session/load
 
+# [share]
+# mode = "relay"               # "direct" (default) | "relay"
+# relay = "homelab.ts.net:7433" # default Always-on Relay address (`swarm relay`)
+# handle = "alice"             # default display handle in shared chats
+# share_activity = false       # stream live tool activity by default (off = reports & changed files only)
+
 [[harnesses]]
 id = "claude"
 name = "Claude"

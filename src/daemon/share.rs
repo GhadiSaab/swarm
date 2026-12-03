@@ -7,9 +7,9 @@
 use super::{coordinator, projects, threads, State};
 use crate::ipc::{Event, MessageView};
 use crate::share::{
-    decrypt_event, detect_direct_host, encrypt_event, format_invite, generate_hex_id, generate_room_key,
-    git_fingerprint, make_hello_proof, parse_invite, scrub_secrets, serve_hub, PeerPresence, RoomHub, ShareEvent,
-    ShareStatus, WireMsg, DEFAULT_PORT,
+    connect_wire, decrypt_event, detect_direct_host, encrypt_event, format_invite, generate_hex_id, generate_room_key,
+    git_fingerprint, make_hello_proof, normalize_relay_endpoint, parse_invite, scrub_secrets, serve_hub, PeerPresence,
+    RoomHub, ShareEvent, ShareStatus, WireClient, WireMsg, DEFAULT_PORT,
 };
 use crate::store::{PeerThread, ProjectShare, Thread};
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,8 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 struct RoomRuntime {
@@ -88,12 +87,20 @@ pub async fn start_share(
     share_activity: bool,
 ) -> Result<ShareStatus> {
     st.db().project(project_id).map_err(|_| anyhow!("no project {project_id}"))?;
+    let share_cfg = st.cfg().share.clone();
     let mode = match mode.trim().to_lowercase().as_str() {
-        "direct" | "" => "direct".to_string(),
+        "" => match share_cfg.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) if m.eq_ignore_ascii_case("relay") => "relay".to_string(),
+            Some(m) if m.eq_ignore_ascii_case("direct") => "direct".to_string(),
+            _ if share_cfg.relay.as_deref().is_some_and(|r| !r.trim().is_empty()) => "relay".to_string(),
+            _ => "direct".to_string(),
+        },
+        "direct" => "direct".to_string(),
         "relay" => "relay".to_string(),
         other => bail!("unknown share mode `{other}` (expected `direct` or `relay`)"),
     };
     let handle = handle_arg
+        .or(share_cfg.handle)
         .map(|h| h.trim().trim_start_matches('@').to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(crate::share::default_handle);
@@ -120,12 +127,14 @@ pub async fn start_share(
         let port = pick_bind_port(requested_port).await?;
         (format!("{host}:{port}"), Some(port))
     } else {
-        let raw = endpoint_arg
+        let ep_opt = endpoint_arg
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("relay mode needs a relay address (e.g. `my-vps.ts.net:7433`)"))?;
-        let ep = if raw.contains(':') { raw.to_string() } else { format!("{raw}:{DEFAULT_PORT}") };
+            .or_else(|| share_cfg.relay.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let raw = ep_opt
+            .ok_or_else(|| anyhow!("relay mode needs a relay address (e.g. `wss://swarm.example.com` or `my-vps.ts.net:7433`)"))?;
+        let ep = normalize_relay_endpoint(raw);
         (ep, None)
     };
 
@@ -160,6 +169,7 @@ pub async fn join_share(
 ) -> Result<(i64, ShareStatus)> {
     let inv = parse_invite(invite_link)?;
     let handle = handle_arg
+        .or_else(|| st.cfg().share.handle.clone())
         .map(|h| h.trim().trim_start_matches('@').to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(crate::share::default_handle);
@@ -270,11 +280,32 @@ pub fn set_share_activity(st: &State, project_id: i64, share_activity: bool) -> 
     Ok(s)
 }
 
+/// Inactive `ShareStatus` pre-populated with `[share]` defaults from `config.toml`
+/// so the TUI Share modal opens ready for one-Enter sharing.
+fn default_inactive_status(st: &State) -> ShareStatus {
+    let sc = st.cfg().share.clone();
+    let relay = sc.relay.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mode = match sc.mode.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("relay") => "relay".to_string(),
+        Some(m) if m.eq_ignore_ascii_case("direct") => "direct".to_string(),
+        _ if relay.is_some() => "relay".to_string(),
+        _ => "direct".to_string(),
+    };
+    ShareStatus {
+        active: false,
+        mode,
+        endpoint: relay.unwrap_or_default(),
+        handle: sc.handle.unwrap_or_default(),
+        share_activity: sc.share_activity,
+        ..ShareStatus::default()
+    }
+}
+
 /// Stop sharing (or leave a joined room) for `project_id`.
 pub fn stop_share(st: &State, project_id: i64) -> Result<ShareStatus> {
     stop_runtime(st, project_id);
     st.db().delete_project_share(project_id)?;
-    let s = ShareStatus::default();
+    let s = default_inactive_status(st);
     publish_bus(st, Event::ShareChanged { project: project_id, status: s.clone() });
     Ok(s)
 }
@@ -282,7 +313,7 @@ pub fn stop_share(st: &State, project_id: i64) -> Result<ShareStatus> {
 /// Current live sharing status for `project_id`.
 pub fn status(st: &State, project_id: i64) -> ShareStatus {
     let Some(cfg) = st.db().project_share(project_id).ok().flatten() else {
-        return ShareStatus::default();
+        return default_inactive_status(st);
     };
     let invite_link = format_invite(&cfg.endpoint, &cfg.room_id, &cfg.room_key);
     let (connected, last_error, git_warning, mut peers) = match st.shares.get(project_id) {
@@ -492,13 +523,13 @@ async fn sync_client_loop(
         }
         let cfg = rt.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let project_id = cfg.project_id;
-        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&connect_addr)).await {
-            Ok(Ok(stream)) => {
+        match tokio::time::timeout(Duration::from_secs(10), connect_wire(&connect_addr)).await {
+            Ok(Ok(wire)) => {
                 *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 rt.connected.store(true, Ordering::Relaxed);
                 publish_bus(&st, Event::ShareChanged { project: project_id, status: status(&st, project_id) });
 
-                let res = run_connected(&st, &rt, &cfg, stream, &mut out_rx, &mut pending, &mut shutdown).await;
+                let res = run_connected(&st, &rt, &cfg, wire, &mut out_rx, &mut pending, &mut shutdown).await;
                 rt.connected.store(false, Ordering::Relaxed);
                 if let Err(e) = res {
                     *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
@@ -507,7 +538,7 @@ async fn sync_client_loop(
             }
             Ok(Err(e)) => {
                 rt.connected.store(false, Ordering::Relaxed);
-                *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("connect {connect_addr}: {e}"));
+                *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
                 publish_bus(&st, Event::ShareChanged { project: project_id, status: status(&st, project_id) });
             }
             Err(_) => {
@@ -527,32 +558,25 @@ async fn run_connected(
     st: &Arc<State>,
     rt: &Arc<RoomRuntime>,
     cfg: &ProjectShare,
-    stream: TcpStream,
+    mut wire: WireClient,
     out_rx: &mut mpsc::UnboundedReceiver<ShareEvent>,
     pending: &mut Vec<ShareEvent>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (r, mut w) = stream.into_split();
-    let mut lines = BufReader::new(r).lines();
-
     let (pn, pct) = make_hello_proof(&cfg.room_key, &cfg.room_id, &cfg.peer_id)?;
-    write_wire(
-        &mut w,
-        &WireMsg::Hello {
-            room: cfg.room_id.clone(),
-            peer: cfg.peer_id.clone(),
-            handle: cfg.handle.clone(),
-            proof_nonce: Some(pn),
-            proof_ct: Some(pct),
-        },
-    )
-    .await?;
+    wire.send_msg(&WireMsg::Hello {
+        room: cfg.room_id.clone(),
+        peer: cfg.peer_id.clone(),
+        handle: cfg.handle.clone(),
+        proof_nonce: Some(pn),
+        proof_ct: Some(pct),
+    })?;
 
     // Publish presence Hello + snapshot of local threads & recent chat so teammates catch up immediately.
     let folder = st.db().project(cfg.project_id).ok().map(|p| p.folder);
     let (git_root, branch, head_sha) = folder.as_deref().map(git_fingerprint).unwrap_or((None, None, None));
     send_encrypted(
-        &mut w,
+        &wire,
         rt,
         cfg,
         &ShareEvent::Hello {
@@ -564,15 +588,14 @@ async fn run_connected(
             is_host: cfg.mode == "direct",
             timestamp: now(),
         },
-    )
-    .await?;
+    )?;
 
     let local_threads = st.db().threads(cfg.project_id).unwrap_or_default();
     for t in local_threads {
         let last_report = threads::last_report(st, t.id).map(|r| scrub_secrets(&r, folder.as_deref()));
         let activity = st.threads.activity(t.id).map(|a| scrub_secrets(&a, folder.as_deref()));
         let _ = send_encrypted(
-            &mut w,
+            &wire,
             rt,
             cfg,
             &ShareEvent::ThreadState {
@@ -590,13 +613,12 @@ async fn run_connected(
                 activity,
                 updated_at: t.updated_at,
             },
-        )
-        .await;
+        );
     }
 
     // Drain any buffered events queued while offline.
     for ev in std::mem::take(pending) {
-        if send_encrypted(&mut w, rt, cfg, &ev).await.is_err() {
+        if send_encrypted(&wire, rt, cfg, &ev).is_err() {
             pending.push(ev);
             bail!("connection lost while flushing pending events");
         }
@@ -606,8 +628,8 @@ async fn run_connected(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else {
+            line = wire.rx.recv() => {
+                let Some(line) = line else {
                     bail!("room connection closed");
                 };
                 let Ok(msg) = serde_json::from_str::<WireMsg>(&line) else { continue };
@@ -641,13 +663,13 @@ async fn run_connected(
             }
             ev = out_rx.recv() => {
                 let Some(ev) = ev else { break };
-                if let Err(e) = send_encrypted(&mut w, rt, cfg, &ev).await {
+                if let Err(e) = send_encrypted(&wire, rt, cfg, &ev) {
                     pending.push(ev);
                     return Err(e);
                 }
             }
             _ = ping.tick() => {
-                write_wire(&mut w, &WireMsg::Ping).await?;
+                wire.send_msg(&WireMsg::Ping)?;
             }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -659,15 +681,8 @@ async fn run_connected(
     Ok(())
 }
 
-async fn write_wire(w: &mut tokio::net::tcp::OwnedWriteHalf, msg: &WireMsg) -> Result<()> {
-    let mut s = serde_json::to_string(msg)?;
-    s.push('\n');
-    w.write_all(s.as_bytes()).await.context("writing share frame")?;
-    Ok(())
-}
-
-async fn send_encrypted(
-    w: &mut tokio::net::tcp::OwnedWriteHalf,
+fn send_encrypted(
+    wire: &WireClient,
     rt: &RoomRuntime,
     cfg: &ProjectShare,
     ev: &ShareEvent,
@@ -675,17 +690,13 @@ async fn send_encrypted(
     let (nonce, ct) = encrypt_event(&cfg.room_key, &cfg.room_id, ev)?;
     let n = rt.seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}:{}:{}", cfg.peer_id, now(), n);
-    write_wire(
-        w,
-        &WireMsg::Pub {
-            room: cfg.room_id.clone(),
-            id,
-            from: cfg.peer_id.clone(),
-            nonce,
-            ct,
-        },
-    )
-    .await
+    wire.send_msg(&WireMsg::Pub {
+        room: cfg.room_id.clone(),
+        id,
+        from: cfg.peer_id.clone(),
+        nonce,
+        ct,
+    })
 }
 
 /// Apply an authenticated, decrypted teammate event into local read-only state.
