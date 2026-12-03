@@ -2,7 +2,7 @@
 name = "swarm"
 version = "0.1.0"
 edition = "2021"
-description = "One terminal for all your AI coding agents: a coordinator that hands work to Claude Code, Codex, Copilot and more over ACP"
+description = "One terminal for all your AI coding agents: a tech-lead coordinator, parallel worktree threads, Token Saver mode, and E2EE project sharing"
 license = "MIT"
 repository = "https://github.com/GhadiSaab/swarm"
 readme = "README.md"
