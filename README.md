@@ -238,6 +238,7 @@ swarm setup                                     Run the interactive setup wizard
 swarm --remote <ssh-host>                       Attach local TUI to a remote swarm daemon
 
 swarm ctl status | harnesses | projects         Inspect daemon & projects
+swarm ctl delete <project>                      Delete a project from swarm (keeps folder)
 swarm ctl send <project> "<message>"            Send a message (or "/say …") to project chat
 swarm ctl threads <project>                     List project threads
 swarm ctl thread-send <project> <n> "<msg>"     Message or steer thread #n directly

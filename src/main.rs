@@ -118,6 +118,8 @@ enum CtlCmd {
     Harnesses,
     /// List projects, most recently active first
     Projects,
+    /// Delete a project from swarm (stops threads, removes worktrees & history; never touches your actual folder)
+    Delete { project: String },
     /// A project's threads (project id or name)
     Threads { project: String },
     /// A project's chat, oldest first (project id or name)
@@ -448,6 +450,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         CtlCmd::SocketPath | CtlCmd::DaemonRestart => unreachable!("handled above"),
         CtlCmd::Harnesses => ipc::Request::Harnesses,
         CtlCmd::Projects => ipc::Request::ListProjects,
+        CtlCmd::Delete { project } => ipc::Request::DeleteProject { id: project_id(&project)? },
         CtlCmd::Chat { harness, text } => return run_chat(json, harness, text),
         CtlCmd::Threads { project } => ipc::Request::ListThreads { project: project_id(&project)? },
         CtlCmd::Messages { project } => ipc::Request::Messages { project: project_id(&project)? },
@@ -565,7 +568,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
                 }
             }
         }
-        ipc::Request::HandoffThread { .. } => {
+        ipc::Request::HandoffThread { .. } | ipc::Request::DeleteProject { .. } => {
             if let ipc::Response::Note(msg) = typed(resp)? {
                 println!("{msg}");
             }

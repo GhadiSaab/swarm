@@ -124,6 +124,34 @@ impl Threads {
         }
     }
 
+    /// Stop and remove every thread agent belonging to a project (used when deleting a project).
+    pub async fn stop_project_threads(&self, thread_ids: &[i64]) {
+        let mut agents = Vec::new();
+        {
+            let mut map = self.slots.lock().unwrap();
+            for id in thread_ids {
+                if let Some(s) = map.remove(id) {
+                    s.inbox.lock().unwrap().queue.clear();
+                    if let Some(a) = s.agent.lock().unwrap().take() {
+                        agents.push(a);
+                    }
+                }
+            }
+        }
+        let tasks: Vec<_> = agents
+            .into_iter()
+            .map(|a| {
+                tokio::spawn(async move {
+                    a.cancel();
+                    a.shutdown().await;
+                })
+            })
+            .collect();
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
     pub async fn stop_all(&self) {
         let agents: Vec<Arc<AgentHandle>> = self.all().iter().filter_map(|s| s.agent.lock().unwrap().take()).collect();
         // in parallel: each shutdown may wait up to 2 s

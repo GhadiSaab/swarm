@@ -361,6 +361,18 @@ impl Coordinators {
         }
     }
 
+    /// Stop and remove a single project's coordinator (used when deleting a project).
+    pub async fn stop_project(&self, project: i64) {
+        let slot = self.slots.lock().unwrap().remove(&project);
+        if let Some(s) = slot {
+            let agent = s.agent.lock().unwrap().take();
+            if let Some(a) = agent {
+                a.cancel();
+                a.shutdown().await;
+            }
+        }
+    }
+
     /// Stop every coordinator agent (daemon exit).
     pub async fn stop_all(&self) {
         let agents: Vec<Arc<AgentHandle>> = self.all().iter().filter_map(|s| s.agent.lock().unwrap().take()).collect();

@@ -33,6 +33,8 @@ pub enum Request {
         #[serde(default)]
         coordinator_model: Option<String>,
     },
+    /// Permanently remove a project from swarm (stops agents/sharing, removes isolated worktrees & DB rows; never touches the real project folder) → `Response::Note`.
+    DeleteProject { id: i64 },
     /// Everything the project screen shows → `Response::ProjectView`. Does not start a turn.
     OpenProject { id: i64 },
     /// Store `text` as a user message and hand it to the project's coordinator
@@ -476,6 +478,8 @@ pub enum Event {
     Thread(crate::store::Thread),
     /// The coordinator renamed the project.
     ProjectRenamed { project: i64, name: String },
+    /// A project was deleted from swarm.
+    ProjectDeleted { project: i64 },
     /// The project's coordinator harness or model changed.
     CoordinatorChanged { project: i64, harness: String, model: Option<String> },
     /// Live-discovered models for a harness (broadcast so open pickers update immediately).
@@ -510,6 +514,7 @@ impl Event {
             Event::CoordinatorBusy { project, .. } => Some(*project),
             Event::Thread(t) => Some(t.project_id),
             Event::ProjectRenamed { project, .. } => Some(*project),
+            Event::ProjectDeleted { project } => Some(*project),
             Event::CoordinatorChanged { project, .. } => Some(*project),
             Event::ShareChanged { project, .. } => Some(*project),
             Event::PeerThread(pt) => Some(pt.project_id),

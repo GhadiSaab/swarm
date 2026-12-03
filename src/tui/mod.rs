@@ -74,6 +74,8 @@ enum Msg {
     /// Setup wizard replies
     SetupLoaded(Result<ipc::SetupInfo, String>),
     SetupSaved(Result<(ipc::SetupInfo, Option<i64>), String>),
+    /// Project deletion reply
+    ProjectDeleted(i64, Result<String, String>),
     /// Thread handoff reply
     ThreadNote(i64, Result<String, String>),
     /// Background toast notification (e.g. worktree GC result)
@@ -84,6 +86,17 @@ enum Msg {
 
 /// Home's list reloads this often (thread states change underneath it).
 const REFRESH: Duration = Duration::from_secs(2);
+
+/// Confirmation modal before deleting a project from swarm.
+struct ConfirmDelete {
+    id: i64,
+    name: String,
+    folder: PathBuf,
+    working: u32,
+    card: ratatui::layout::Rect,
+    btn_delete: ratatui::layout::Rect,
+    btn_cancel: ratatui::layout::Rect,
+}
 
 struct App {
     stack: Vec<Screen>,
@@ -125,6 +138,8 @@ struct App {
     mouse_capture: bool,
     /// Brief floating status toast (e.g. "Copied 142 chars")
     toast: Option<(String, Instant)>,
+    /// Confirmation modal before deleting a project from swarm
+    confirm_delete: Option<ConfirmDelete>,
     /// Harnesses for which we already triggered background live model discovery this session
     probed_models: std::collections::HashSet<String>,
     quit: bool,
@@ -208,6 +223,7 @@ impl App {
             selection: None,
             mouse_capture: true,
             toast: None,
+            confirm_delete: None,
             probed_models: std::collections::HashSet::new(),
             quit: false,
         }
@@ -612,6 +628,13 @@ impl App {
                 }
                 Err(e) => self.setup.set_notice(e, true),
             },
+            Msg::ProjectDeleted(id, r) => match r {
+                Ok(msg) => {
+                    self.remove_deleted_project(id);
+                    self.show_toast(msg);
+                }
+                Err(e) => self.show_toast(format!("Delete failed: {e}")),
+            },
             Msg::ThreadNote(id, r) => {
                 if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
                     match r {
@@ -626,6 +649,9 @@ impl App {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
                         p.name = name.clone();
                     }
+                }
+                if let ipc::Event::ProjectDeleted { project } = &ev {
+                    self.remove_deleted_project(*project);
                 }
                 if let ipc::Event::ModelsDiscovered { harness, models } = &ev {
                     self.home.on_models_discovered(harness, models);
@@ -1227,13 +1253,19 @@ impl App {
                             action: A::OpenThread(t.id),
                         });
                     }
+                    items.push(PaletteItem {
+                        label: "Back to projects".into(),
+                        detail: "Home".into(),
+                        category: "Navigate",
+                        action: A::BackToProjects,
+                    });
+                    items.push(PaletteItem {
+                        label: "Delete this project…".into(),
+                        detail: "Removes swarm history & worktrees (keeps folder)".into(),
+                        category: "Project",
+                        action: A::DeleteProject(p.id),
+                    });
                 }
-                items.push(PaletteItem {
-                    label: "Back to projects".into(),
-                    detail: "Home".into(),
-                    category: "Navigate",
-                    action: A::BackToProjects,
-                });
             }
             Screen::Thread(_) => {
                 items.push(PaletteItem {
@@ -1275,7 +1307,19 @@ impl App {
                     action: A::BackToProjects,
                 });
             }
-            Screen::Home | Screen::Setup => {}
+            Screen::Home => {
+                if let Some(id) = self.home.selected_id(&self.projects) {
+                    if let Some(p) = self.projects.iter().find(|p| p.id == id) {
+                        items.push(PaletteItem {
+                            label: format!("Delete project · {}…", p.name),
+                            detail: "Removes swarm history & worktrees (keeps folder)".into(),
+                            category: "Project",
+                            action: A::DeleteProject(p.id),
+                        });
+                    }
+                }
+            }
+            Screen::Setup => {}
         }
         for p in &self.projects {
             if Some(p.id) == cur_project && matches!(self.screen(), Screen::Project(_)) {
@@ -1430,6 +1474,7 @@ impl App {
                 self.stack.truncate(1);
                 self.open(pid);
             }
+            A::DeleteProject(pid) => self.prompt_delete_project(pid),
             A::ManageAccounts => {
                 self.accounts.open_list(self.base_harnesses.clone());
                 self.fetch_accounts();
@@ -1561,6 +1606,10 @@ impl App {
                     self.copy_last_reply();
                     return;
                 }
+                if self.confirm_delete.is_some() {
+                    self.on_delete_modal_key(k);
+                    return;
+                }
                 if self.palette.open {
                     if let palette::PaletteEvent::Run(act) = self.palette.on_key(k) {
                         self.run_palette_action(act);
@@ -1648,6 +1697,10 @@ impl App {
                         }
                     }
                     _ => {}
+                }
+                if self.confirm_delete.is_some() {
+                    self.on_delete_modal_mouse(m);
+                    return;
                 }
                 if self.palette.open {
                     if let palette::PaletteEvent::Run(act) = self.palette.on_mouse(m) {
@@ -1808,7 +1861,156 @@ impl App {
             // ignore opens while a create is in flight: it opens its own project
             home::Action::Open(id) if !self.home.busy => self.open(id),
             home::Action::Open(_) => {}
+            home::Action::RequestDelete(id) => self.prompt_delete_project(id),
         }
+    }
+
+    fn prompt_delete_project(&mut self, id: i64) {
+        let found = self
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| (p.name.clone(), p.folder.clone(), p.working))
+            .or_else(|| {
+                self.project
+                    .as_ref()
+                    .filter(|p| p.id == id)
+                    .map(|p| (p.name().to_string(), self.cwd.clone(), 0))
+            });
+        let Some((name, folder, working)) = found else { return };
+        self.confirm_delete = Some(ConfirmDelete {
+            id,
+            name,
+            folder,
+            working,
+            card: ratatui::layout::Rect::default(),
+            btn_delete: ratatui::layout::Rect::default(),
+            btn_cancel: ratatui::layout::Rect::default(),
+        });
+    }
+
+    fn execute_delete_project(&mut self, id: i64) {
+        self.confirm_delete = None;
+        self.show_toast("Deleting project…".into());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call_with_timeout(&Request::DeleteProject { id }, Duration::from_secs(60)) {
+                Ok(Response::Note(msg)) => Ok(msg),
+                Ok(_) => Ok("Project deleted".into()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::ProjectDeleted(id, r));
+        });
+    }
+
+    fn remove_deleted_project(&mut self, id: i64) {
+        let keep = self.home.selected_id(&self.projects).filter(|&s| s != id);
+        self.projects.retain(|p| p.id != id);
+        self.home.reselect(keep, &self.projects);
+        if self.project.as_ref().map(|p| p.id) == Some(id) {
+            self.thread = None;
+            self.peer_thread = None;
+            self.project = None;
+            self.share_modal.close();
+            self.stack.truncate(1);
+            self.refresh();
+        }
+    }
+
+    fn on_delete_modal_key(&mut self, k: ratatui::crossterm::event::KeyEvent) {
+        let Some(id) = self.confirm_delete.as_ref().map(|c| c.id) else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.confirm_delete = None;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.execute_delete_project(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_delete_modal_mouse(&mut self, m: ratatui::crossterm::event::MouseEvent) {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        if m.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(m.column, m.row);
+        let Some(c) = self.confirm_delete.as_ref() else { return };
+        let (id, del_hit, can_hit, in_card) =
+            (c.id, c.btn_delete.contains(pos), c.btn_cancel.contains(pos), c.card.contains(pos));
+        if del_hit {
+            self.execute_delete_project(id);
+        } else if can_hit || !in_card {
+            self.confirm_delete = None;
+        }
+    }
+
+    fn draw_delete_modal(&mut self, buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect) {
+        use ratatui::layout::Rect;
+        use ratatui::style::{Modifier, Style};
+        use ratatui::widgets::{Block, BorderType, Clear, Widget};
+        let Some(c) = self.confirm_delete.as_mut() else { return };
+        let w = area.width.saturating_sub(6).clamp(50, 70);
+        let h = if c.working > 0 { 12 } else { 11 }.min(area.height.saturating_sub(2));
+        let r = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        c.card = r;
+        Clear.render(r, buf);
+        buf.set_style(r, theme::surface());
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(theme::PINK))
+            .render(r, buf);
+
+        let ix = r.x + 3;
+        let right = r.right().saturating_sub(3);
+        let iw = right.saturating_sub(ix);
+        let mut y = r.y + 1;
+
+        let title = widgets::fit(&format!("Delete \"{}\"?", c.name), iw);
+        widgets::put(buf, ix, y, right, &vec![(title.as_str(), theme::bold(theme::FG))]);
+        y += 2;
+
+        let line1 = widgets::fit("Removes chat history, threads, and isolated swarm worktrees.", iw);
+        widgets::put(buf, ix, y, right, &vec![(line1.as_str(), theme::mute())]);
+        y += 1;
+        let line2 = widgets::fit("Your actual project folder is never touched:", iw);
+        widgets::put(buf, ix, y, right, &vec![(line2.as_str(), theme::fg(theme::GREEN))]);
+        y += 1;
+        let folder = widgets::fit(&widgets::tilde(&c.folder), iw.saturating_sub(2));
+        widgets::put(buf, ix + 2, y, right, &vec![(folder.as_str(), theme::faint())]);
+        y += 1;
+        if c.working > 0 {
+            let warn = widgets::fit(
+                &format!("⚠ {} active thread(s) will be stopped immediately.", c.working),
+                iw,
+            );
+            widgets::put(buf, ix, y, right, &vec![(warn.as_str(), theme::fg(theme::GOLD))]);
+            y += 1;
+        }
+        let _ = y;
+
+        let fy = r.bottom().saturating_sub(2);
+        let cancel_lbl = " Cancel (esc) ";
+        let del_lbl = " Delete (y) ";
+        widgets::put(buf, ix, fy, right, &vec![(cancel_lbl, Style::new().fg(theme::MUTE).bg(theme::SELECT_BG))]);
+        c.btn_cancel = Rect::new(ix, fy, widgets::width(cancel_lbl), 1);
+
+        let dw = widgets::width(del_lbl);
+        let dx = right.saturating_sub(dw);
+        widgets::put(
+            buf,
+            dx,
+            fy,
+            right,
+            &vec![(del_lbl, Style::new().fg(theme::BG).bg(theme::PINK).add_modifier(Modifier::BOLD))],
+        );
+        c.btn_delete = Rect::new(dx, fy, dw, 1);
     }
 
     fn draw(&mut self, f: &mut Frame, tick: u64) {
@@ -1851,6 +2053,10 @@ impl App {
         if self.palette.open {
             let area = f.area();
             self.palette.draw(f.buffer_mut(), area);
+        }
+        if self.confirm_delete.is_some() {
+            let area = f.area();
+            self.draw_delete_modal(f.buffer_mut(), area);
         }
         // Snapshot the clean buffer before overlaying drag-selection highlight & toast.
         self.last_buf = Some(f.buffer_mut().clone());

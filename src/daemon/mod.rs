@@ -504,6 +504,10 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r.map(Response::Project))).await
             }
             Request::OpenProject { id } => send(&mut w, &reply(open_project(&st, id))).await,
+            Request::DeleteProject { id } => {
+                let r = delete_project(&st, id).await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
             Request::SendToCoordinator { project, text } => {
                 let r = coordinator::send(&st, project, &text).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
@@ -845,6 +849,67 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
             break;
         }
     }
+}
+
+async fn delete_project(st: &Arc<State>, id: i64) -> Result<String> {
+    let (project, thread_list) = {
+        let db = st.db();
+        let p = db.project(id).map_err(|_| anyhow!("no project {id}"))?;
+        let ts = db.threads(id).unwrap_or_default();
+        (p, ts)
+    };
+    let name = project.name.clone();
+    let folder = project.folder.clone();
+
+    // 1. Stop any active E2EE sharing room for this project.
+    let _ = share::stop_share(st, id);
+
+    // 2. Cancel & shut down coordinator and all running threads for this project.
+    let tids: Vec<i64> = thread_list.iter().map(|t| t.id).collect();
+    tokio::join!(
+        st.coordinators.stop_project(id),
+        st.threads.stop_project_threads(&tids),
+    );
+
+    // 3. Remove isolated thread worktrees & swarm metadata dirs (NEVER touches `project.folder`!).
+    let wt_root = crate::paths::worktrees_dir().join(id.to_string());
+    let proj_dir = crate::paths::project_dir(&id.to_string());
+    let _ = tokio::task::spawn_blocking(move || {
+        for t in &thread_list {
+            if let (Some(wd_path), Some(kind_s)) = (&t.workdir, &t.kind) {
+                let kind = match kind_s.as_str() {
+                    "git" => worktree::Kind::Git,
+                    "copy" => worktree::Kind::Copy,
+                    _ => worktree::Kind::Direct,
+                };
+                if kind != worktree::Kind::Direct {
+                    let wd = worktree::Workdir {
+                        path: std::path::PathBuf::from(wd_path),
+                        branch: t.branch.clone(),
+                        base: t.base.clone(),
+                        kind,
+                        note: None,
+                    };
+                    let _ = worktree::remove(&wd, &folder, false);
+                }
+            }
+        }
+        if wt_root.exists() {
+            let _ = std::fs::remove_dir_all(&wt_root);
+        }
+        if proj_dir.exists() {
+            let _ = std::fs::remove_dir_all(&proj_dir);
+        }
+    })
+    .await;
+
+    // 4. Delete project from SQLite (ON DELETE CASCADE removes threads, messages, shares, peer_threads).
+    {
+        let db = st.db();
+        db.conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+    }
+    let _ = st.bus.send(Event::ProjectDeleted { project: id });
+    Ok(format!("Deleted project \"{name}\""))
 }
 
 fn open_project(st: &State, id: i64) -> Result<Response> {

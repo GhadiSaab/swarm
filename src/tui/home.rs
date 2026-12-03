@@ -27,6 +27,7 @@ pub enum Action {
         model: Option<String>,
     },
     Open(i64),
+    RequestDelete(i64),
 }
 
 #[derive(Clone, PartialEq)]
@@ -248,6 +249,11 @@ impl Home {
             (KeyCode::Esc, Focus::Prompt) => self.clear_input(),
             // Ruling F: q quits only from the list with nothing typed; otherwise it's a letter
             (KeyCode::Char('q'), Focus::List) if !ctrl && self.input.is_empty() => return Action::Quit,
+            (KeyCode::Char('d') | KeyCode::Delete, Focus::List) if !ctrl && self.input.is_empty() => {
+                if let Some(id) = self.selected_id(projects) {
+                    return Action::RequestDelete(id);
+                }
+            }
             (KeyCode::Char('?'), Focus::List) => self.help = true,
             (KeyCode::Char('?'), Focus::Prompt) if self.input.is_empty() => self.help = true,
             (KeyCode::Char('u'), Focus::Prompt) if ctrl => {
@@ -725,9 +731,10 @@ fn project_star(p: &ProjectSummary, tick: u64) -> (&'static str, Style) {
 }
 
 fn draw_help(buf: &mut ratatui::buffer::Buffer, area: Rect) {
-    let lines: [(&str, &str); 9] = [
+    let lines: [(&str, &str); 10] = [
         ("⏎", "start a new project, or open the highlighted project"),
         ("↑↓", "pick a project (or click it)"),
+        ("d", "delete the highlighted project (with confirmation)"),
         ("ctrl+k", "open command palette from any screen"),
         ("ctrl+b", "toggle the project threads sidebar"),
         ("tab", "pick coordinator on Home, or flip Active / Done threads"),

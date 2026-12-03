@@ -17,6 +17,7 @@ pub enum PaletteAction {
     SwitchModel,
     OpenThread(i64),
     OpenProject(i64),
+    DeleteProject(i64),
     ManageAccounts,
     AddAccount,
     ManageRemotes,
