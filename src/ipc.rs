@@ -215,6 +215,19 @@ pub enum Request {
     },
     /// Open a teammate's read-only thread view → `Response::PeerThreadView`.
     OpenPeerThread { id: i64 },
+    /// Inspect installed harnesses and current onboarding preferences → `Response::Setup`.
+    GetSetup,
+    /// Persist onboarding / setup wizard choices and reload daemon config → `Response::Setup`.
+    SaveSetup {
+        #[serde(default)]
+        coordinator: Option<String>,
+        #[serde(default)]
+        permission_policy: Option<crate::config::PermissionPolicy>,
+        #[serde(default)]
+        handle: Option<String>,
+        #[serde(default)]
+        token_saver: bool,
+    },
 }
 
 /// One-line replies that carry data. Errors are `{"error": "..."}`.
@@ -241,6 +254,30 @@ pub enum Response {
     Share(crate::share::ShareStatus),
     Joined { project_id: i64, status: crate::share::ShareStatus },
     PeerThreadView(PeerThreadView),
+    Setup(SetupInfo),
+}
+
+/// One detected base AI CLI shown on the First-Run / Setup screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupHarness {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub available: bool,
+    pub coordinator: bool,
+    pub install_hint: String,
+}
+
+/// Live snapshot for the First-Run / Setup screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupInfo {
+    pub harnesses: Vec<SetupHarness>,
+    pub default_coordinator: String,
+    pub permission_policy: crate::config::PermissionPolicy,
+    pub handle: String,
+    pub token_saver: bool,
+    #[serde(default)]
+    pub relay: Option<String>,
 }
 
 /// Read-only view of a teammate's thread running on their machine.

@@ -786,6 +786,31 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = open_peer_thread(&st, id);
                 send(&mut w, &reply(r)).await
             }
+            Request::GetSetup => {
+                let info = setup_info(&st);
+                send(&mut w, &reply(Ok(Response::Setup(info)))).await
+            }
+            Request::SaveSetup { coordinator, permission_policy, handle, token_saver } => {
+                let r = async {
+                    crate::config::Config::save_setup(
+                        coordinator.as_deref(),
+                        permission_policy,
+                        handle.as_deref(),
+                    )?;
+                    if token_saver {
+                        let _ = tokio::task::spawn_blocking(crate::mods::ensure_token_saver_prereqs).await;
+                        let bundle = crate::mods::token_saver_bundle();
+                        let _ = set_mods(&st, None, Some(bundle));
+                    } else {
+                        let _ = set_mods(&st, None, Some(Vec::new()));
+                    }
+                    st.reload_config()?;
+                    let _ = st.bus.send(Event::AccountsChanged);
+                    Ok(Response::Setup(setup_info(&st)))
+                }
+                .await;
+                send(&mut w, &reply(r)).await
+            }
             Request::Chat { harness, text } => {
                 chat(&st, &harness, text, &mut w).await;
                 false // one chat per connection
@@ -855,6 +880,56 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         peer_threads,
         share: share::status(st, id),
     }))
+}
+
+fn install_hint_for(id: &str) -> &'static str {
+    match id {
+        "claude" => "npm i -g @anthropic-ai/claude-code   (then run `claude` to sign in)",
+        "codex" => "npm i -g @openai/codex               (then run `codex login`)",
+        "copilot" => "npm i -g @github/copilot             (then run `copilot` to sign in)",
+        "agy" => "Install Antigravity CLI (`agy`)      (then run `agy` to sign in)",
+        "opencode" => "curl -fsSL https://opencode.ai/install | bash",
+        _ => "Make sure this CLI is installed and on your PATH",
+    }
+}
+
+fn setup_info(st: &State) -> crate::ipc::SetupInfo {
+    let cfg = st.cfg();
+    let harnesses: Vec<crate::ipc::SetupHarness> = cfg
+        .base_harnesses()
+        .into_iter()
+        .filter(|h| !h.is_remote())
+        .map(|h| crate::ipc::SetupHarness {
+            id: h.id.clone(),
+            name: h.name.clone(),
+            color: h.color.clone(),
+            available: harness_available(h),
+            coordinator: h.coordinator,
+            install_hint: install_hint_for(&h.id).to_string(),
+        })
+        .collect();
+    let default_coordinator = if harnesses.iter().any(|h| h.id == cfg.defaults.coordinator && h.available && h.coordinator) {
+        cfg.defaults.coordinator.clone()
+    } else if let Some(first) = harnesses.iter().find(|h| h.available && h.coordinator) {
+        first.id.clone()
+    } else {
+        cfg.defaults.coordinator.clone()
+    };
+    let handle = cfg
+        .share
+        .handle
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(crate::share::default_handle);
+    let token_saver = !cfg.mods.is_empty();
+    crate::ipc::SetupInfo {
+        harnesses,
+        default_coordinator,
+        permission_policy: cfg.defaults.permission_policy,
+        handle,
+        token_saver,
+        relay: cfg.share.relay.clone(),
+    }
 }
 
 fn open_peer_thread(st: &State, id: i64) -> Result<Response> {

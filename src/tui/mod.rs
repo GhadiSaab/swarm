@@ -8,6 +8,7 @@ mod palette;
 mod peer_thread;
 mod project;
 mod remotes_modal;
+mod setup;
 mod share_modal;
 pub mod theme;
 mod thread;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
+    Setup,
     Project(i64),
     Thread(i64),
     PeerThread(i64),
@@ -69,6 +71,9 @@ enum Msg {
     ShareLoaded(Result<crate::share::ShareStatus, String>, Option<String>),
     JoinedProject(Result<(i64, crate::share::ShareStatus), String>),
     PeerThreadOpened(i64, Result<ipc::PeerThreadView, String>),
+    /// Setup wizard replies
+    SetupLoaded(Result<ipc::SetupInfo, String>),
+    SetupSaved(Result<(ipc::SetupInfo, Option<i64>), String>),
     /// Thread handoff reply
     ThreadNote(i64, Result<String, String>),
     /// Background toast notification (e.g. worktree GC result)
@@ -83,6 +88,8 @@ const REFRESH: Duration = Duration::from_secs(2);
 struct App {
     stack: Vec<Screen>,
     home: home::Home,
+    setup: setup::SetupScreen,
+    setup_is_first_run: bool,
     projects: Vec<ProjectSummary>,
     cwd: PathBuf,
     tx: mpsc::Sender<Msg>,
@@ -138,10 +145,11 @@ fn found_line() -> Option<String> {
     Some(line)
 }
 
-pub fn run() -> Result<()> {
+pub fn run(force_setup: bool) -> Result<()> {
     let first_run = crate::config::Config::write_starter()?;
     crate::ensure_daemon()?;
-    let welcome = if first_run { found_line() } else { None };
+    let show_setup = force_setup || first_run;
+    let welcome = if first_run && !show_setup { found_line() } else { None };
     let cwd = std::env::current_dir()?;
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -154,6 +162,9 @@ pub fn run() -> Result<()> {
         .and_then(|_| {
             let mut app = App::new(cwd);
             app.home.welcome = welcome;
+            if show_setup {
+                app.open_setup(first_run);
+            }
             app.run(&mut term)
         });
     let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
@@ -174,6 +185,8 @@ impl App {
         App {
             stack: vec![Screen::Home],
             home: home::Home::new(),
+            setup: setup::SetupScreen::new(),
+            setup_is_first_run: false,
             projects: Vec::new(),
             cwd,
             tx,
@@ -253,7 +266,7 @@ impl App {
     /// (spinner); otherwise screens redraw on input.
     fn animating(&self) -> bool {
         match self.screen() {
-            Screen::Home => true,
+            Screen::Home | Screen::Setup => true,
             Screen::Project(_) => self.project.as_ref().is_some_and(|p| p.animating()),
             Screen::Thread(_) => self.thread.as_ref().is_some_and(|t| t.animating()),
             Screen::PeerThread(_) => self
@@ -575,6 +588,30 @@ impl App {
                     }
                 }
             }
+            Msg::SetupLoaded(r) => match r {
+                Ok(info) => self.setup.load(info, self.setup_is_first_run),
+                Err(e) => self.setup.set_notice(format!("couldn't scan harnesses: {e}"), true),
+            },
+            Msg::SetupSaved(r) => match r {
+                Ok((_info, joined_pid)) => {
+                    self.setup.busy = None;
+                    self.fetch_home_info();
+                    self.refresh();
+                    if let Some(pid) = joined_pid {
+                        self.stack.truncate(1);
+                        self.thread = None;
+                        self.peer_thread = None;
+                        self.open(pid);
+                        self.show_toast("Setup saved · Joined shared room".into());
+                    } else {
+                        if self.screen() == Screen::Setup {
+                            self.back();
+                        }
+                        self.show_toast("Setup saved".into());
+                    }
+                }
+                Err(e) => self.setup.set_notice(e, true),
+            },
             Msg::ThreadNote(id, r) => {
                 if let Some(t) = self.thread.as_mut().filter(|t| t.id == id) {
                     match r {
@@ -801,6 +838,77 @@ impl App {
         match a {
             peer_thread::PeerThreadAction::None => {}
             peer_thread::PeerThreadAction::Back => self.back(),
+        }
+    }
+
+    fn open_setup(&mut self, is_first_run: bool) {
+        self.setup = setup::SetupScreen::new();
+        self.setup_is_first_run = is_first_run;
+        if self.screen() != Screen::Setup {
+            self.stack.push(Screen::Setup);
+        }
+        self.fetch_setup();
+    }
+
+    fn fetch_setup(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ipc::call(&Request::GetSetup) {
+                Ok(Response::Setup(info)) => Ok(info),
+                Ok(_) => Err("unexpected reply from the daemon".to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::SetupLoaded(r));
+        });
+    }
+
+    fn setup_act(&mut self, a: setup::SetupAction) {
+        use setup::SetupAction as A;
+        match a {
+            A::None => {}
+            A::Skip => {
+                if self.screen() == Screen::Setup {
+                    self.back();
+                }
+            }
+            A::Rescan => self.fetch_setup(),
+            A::Finish { coordinator, permission_policy, handle, token_saver, join_invite } => {
+                let tx = self.tx.clone();
+                let folder = self.cwd.clone();
+                std::thread::spawn(move || {
+                    let res = (|| -> Result<(ipc::SetupInfo, Option<i64>), String> {
+                        let info = match ipc::call_with_timeout(
+                            &Request::SaveSetup {
+                                coordinator,
+                                permission_policy: Some(permission_policy),
+                                handle: Some(handle.clone()),
+                                token_saver,
+                            },
+                            Duration::from_secs(120),
+                        ) {
+                            Ok(Response::Setup(info)) => info,
+                            Ok(_) => return Err("unexpected reply from the daemon".to_string()),
+                            Err(e) => return Err(format!("{e:#}")),
+                        };
+                        let joined = if let Some(invite) = join_invite {
+                            match ipc::call(&Request::JoinProject {
+                                folder,
+                                invite,
+                                handle: Some(handle),
+                                project: None,
+                            }) {
+                                Ok(Response::Joined { project_id, .. }) => Some(project_id),
+                                Ok(_) => return Err("unexpected reply joining room".to_string()),
+                                Err(e) => return Err(format!("Saved setup, but couldn't join room: {e:#}")),
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((info, joined))
+                    })();
+                    let _ = tx.send(Msg::SetupSaved(res));
+                });
+            }
         }
     }
 
@@ -1167,7 +1275,7 @@ impl App {
                     action: A::BackToProjects,
                 });
             }
-            Screen::Home => {}
+            Screen::Home | Screen::Setup => {}
         }
         for p in &self.projects {
             if Some(p.id) == cur_project && matches!(self.screen(), Screen::Project(_)) {
@@ -1265,6 +1373,12 @@ impl App {
             action: A::CleanWorktrees,
         });
         items.push(PaletteItem {
+            label: "Run setup wizard…".into(),
+            detail: "Pick default AI, handle, token mode, or join a room".into(),
+            category: "App",
+            action: A::OpenSetup,
+        });
+        items.push(PaletteItem {
             label: "Quit swarm".into(),
             detail: "Ctrl+C".into(),
             category: "App",
@@ -1307,7 +1421,7 @@ impl App {
                         t.open_model_picker();
                     }
                 }
-                Screen::Home | Screen::PeerThread(_) => {}
+                Screen::Home | Screen::Setup | Screen::PeerThread(_) => {}
             },
             A::OpenThread(tid) => self.open_thread(tid),
             A::OpenProject(pid) => {
@@ -1338,6 +1452,7 @@ impl App {
                 self.mods.open_for(ctx);
                 self.fetch_mods(pid);
             }
+            A::OpenSetup => self.open_setup(false),
             A::ShareProject => self.open_share_modal(),
             A::JoinProject => {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
@@ -1477,6 +1592,10 @@ impl App {
                         let a = self.home.on_key(k, &self.projects, tick);
                         self.act(a);
                     }
+                    Screen::Setup => {
+                        let a = self.setup.on_key(k);
+                        self.setup_act(a);
+                    }
                     Screen::Project(_) => {
                         if let Some(p) = self.project.as_mut() {
                             let a = p.on_key(k);
@@ -1561,6 +1680,10 @@ impl App {
                         let a = self.home.on_mouse(m, &self.projects);
                         self.act(a);
                     }
+                    Screen::Setup => {
+                        let a = self.setup.on_mouse(m);
+                        self.setup_act(a);
+                    }
                     Screen::Project(_) => {
                         if let Some(p) = self.project.as_mut() {
                             let a = p.on_mouse(m);
@@ -1600,6 +1723,7 @@ impl App {
                 }
                 match self.screen() {
                     Screen::Home => self.home.on_paste(&s),
+                    Screen::Setup => self.setup.on_paste(&s),
                     Screen::Project(_) => {
                         if let Some(p) = self.project.as_mut() {
                             p.on_paste(&s);
@@ -1690,6 +1814,7 @@ impl App {
     fn draw(&mut self, f: &mut Frame, tick: u64) {
         match self.screen() {
             Screen::Home => self.home.draw(f, &self.projects, tick, now()),
+            Screen::Setup => self.setup.draw(f, tick),
             Screen::Project(_) => {
                 if let Some(p) = self.project.as_mut() {
                     p.draw(f, tick);
@@ -1759,7 +1884,7 @@ impl App {
             Screen::Project(_) => self.project.as_ref().and_then(|p| p.last_reply()),
             Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.last_reply()),
             Screen::PeerThread(_) => self.peer_thread.as_ref().and_then(|pt| pt.last_reply()),
-            Screen::Home => None,
+            Screen::Home | Screen::Setup => None,
         };
         match text {
             Some(t) if !t.trim().is_empty() => match clipboard::copy(&t) {
@@ -1775,7 +1900,7 @@ impl App {
             Screen::Project(_) => self.project.as_ref().map(|p| p.full_transcript()),
             Screen::Thread(_) => self.thread.as_ref().map(|t| t.full_transcript()),
             Screen::PeerThread(_) => self.peer_thread.as_ref().map(|pt| pt.full_transcript()),
-            Screen::Home => None,
+            Screen::Home | Screen::Setup => None,
         };
         match text {
             Some(t) if !t.trim().is_empty() => match clipboard::copy(&t) {
@@ -1804,7 +1929,7 @@ impl App {
             Screen::Home => self.home.open_model_harness(),
             Screen::Project(_) => self.project.as_ref().and_then(|p| p.open_model_harness()),
             Screen::Thread(_) => self.thread.as_ref().and_then(|t| t.open_model_harness()),
-            Screen::PeerThread(_) => None,
+            Screen::PeerThread(_) | Screen::Setup => None,
         };
         if let Some(hid) = open_h {
             if self.probed_models.insert(hid.clone()) {

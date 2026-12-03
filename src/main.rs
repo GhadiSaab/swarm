@@ -29,6 +29,8 @@ struct Cli {
 enum Cmd {
     /// Run the TUI (default)
     Tui,
+    /// Run the interactive setup wizard (pick default agent, handle, token mode, or join a shared room)
+    Setup,
     /// Run the daemon in the foreground
     Daemon,
     /// Talk to the daemon (auto-spawns it)
@@ -366,7 +368,8 @@ fn main() {
         None => None,
     };
     let res = match cli.cmd.unwrap_or(Cmd::Tui) {
-        Cmd::Tui => tui::run(),
+        Cmd::Tui => tui::run(false),
+        Cmd::Setup => tui::run(true),
         Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),

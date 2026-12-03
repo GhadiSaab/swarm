@@ -158,7 +158,7 @@ impl<'de> Deserialize<'de> for FinishPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPolicy {
     Auto,
@@ -481,5 +481,101 @@ impl Config {
         }
         cfg.materialize_accounts();
         Ok(cfg)
+    }
+
+    /// Persist onboarding / setup wizard preferences into `$XDG_CONFIG_HOME/swarm/config.toml`
+    /// while preserving any existing user sections (such as `[share].relay`, `[[harnesses]]`, etc.).
+    pub fn save_setup(
+        coordinator: Option<&str>,
+        permission_policy: Option<PermissionPolicy>,
+        handle: Option<&str>,
+    ) -> Result<()> {
+        Self::save_setup_to(&crate::paths::config_file(), coordinator, permission_policy, handle)
+    }
+
+    pub fn save_setup_to(
+        path: &std::path::Path,
+        coordinator: Option<&str>,
+        permission_policy: Option<PermissionPolicy>,
+        handle: Option<&str>,
+    ) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut root: toml::map::Map<String, toml::Value> = if path.exists() {
+            let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            toml::from_str(&text).unwrap_or_default()
+        } else {
+            toml::map::Map::new()
+        };
+
+        if coordinator.is_some() || permission_policy.is_some() {
+            let entry = root
+                .entry("defaults".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::map::Map::new());
+            }
+            if let Some(tbl) = entry.as_table_mut() {
+                if let Some(c) = coordinator.map(str::trim).filter(|s| !s.is_empty()) {
+                    tbl.insert("coordinator".to_string(), toml::Value::String(c.to_string()));
+                }
+                if let Some(pp) = permission_policy {
+                    let s = match pp {
+                        PermissionPolicy::Auto => "auto",
+                        PermissionPolicy::Ask => "ask",
+                    };
+                    tbl.insert("permission_policy".to_string(), toml::Value::String(s.to_string()));
+                }
+            }
+        }
+
+        if let Some(h) = handle.map(|s| s.trim().trim_start_matches('@')).filter(|s| !s.is_empty()) {
+            let entry = root
+                .entry("share".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::map::Map::new());
+            }
+            if let Some(tbl) = entry.as_table_mut() {
+                tbl.insert("handle".to_string(), toml::Value::String(h.to_string()));
+            }
+        }
+
+        let body = toml::to_string_pretty(&toml::Value::Table(root)).context("serializing swarm config")?;
+        let out = format!(
+            "# swarm config — edit anytime or re-run `swarm setup` (Ctrl+K → Run setup wizard).\n\n{body}"
+        );
+        std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_setup_preserves_existing_settings() {
+        let dir = std::env::temp_dir().join(format!("swarm-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "[share]\nmode = \"relay\"\nrelay = \"wss://swarm.example.com\"\n\n[worktrees]\nmax_copy_mb = 900\n",
+        )
+        .unwrap();
+
+        Config::save_setup_to(&file, Some("codex"), Some(PermissionPolicy::Ask), Some("@alex")).unwrap();
+        let cfg = Config::load_from(&file).unwrap();
+        assert_eq!(cfg.defaults.coordinator, "codex");
+        assert_eq!(cfg.defaults.permission_policy, PermissionPolicy::Ask);
+        assert_eq!(cfg.share.handle.as_deref(), Some("alex"));
+        assert_eq!(cfg.share.mode.as_deref(), Some("relay"));
+        assert_eq!(cfg.share.relay.as_deref(), Some("wss://swarm.example.com"));
+        assert_eq!(cfg.worktrees.max_copy_mb, 900);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
