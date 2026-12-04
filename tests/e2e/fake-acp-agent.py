@@ -175,8 +175,17 @@ def tools_turn(mid, sid, text):
     if script:
         entries = json.load(open(script))
         text = next((e["do"] for e in entries if e["when"] in text), "")
+    turn_usage = None
     for l in [c.strip() for line in text.splitlines() for c in line.split(" ;; ")]:
-        if l.startswith("CALL "):
+        if l.startswith("USAGE "):
+            # live context report: USAGE <used> <size>
+            _, used, size = l.split()
+            update(sid, {"sessionUpdate": "usage_update", "used": int(used), "size": int(size)})
+        elif l.startswith("TURN_TOKENS "):
+            # tokens billed for the whole turn (every request summed), sent with the prompt result
+            n = int(l.split()[1])
+            turn_usage = {"totalTokens": n, "inputTokens": n, "outputTokens": 0}
+        elif l.startswith("CALL "):
             _, tool, *rest = l.split(" ", 2)
             args = json.loads(rest[0]) if rest else {}
             try:
@@ -208,7 +217,10 @@ def tools_turn(mid, sid, text):
             subprocess.run(l[3:], shell=True, cwd=wd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not os.environ.get("FAKE_SCRIPT"):
         chunk(sid, f"{name} done")
-    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    result = {"stopReason": "end_turn"}
+    if turn_usage:
+        result["usage"] = turn_usage
+    send({"jsonrpc": "2.0", "id": mid, "result": result})
 
 
 def messages():

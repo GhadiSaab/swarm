@@ -25,6 +25,9 @@ pub enum AgentEvent {
     Permission { id: String, title: String },
     /// Token usage / cost reported by the harness (turn delta or session cumulative).
     Usage { total_tokens: u64, cached_tokens: u64, output_tokens: u64, cost_usd: f64, cumulative: bool },
+    /// Size of the agent's live context (input tokens of the latest model request) and, when
+    /// known, the model's context window. Unlike `Usage` this is a snapshot, not a running sum.
+    Context { used: u64, window: Option<u64> },
     /// Live resolved model ID reported by the harness (e.g. `claude-sonnet-5-5`).
     ModelResolved(String),
     /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.

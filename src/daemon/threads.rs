@@ -841,7 +841,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     }
                     *slot.last_cum_usage.lock().unwrap() = (0, 0, 0);
                     let _ = st.db().conn.execute(
-                        "UPDATE threads SET acp_session_id = NULL, updated_at = ?1 WHERE id = ?2",
+                        "UPDATE threads SET acp_session_id = NULL, context_tokens = 0, updated_at = ?1 WHERE id = ?2",
                         params![now(), id],
                     );
                     coordinator::store_thread_message(
@@ -1729,6 +1729,14 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                 Ok(AgentEvent::Usage { total_tokens, cached_tokens, output_tokens, cost_usd, cumulative }) => {
                     record_usage(st, slot, id, total_tokens, cached_tokens, output_tokens, cost_usd, cumulative);
                 }
+                Ok(AgentEvent::Context { used, window }) => {
+                    // keep a known window when a harness (e.g. claude) reports only the size
+                    let _ = st.db().conn.execute(
+                        "UPDATE threads SET context_tokens = ?1, context_window = CASE WHEN ?2 > 0 THEN ?2 ELSE context_window END WHERE id = ?3",
+                        params![used as i64, window.unwrap_or(0) as i64, id],
+                    );
+                    changed(st, id);
+                }
                 Ok(AgentEvent::ModelResolved(live)) => {
                     let cur = st.db().thread(id).ok().and_then(|t| t.model);
                     if !live.is_empty() && cur.as_deref() != Some(live.as_str()) {
@@ -2214,7 +2222,7 @@ mod tests {
             id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None, effort: None,
             status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
             error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
-            finish: None, changes: None, tokens_total: 0, tokens_cached: 0, tokens_out: 0, cost_usd: 0.0, agent_pid: None,
+            finish: None, changes: None, tokens_total: 0, tokens_cached: 0, tokens_out: 0, cost_usd: 0.0, context_tokens: 0, context_window: 0, agent_pid: None,
         };
         let p = super::preamble(&t, "p", &[]);
         assert!(p.contains("no Co-authored-by"));

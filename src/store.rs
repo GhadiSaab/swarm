@@ -71,7 +71,7 @@ pub struct Store {
 }
 
 /// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS threads(
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT,
   number INTEGER NOT NULL DEFAULT 0, kind TEXT, base TEXT, finish TEXT, changes TEXT,
   tokens_total INTEGER NOT NULL DEFAULT 0, tokens_cached INTEGER NOT NULL DEFAULT 0,
-  tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, effort TEXT);
+  tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, effort TEXT,
+  context_tokens INTEGER NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -323,6 +324,17 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE projects ADD COLUMN {col} {ty};"))?;
             }
         }
+        // v13: live context size of a thread's agent session (latest request input + model window)
+        for col in ["context_tokens", "context_window"] {
+            let has: bool = conn.query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"))?;
+            }
+        }
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;")?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
@@ -400,13 +412,19 @@ pub struct Thread {
     /// cumulative estimated cost in USD (when reported by harness)
     #[serde(default)]
     pub cost_usd: f64,
+    /// input tokens of the agent's latest model request: how full its context is now (0 = unknown)
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// the model's context window in tokens, when the harness reports it (0 = unknown)
+    #[serde(default)]
+    pub context_window: u64,
     /// the running agent's pid (filled in by the daemon when listing; not stored)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pid: Option<i32>,
 }
 
 const THREAD_COLS: &str =
-    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached";
+    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window";
 
 fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     let status: String = r.get(5)?;
@@ -433,6 +451,8 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         tokens_cached: r.get::<_, i64>(21).unwrap_or(0).max(0) as u64,
         tokens_out: r.get::<_, i64>(18).unwrap_or(0).max(0) as u64,
         cost_usd: r.get::<_, f64>(19).unwrap_or(0.0).max(0.0),
+        context_tokens: r.get::<_, i64>(22).unwrap_or(0).max(0) as u64,
+        context_window: r.get::<_, i64>(23).unwrap_or(0).max(0) as u64,
         agent_pid: None,
     })
 }
@@ -796,7 +816,7 @@ mod tests {
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12);
+        assert_eq!(v, 13);
         for col in ["author", "remote_id"] {
             let has: bool = s
                 .conn
@@ -804,7 +824,7 @@ mod tests {
                 .unwrap();
             assert!(has, "messages column {col} missing");
         }
-        for col in ["kind", "base", "finish", "changes", "tokens_total", "tokens_cached", "tokens_out", "cost_usd"] {
+        for col in ["kind", "base", "finish", "changes", "tokens_total", "tokens_cached", "tokens_out", "cost_usd", "context_tokens", "context_window"] {
             let has: bool = s
                 .conn
                 .query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| r.get(0))

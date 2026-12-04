@@ -141,6 +141,9 @@ impl Shared {
             }
             SessionUpdate::UsageUpdate(u) => {
                 let cost = u.cost.as_ref().map(|c| c.amount).unwrap_or(0.0);
+                if u.used > 0 {
+                    self.emit(AgentEvent::Context { used: u.used, window: (u.size > 0).then_some(u.size) });
+                }
                 if u.used > 0 || cost > 0.0 {
                     *self.last_usage_update.lock().unwrap() = Some((u.used, cost));
                 }

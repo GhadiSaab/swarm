@@ -755,6 +755,13 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
             }
         }
         "thread/tokenUsage/updated" => {
+            // `last` is the latest model request: its input is the live context size.
+            // (`total` sums every request in the thread, re-sent context included.)
+            let used = params["tokenUsage"]["last"]["inputTokens"].as_u64().unwrap_or(0);
+            if used > 0 {
+                let window = params["tokenUsage"]["modelContextWindow"].as_u64().filter(|w| *w > 0);
+                sh.emit(AgentEvent::Context { used, window });
+            }
             let tot = &params["tokenUsage"]["total"];
             let total = tot["totalTokens"].as_u64().unwrap_or(0);
             let cached = tot["cachedInputTokens"]
@@ -800,14 +807,41 @@ fn item_title(kind: &str, item: &Value) -> String {
         "commandExecution" => item["command"]
             .as_str()
             .map(|c| {
-                let short = c.trim();
-                if short.len() > 72 { format!("{}…", &short[..72]) } else { short.to_string() }
+                let short = strip_shell_wrapper(c);
+                if short.chars().count() > 72 {
+                    format!("{}…", short.chars().take(72).collect::<String>())
+                } else {
+                    short.to_string()
+                }
             })
             .unwrap_or_else(|| "Run command".into()),
         "mcpToolCall" => item["tool"].as_str().unwrap_or("MCP tool").to_string(),
         "fileChange" => "Edit files".into(),
         _ => kind.to_string(),
     }
+}
+
+/// Codex runs every command as `<login shell> -lc '<cmd>'` (e.g. `/run/current-system/sw/bin/zsh -lc 'git status'`).
+/// Strip that wrapper so the title shows the command itself.
+fn strip_shell_wrapper(cmd: &str) -> &str {
+    let c = cmd.trim();
+    let Some((prog, rest)) = c.split_once(char::is_whitespace) else { return c };
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh") {
+        return c;
+    }
+    let rest = rest.trim_start();
+    let Some(inner) = ["-lc", "-c", "-l -c"].iter().find_map(|f| rest.strip_prefix(f).filter(|r| r.starts_with(char::is_whitespace)))
+    else {
+        return c;
+    };
+    let inner = inner.trim();
+    for q in ['\'', '"'] {
+        if let Some(s) = inner.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+            return s.trim();
+        }
+    }
+    inner
 }
 
 fn emit_file_changes(sh: &Shared, item: &Value) {
@@ -831,6 +865,8 @@ fn emit_file_changes(sh: &Shared, item: &Value) {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::item_title;
+    use serde_json::json;
     use crate::config::{HarnessDef, Protocol};
 
     /// Deterministic fake `codex app-server` mid-turn `turn/steer` contract test.
@@ -902,6 +938,20 @@ for line in sys.stdin:
         }
         assert_eq!(text, "steered=True");
         h.shutdown().await;
+    }
+
+    #[test]
+    fn command_titles_drop_the_login_shell_wrapper() {
+        let t = |c: &str| item_title("commandExecution", &json!({ "command": c }));
+        assert_eq!(t("/run/current-system/sw/bin/zsh -lc 'git status --short'"), "git status --short");
+        assert_eq!(t("/bin/bash -lc \"rg -n foo src\""), "rg -n foo src");
+        assert_eq!(t("bash -c ls"), "ls");
+        assert_eq!(t("cargo test"), "cargo test");
+        assert_eq!(t("zshrc-tool -lc x"), "zshrc-tool -lc x");
+        // long titles are cut on a char boundary (a byte slice at 72 used to panic here)
+        let long = format!("/usr/bin/zsh -lc 'echo {}→→→→'", "a".repeat(66));
+        let got = t(&long);
+        assert!(got.ends_with('…') && got.chars().count() == 73, "{got}");
     }
 
     #[test]

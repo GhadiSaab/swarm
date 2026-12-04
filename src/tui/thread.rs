@@ -508,8 +508,9 @@ impl ThreadScreen {
             let msg = fit(n, area.width.saturating_sub(4));
             widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
         } else if let Some(t) = self.thread.as_ref() {
-            if t.tokens_total >= 1_000_000 && t.status != ThreadStatus::Done {
-                let st = if t.tokens_total >= 5_000_000 { theme::fg(theme::PINK) } else { theme::fg(theme::GOLD) };
+            let heavy = if t.status == ThreadStatus::Done { None } else { context_load(t.context_tokens, t.context_window) };
+            if let Some(severe) = heavy {
+                let st = if severe { theme::fg(theme::PINK) } else { theme::fg(theme::GOLD) };
                 let hint = fit("↺ Heavy context — Ctrl+K → Handoff to distill & reset cleanly", area.width.saturating_sub(4));
                 widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(hint.as_str(), st)]);
             }
@@ -600,4 +601,35 @@ fn activity_lines(out: &mut Vec<ChatLine>, body: &str, w: u16) {
         None => body.to_string(),
     };
     widgets::card_lines(out, &text, w, theme::fg(theme::PINK), theme::SURFACE, theme::fg(theme::PINK));
+}
+
+/// Context-pressure tiers for the "Heavy context" hint, from the latest request's input size
+/// (not the thread's cumulative token count, which re-counts the same context on every tool call).
+/// `None` = fine, `Some(false)` = getting heavy, `Some(true)` = nearly full.
+/// Without a reported window, assume a 200k-token model.
+fn context_load(used: u64, window: u64) -> Option<bool> {
+    let window = if window > 0 { window } else { 200_000 };
+    let pct = used.saturating_mul(100) / window;
+    match pct {
+        85.. => Some(true),
+        70.. => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod context_load_tests {
+    use super::context_load;
+
+    #[test]
+    fn tiers_follow_the_live_context_not_totals() {
+        assert_eq!(context_load(0, 0), None);
+        assert_eq!(context_load(30_000, 258_000), None);
+        assert_eq!(context_load(190_000, 258_000), Some(false));
+        assert_eq!(context_load(230_000, 258_000), Some(true));
+        // unknown window falls back to 200k
+        assert_eq!(context_load(100_000, 0), None);
+        assert_eq!(context_load(150_000, 0), Some(false));
+        assert_eq!(context_load(180_000, 0), Some(true));
+    }
 }

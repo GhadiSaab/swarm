@@ -688,6 +688,16 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
             }
         }
         Some("assistant") => {
+            // Per-request usage: everything sent as input this request is the live context.
+            if let Some(u) = v["message"]["usage"].as_object() {
+                let used: u64 = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+                    .iter()
+                    .filter_map(|k| u.get(*k).and_then(Value::as_u64))
+                    .sum();
+                if used > 0 {
+                    sh.emit(AgentEvent::Context { used, window: None });
+                }
+            }
             for block in v["message"]["content"].as_array().into_iter().flatten() {
                 if block["type"].as_str() == Some("tool_use") {
                     let id = block["id"].as_str().unwrap_or("").to_string();
