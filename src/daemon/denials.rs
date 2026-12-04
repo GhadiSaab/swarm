@@ -53,22 +53,56 @@ impl Denials {
     }
 }
 
+fn is_cancel_text(t: &str) -> bool {
+    let l = t.to_lowercase();
+    l.contains("cancelled by user") || l.contains("canceled by user") || l.contains("operation cancelled")
+        || l.contains("operation canceled") || l.contains("aborted by user") || l.contains("request was aborted")
+}
+
 /// True when a turn ended as a cancellation the user never asked for (the harness turned a
 /// policy rejection into "Operation cancelled by user", or reported stop reason `cancelled`).
 pub fn is_false_cancel(stop_reason: Option<&str>, problems: &[String]) -> bool {
     let cancelled_stop = stop_reason.is_some_and(|r| r.eq_ignore_ascii_case("cancelled") || r.eq_ignore_ascii_case("canceled"));
-    let cancel_text = problems.iter().any(|p| {
-        let l = p.to_lowercase();
-        l.contains("cancelled by user") || l.contains("canceled by user") || l.contains("operation cancelled")
-            || l.contains("operation canceled") || l.contains("aborted by user") || l.contains("request was aborted")
-    });
-    cancelled_stop || cancel_text
+    cancelled_stop || problems.iter().any(|p| is_cancel_text(p))
+}
+
+/// The last non-empty line of the agent's text this prompt, when it is a cancellation notice
+/// (copilot ends a normal turn with the reply line "Info: Operation cancelled by user").
+pub fn trailing_cancel_line(text: &str) -> bool {
+    text.lines().rev().find(|l| !l.trim().is_empty()).is_some_and(is_cancel_text)
+}
+
+/// Drop a trailing cancellation notice from a reply (it was not the user's doing).
+pub fn strip_trailing_cancel(text: &mut String) {
+    if !trailing_cancel_line(text) {
+        return;
+    }
+    let mut lines: Vec<&str> = text.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.pop();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    *text = lines.join("\n");
 }
 
 /// Whether to resume this turn: the user did not interrupt, a refusal happened that the agent
-/// hasn't been told about, and the harness reported a cancellation.
-pub fn should_continue(denials: &Denials, user_interrupted: bool, stop_reason: Option<&str>, problems: &[String], used: u32) -> bool {
-    !user_interrupted && used < MAX_CONTINUATIONS && denials.has_unexplained() && is_false_cancel(stop_reason, problems)
+/// hasn't been told about, and the harness reported a cancellation — as a stop reason, an
+/// error, or the reply's last line (`prompt_text`: what the agent wrote this prompt).
+pub fn should_continue(
+    denials: &Denials,
+    user_interrupted: bool,
+    stop_reason: Option<&str>,
+    problems: &[String],
+    prompt_text: &str,
+    used: u32,
+) -> bool {
+    !user_interrupted
+        && used < MAX_CONTINUATIONS
+        && denials.has_unexplained()
+        && (is_false_cancel(stop_reason, problems) || trailing_cancel_line(prompt_text))
 }
 
 #[cfg(test)]
@@ -78,18 +112,32 @@ mod tests {
     #[test]
     fn recognizes_false_cancel_after_denial() {
         let mut d = Denials::default();
-        assert!(!should_continue(&d, false, Some("cancelled"), &[], 0));
+        assert!(!should_continue(&d, false, Some("cancelled"), &[], "", 0));
         d.push("rm -rf x".into(), "Blocked by swarm's permission policy (not by the user): nope".into());
-        assert!(should_continue(&d, false, Some("cancelled"), &[], 0));
-        assert!(should_continue(&d, false, Some("error"), &["Operation cancelled by user".into()], 0));
-        assert!(!should_continue(&d, true, Some("cancelled"), &[], 0), "user interrupts are respected");
-        assert!(!should_continue(&d, false, Some("end_turn"), &[], 0), "normal ends are left alone");
-        assert!(!should_continue(&d, false, Some("cancelled"), &[], MAX_CONTINUATIONS));
+        assert!(should_continue(&d, false, Some("cancelled"), &[], "", 0));
+        assert!(should_continue(&d, false, Some("error"), &["Operation cancelled by user".into()], "", 0));
+        assert!(!should_continue(&d, true, Some("cancelled"), &[], "", 0), "user interrupts are respected");
+        assert!(!should_continue(&d, false, Some("end_turn"), &[], "Done, all good.", 0), "normal ends are left alone");
+        assert!(!should_continue(&d, false, Some("cancelled"), &[], "", MAX_CONTINUATIONS));
         let p = d.continue_prompt();
         assert!(p.contains("NOT the user cancelling"));
         assert!(p.contains("rm -rf x"));
         assert!(!d.has_unexplained(), "explained refusals don't trigger another resume");
-        assert!(!should_continue(&d, false, Some("cancelled"), &[], 1));
+        assert!(!should_continue(&d, false, Some("cancelled"), &[], "", 1));
+    }
+
+    #[test]
+    fn copilot_cancel_as_reply_text_is_recognized() {
+        let mut d = Denials::default();
+        d.push("xargs rustfmt".into(), "Blocked by swarm's permission policy (not by the user): nope".into());
+        let text = "Pushing thread #3's branch and opening its PR.\n\nInfo: Operation cancelled by user\n";
+        assert!(should_continue(&d, false, Some("end_turn"), &[], text, 0));
+        let mut body = text.to_string();
+        strip_trailing_cancel(&mut body);
+        assert_eq!(body, "Pushing thread #3's branch and opening its PR.");
+        let mut fine = "All done.".to_string();
+        strip_trailing_cancel(&mut fine);
+        assert_eq!(fine, "All done.");
     }
 
     #[test]

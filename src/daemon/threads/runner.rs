@@ -1108,6 +1108,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     let mut next_prompt = Some(prompt);
     'prompt: while let Some(prompt) = next_prompt.take() {
     let mut stop_reason: Option<String> = None;
+    let mut prompt_text = String::new();
     let turn = agent.prompt(prompt);
     tokio::pin!(turn);
     let mut turn_result: Option<Result<()>> = None;
@@ -1116,6 +1117,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
             ev = rx.recv() => { if ev.is_ok() { touch_live(st, slot, t.project_id, id); } match ev {
                 Ok(AgentEvent::Text(x)) => {
                     flush_tool(&mut pending_tool);
+                    prompt_text.push_str(&x);
                     all.push_str(&x);
                     final_text.push_str(&x);
                     seg.push(st, &x);
@@ -1266,10 +1268,12 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     let interrupted = slot.interrupted.load(Ordering::SeqCst);
     if !exited
         && !agent.has_exited()
-        && super::super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, continuations)
+        && super::super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, &prompt_text, continuations)
     {
         continuations += 1;
         problems.clear();
+        super::super::denials::strip_trailing_cancel(&mut all);
+        super::super::denials::strip_trailing_cancel(&mut final_text);
         seg.end(st);
         flush_tool(&mut pending_tool);
         coordinator::store_thread_message(

@@ -3,10 +3,25 @@
 # The "server" is the bare repo behind the project's `origin`. Env:
 #   STUB_GH_LOG    file that gets one line per call ("gh <args>")
 #   STUB_GH_FAILS  file holding how many more `pr checks` runs should fail (default 0)
+#   STUB_GH_FORK   bare repo path that stands for the user's fork (`repo fork` / `repo view`)
 set -u
 echo "gh $*" >> "${STUB_GH_LOG:-/dev/null}"
 state="${STUB_GH_LOG:-/tmp/stub-gh}.state"
 case "$1 ${2:-}" in
+  "repo view")
+    # origin's repo, or (with an owner/repo argument) the user's fork: a bare repo on disk
+    case "$*" in
+      *nameWithOwner*) echo "me/demo" ;;
+      *) echo "${STUB_GH_FORK:-/nonexistent}" ;;
+    esac ;;
+  "api user") echo "tester" ;;
+  "repo fork")
+    fork="${STUB_GH_FORK:?STUB_GH_FORK unset}"
+    if [ -d "$fork" ]; then echo "tester/demo already exists" >&2; exit 0; fi
+    git clone -q --bare "$(git remote get-url origin)" "$fork" && echo "✓ Created fork tester/demo" ;;
+  "pr list")
+    [ -f "$state" ] && cat "$state"
+    exit 0 ;;
   "pr view")
     [ -f "$state" ] && { cat "$state"; exit 0; }
     echo "no pull requests found for branch" >&2; exit 1 ;;

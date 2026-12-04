@@ -16,6 +16,8 @@ FAKE_MODE:
                PERM <kind> <title>      ask the client for permission; streams
                                         "perm <title> -> allowed|rejected"; an allowed
                                         `PERM edit Write <file>` writes <file>
+               PERMSTOP <kind> <title>  like PERM, but a rejection streams "Info: Operation
+                                        cancelled by user" and ends the turn normally (copilot)
                PERMABORT <kind> <title> like PERM, but a rejection ends the whole turn with
                                         the error "Operation cancelled by user" (copilot)
                SLEEP <seconds>          stay in the turn that long
@@ -222,6 +224,15 @@ def tools_turn(mid, sid, text):
             note(f"call={tool} {out}")
             if not os.environ.get("FAKE_SCRIPT"):
                 chunk(sid, f"{tool} -> {out}\n")
+        elif l.startswith("PERMSTOP "):
+            # copilot's other style: a rejection ends the turn normally with a cancel notice
+            _, kind, title = l.split(" ", 2)
+            if ask_permission(sid, kind, title) != "allowed":
+                note(f"stopped after rejecting {title}")
+                chunk(sid, "Info: Operation cancelled by user\n")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                return
+            chunk(sid, f"perm {title} -> allowed\n")
         elif l.startswith("PERMABORT "):
             _, kind, title = l.split(" ", 2)
             answer = ask_permission(sid, kind, title)

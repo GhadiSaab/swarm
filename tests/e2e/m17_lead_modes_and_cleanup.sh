@@ -29,6 +29,7 @@ cat > "$script_file" <<'JSON'
   {"when": "START_OWNED", "do": "CALL start_thread {\"title\":\"Owner\",\"harness\":\"fake-dev\",\"task\":\"APPEND owned.txt hello\\nSLEEP 8\\nSAY owner done\"}"},
   {"when": "LEAD_EDITS", "do": "PERM edit Write owned.txt ;; PERM edit Write free.txt ;; PERM execute git status ;; PERM execute git push origin main ;; SAY lead edits checked"},
   {"when": "BLOCKME", "do": "PERMABORT execute git push origin main"},
+  {"when": "STOPME", "do": "SAY pushing now ;; PERMSTOP execute git push --force origin main"},
   {"when": "NOT the user cancelling", "do": "SAY recovered after block"},
   {"when": "PING_DELEGATE", "do": "SAY delegate pong"}
 ]
@@ -93,6 +94,16 @@ grep -q 'aborted after rejecting git push origin main' "$clog" || fail "fake age
 grep -q 'not by the user' "$clog" || fail "continuation prompt did not explain the refusal"
 if ctl messages "$pid" | grep -qi 'ran into a problem\|cancelled by user'; then
   fail "a false user-cancel surfaced in the chat: $(ctl messages "$pid")"
+fi
+
+# ---- 2b. same, when the harness ends normally with "Info: Operation cancelled by user" as text
+n_before="$(ctl messages "$pid" | jq '[.messages[] | select(.body | contains("recovered after block"))] | length')"
+ctl send "$pid" "STOPME" >/dev/null
+wait_cmd 15 '[ "$(ctl messages "$pid" | jq "[.messages[] | select(.body | contains(\"recovered after block\"))] | length")" -gt "$n_before" ]' \
+  || fail "turn was not resumed after a text-only cancel: $(swarm ctl messages "$pid")"
+grep -q 'stopped after rejecting git push --force origin main' "$clog" || fail "fake agent did not stop the turn"
+if ctl messages "$pid" | grep -q 'Operation cancelled by user'; then
+  fail "the false cancel notice stayed in the lead's reply: $(swarm ctl messages "$pid")"
 fi
 
 # ---- 3. Delegate mode: scratch folder, mode chip flips

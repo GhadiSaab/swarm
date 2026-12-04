@@ -1478,13 +1478,17 @@ async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64
     let mut next_prompt = Some(prompt);
     while let Some(prompt) = next_prompt.take() {
         let mut stop_reason: Option<String> = None;
+        let mut prompt_text = String::new();
         let turn = agent.prompt(prompt);
         tokio::pin!(turn);
         let mut turn_result: Option<Result<()>> = None;
         loop {
             tokio::select! {
                 ev = rx.recv() => match ev {
-                    Ok(AgentEvent::Text(t)) => reply.push(st, &t),
+                    Ok(AgentEvent::Text(t)) => {
+                        prompt_text.push_str(&t);
+                        reply.push(st, &t);
+                    }
                     Ok(AgentEvent::ToolCall { title, status }) => {
                         ran_tool = true;
                         reply.mark_tool_break();
@@ -1539,10 +1543,13 @@ async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64
         interrupted = slot.interrupted.swap(false, Ordering::SeqCst);
         if !exited
             && !agent.has_exited()
-            && super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, continuations)
+            && super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, &prompt_text, continuations)
         {
             continuations += 1;
             problems.clear();
+            // copilot's "Info: Operation cancelled by user" line was a policy block, not the user
+            super::denials::strip_trailing_cancel(&mut reply.body);
+            reply.dirty = true;
             reply.mark_tool_break();
             next_prompt = Some(denials.continue_prompt());
         }

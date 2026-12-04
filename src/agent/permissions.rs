@@ -339,6 +339,8 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = cmd.chars().peekable();
+    // an unquoted brace was seen: words must not be able to brace-expand
+    let mut braced = false;
 
     while let Some(c) = chars.next() {
         if in_single {
@@ -403,7 +405,13 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
                 }
                 segments.push(std::mem::take(&mut words));
             }
-            '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
+            '>' | '<' | '`' | '(' | ')' => return None,
+            // braces are literal unless they could expand ({a,b} / {1..3}): checked per word below
+            '{' | '}' => {
+                cur.push(c);
+                in_word = true;
+                braced = true;
+            }
             '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
             c if c.is_whitespace() => {
                 if in_word {
@@ -427,7 +435,40 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     segments.push(words);
+    // `{}` (xargs/find placeholder) is literal; `{a,b}` or `{1..3}` would expand into hidden
+    // arguments (e.g. `find . {-delete,-print}`), and a lone `{`/`}` opens a command group
+    if braced
+        && segments.iter().flatten().any(|w| {
+            (w.contains('{') || w.contains('}'))
+                && (w == "{" || w == "}" || w.contains(',') || w.contains(".."))
+        })
+    {
+        return None;
+    }
     Some(segments)
+}
+
+/// The command `xargs` would run (its arguments after xargs' own options), or `None` when the
+/// options can't be parsed safely. `xargs` is exactly as safe as that command.
+fn xargs_command(args: &[String]) -> Option<&[String]> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            // options with a separate value
+            "-I" | "-n" | "-L" | "-P" | "-d" | "-s" | "-E" | "-a" | "--arg-file" | "--max-args" | "--max-procs"
+            | "--delimiter" | "--max-lines" | "--max-chars" => i += 2,
+            "-0" | "-r" | "-t" | "-x" | "--null" | "--no-run-if-empty" | "--verbose" | "--exit" => i += 1,
+            // interactive prompts read the terminal
+            "-p" | "--interactive" | "-o" | "--open-tty" => return None,
+            s if s.starts_with("--") && s.contains('=') => i += 1,
+            // attached values: -I{} -n1 -P4 -d'\n'
+            s if s.len() > 2 && (s.starts_with("-I") || s.starts_with("-n") || s.starts_with("-L") || s.starts_with("-P") || s.starts_with("-d")) => i += 1,
+            s if s.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    (i < args.len()).then(|| &args[i..])
 }
 
 fn is_safe_readonly_segment(words: &[String]) -> bool {
@@ -458,6 +499,7 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
             let positional = args.iter().filter(|a| !a.starts_with('-')).count();
             positional <= 1
         }
+        "xargs" => xargs_command(args).is_some_and(is_safe_readonly_segment),
         "find" => !args.iter().any(|a| {
             matches!(
                 a.as_str(),
@@ -575,6 +617,9 @@ fn is_check_segment(words: &[String]) -> bool {
     }
     let first = args.first().map(String::as_str);
     match prog.as_str() {
+        "xargs" => xargs_command(args).is_some_and(|c| is_safe_readonly_segment(c) || is_check_segment(c)),
+        "rustfmt" => has("--check"),
+        "gofmt" => args.iter().all(|a| a != "-w") && args.iter().any(|a| a == "-l" || a == "-d"),
         "cargo" => match first {
             Some("build" | "check" | "test" | "clippy" | "doc" | "bench" | "nextest" | "tree" | "metadata") => true,
             Some("fmt") => has("--check"),
@@ -802,6 +847,19 @@ mod tests {
         assert!(!is_safe_check_command("eslint --fix src"));
         assert!(!is_safe_check_command("npm install left-pad"));
         assert!(!is_safe_check_command("cargo test && rm -rf target"));
+        // the exact chain the tvos lead was refused
+        assert!(is_safe_check_command(
+            "git -C /w diff --name-only origin/main..HEAD -- '*.rs' | xargs -I{} rustfmt --check \"/w/{}\""
+        ));
+        assert!(is_safe_readonly_command("git ls-files | xargs -n1 wc -l"));
+        assert!(!is_safe_readonly_command("git ls-files | xargs rm"));
+        assert!(!is_safe_check_command("ls | xargs -I{} sh -c 'rm {}'"));
+        assert!(!is_safe_check_command("ls | xargs -p rm"));
+        assert!(!is_safe_check_command("ls *.rs | xargs rustfmt"));
+        assert!(!is_safe_readonly_command("find . {-delete,-print}"));
+        assert!(!is_safe_readonly_command("cat {1..3}.txt"));
+        assert!(!is_safe_readonly_command("{ ls; rm x; }"));
+        assert!(is_safe_readonly_command("find . -name '*.rs' | xargs -I{} wc -l {}"));
 
         let owner = OwnerCheck(std::sync::Arc::new(|p: &std::path::Path| {
             (p.ends_with("src/auth.rs")).then(|| "active thread #2 \"Auth\"".to_string())

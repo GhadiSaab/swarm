@@ -123,6 +123,15 @@ pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<P
         git(&wt, &["commit", "-q", "-m", title])?;
     }
     if let (false, out) = run(&wt, "git", &["push", "-q", "-u", "origin", branch])? {
+        // no push access to origin (someone else's repo): use your GitHub fork, like `gh pr create` does
+        if !remote.contains("gitlab") && is_push_denied(&out) {
+            return fork_pr(&wt, folder, branch, &base, title, body).map(|r| r.unwrap_or_else(|why| {
+                PrOutcome::NeedsYou(format!(
+                    "you can't push to origin ({}) and opening the PR from your fork failed: {why}",
+                    tail(&out, 2)
+                ))
+            }));
+        }
         return Ok(PrOutcome::NeedsYou(format!("pushing {branch} failed: {}", tail(&out, 5))));
     }
     if remote.contains("gitlab") {
@@ -149,6 +158,66 @@ pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<P
         return Ok(PrOutcome::NeedsYou(format!("opening the pull request failed: {}", tail(&out, 5))));
     }
     Ok(PrOutcome::Opened(out.lines().last().unwrap_or_default().to_string()))
+}
+
+/// git's answer when the remote refuses a push for lack of access.
+fn is_push_denied(out: &str) -> bool {
+    let l = out.to_lowercase();
+    l.contains("permission to") && l.contains("denied")
+        || l.contains("403")
+        || l.contains("permission denied")
+        || l.contains("not allowed to push")
+        || l.contains("write access to repository not granted")
+}
+
+/// Open the PR from the user's fork of origin: fork it if needed (`gh repo fork`), push the
+/// branch to the fork, and open (or find) the PR on origin with `--head <login>:<branch>`.
+/// `Ok(Err(why))` = couldn't (plain words).
+fn fork_pr(wt: &Path, folder: &Path, branch: &str, base: &str, title: &str, body: &str) -> Result<Result<PrOutcome, String>> {
+    let first = |o: String| o.lines().last().unwrap_or_default().trim().to_string();
+    let (ok, upstream) = run(folder, "gh", &["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])?;
+    if !ok || upstream.trim().is_empty() {
+        return Ok(Err(format!("couldn't read the GitHub repo of origin: {}", tail(&upstream, 2))));
+    }
+    let upstream = first(upstream);
+    let (ok, login) = run(folder, "gh", &["api", "user", "-q", ".login"])?;
+    if !ok || login.trim().is_empty() {
+        return Ok(Err(format!("gh isn't logged in: {}", tail(&login, 2))));
+    }
+    let login = first(login);
+    let name = upstream.rsplit('/').next().unwrap_or_default().to_string();
+    let fork = format!("{login}/{name}");
+    // creates the fork when it doesn't exist yet; fine when it does
+    let (ok, out) = run(folder, "gh", &["repo", "fork", &upstream, "--clone=false", "--remote=false"])?;
+    if !ok && !out.to_lowercase().contains("already exists") {
+        return Ok(Err(format!("forking {upstream} failed: {}", tail(&out, 3))));
+    }
+    // reach the fork the way origin is reached (ssh keys vs https credentials)
+    let origin = git(folder, &["remote", "get-url", "origin"]).unwrap_or_default();
+    let ssh = origin.starts_with("git@") || origin.starts_with("ssh://");
+    let field = if ssh { ".sshUrl" } else { ".url" };
+    let (ok, url) = run(folder, "gh", &["repo", "view", &fork, "--json", "sshUrl,url", "-q", field])?;
+    if !ok || url.trim().is_empty() {
+        return Ok(Err(format!("couldn't find your fork {fork}: {}", tail(&url, 2))));
+    }
+    let url = first(url);
+    let refspec = format!("{branch}:{branch}");
+    if let (false, out) = run(wt, "git", &["push", "-q", &url, &refspec])? {
+        return Ok(Err(format!("pushing to your fork {fork} failed: {}", tail(&out, 3))));
+    }
+    let head = format!("{login}:{branch}");
+    if let (true, existing) = run(folder, "gh", &["pr", "list", "--repo", &upstream, "--head", branch, "--author", "@me", "--json", "url", "-q", ".[0].url"])? {
+        let existing = first(existing);
+        if existing.starts_with("http") {
+            return Ok(Ok(PrOutcome::Updated(existing)));
+        }
+    }
+    let (ok, out) =
+        run(folder, "gh", &["pr", "create", "--repo", &upstream, "--head", &head, "--base", base, "--title", title, "--body", body])?;
+    if !ok {
+        return Ok(Err(format!("opening the pull request on {upstream} failed: {}", tail(&out, 3))));
+    }
+    Ok(Ok(PrOutcome::Opened(first(out))))
 }
 
 /// Has the thread's branch (or its PR) been merged upstream? `Ok(None)` = merged;

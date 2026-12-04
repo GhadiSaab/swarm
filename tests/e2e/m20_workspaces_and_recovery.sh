@@ -121,6 +121,23 @@ transcript 2 | grep -q 'Resuming after the swarm restart' || fail "no resume not
 ctl messages "$pid" | grep -q 'swarm restarted — resumed #2' || fail "chat lacks the resume note"
 swarm ctl stop "$pid" 2 >/dev/null
 
+# ---- 5b. no push access to origin (someone else's repo): the PR is opened from your fork
+export STUB_GH_FORK="$E2E_TMP/fork.git"
+swarm ctl daemon-restart >/dev/null || fail "daemon restart (fork env) failed"
+type_text 'CALL start_thread {"title":"Fork change","harness":"fake-dev","task":"APPEND fork.txt hi"}'
+press Enter
+wait_cmd 20 '[ "$(status_of 3 status)" = done ]' || fail "thread #3 did not finish: $(ctl threads "$pid")"
+mkdir -p "$bare/hooks"
+printf '#!/bin/sh\necho "ERROR: Permission to me/demo.git denied to tester." >&2\nexit 1\n' > "$bare/hooks/pre-receive"
+chmod +x "$bare/hooks/pre-receive"
+note="$(swarm ctl pr "$pid" 3)" || fail "ctl pr (fork) failed"
+echo "$note" | grep -q 'opened its pull request' || fail "fork PR not opened: $note"
+branch3="$(status_of 3 branch)"
+git --git-dir="$STUB_GH_FORK" rev-parse --verify --quiet "refs/heads/$branch3" >/dev/null || fail "branch not pushed to the fork"
+git --git-dir="$bare" rev-parse --verify --quiet "refs/heads/$branch3" >/dev/null && fail "branch reached origin despite no access"
+grep -q "pr create --repo me/demo --head tester:$branch3" "$STUB_GH_LOG" || fail "PR not opened from the fork head: $(tail -3 "$STUB_GH_LOG")"
+rm -f "$bare/hooks/pre-receive"
+
 # ---- 6. too large to copy → zero-copy read-only thread instead of an error
 big="$E2E_TMP/big"; mkdir -p "$big"
 for i in $(seq 1 1500); do printf '%01024d' 0 > "$big/f$i.txt"; done
