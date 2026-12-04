@@ -62,6 +62,23 @@ impl State {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Run a blocking SQLite closure on Tokio's blocking thread pool so async workers
+    /// never stall during heavy queries or writes.
+    #[allow(dead_code)]
+    pub async fn db_blocking<F, R>(self: &Arc<Self>, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut store::Store) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut db = st.db();
+            f(&mut db)
+        })
+        .await
+        .map_err(|e| anyhow!("db blocking task failed: {e}"))?
+    }
+
     pub fn mark_quota_hit(&self, id: &str, reason: &str) {
         self.quota_cooldowns
             .lock()
@@ -1243,7 +1260,7 @@ pub fn run() -> Result<()> {
         let lock = lock; // keep the flock until shutdown
         let listener = tokio::net::UnixListener::bind(&sock).context("binding socket")?;
         std::fs::write(paths::pid_file(), std::process::id().to_string())?;
-        let (bus, _) = broadcast::channel(1024);
+        let (bus, _) = broadcast::channel(4096);
         let st = Arc::new(State {
             config: RwLock::new(config),
             bus,
