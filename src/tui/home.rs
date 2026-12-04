@@ -1,8 +1,8 @@
 //! Home: starfield, "What are you working on?", the prompt, your projects.
 use super::theme;
 use super::widgets::{
-    self, fit, fit_left, key_hints, put, put_centered, tilde, width, EffortMenu, EffortMenuAction, ModelHit,
-    ModelMenu, ModelMenuAction, Spans, Starfield,
+    self, fit, fit_left, key_hints, match_exact_slash, put, put_centered, tilde, width, EffortMenu, EffortMenuAction,
+    ModelHit, ModelMenu, ModelMenuAction, SlashCommand, SlashKey, SlashMenu, Spans, Starfield,
 };
 use crate::ipc::{HarnessChoice, HomeInfo, ProjectSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -18,9 +18,24 @@ pub enum Focus {
     List,
 }
 
+const HOME_SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { name: "join", arg_hint: None, desc: "Join a teammate's shared project", takes_arg: false },
+    SlashCommand { name: "setup", arg_hint: None, desc: "Run setup wizard", takes_arg: false },
+    SlashCommand { name: "coordinator", arg_hint: None, desc: "Switch default coordinator harness", takes_arg: false },
+    SlashCommand { name: "model", arg_hint: None, desc: "Switch default coordinator model", takes_arg: false },
+    SlashCommand { name: "effort", arg_hint: None, desc: "Switch default coordinator effort", takes_arg: false },
+    SlashCommand { name: "mods", arg_hint: None, desc: "Configure global Token Saver mods", takes_arg: false },
+    SlashCommand { name: "accounts", arg_hint: None, desc: "Manage multi-account profiles", takes_arg: false },
+    SlashCommand { name: "remotes", arg_hint: None, desc: "Manage remote SSH / homelab harnesses", takes_arg: false },
+    SlashCommand { name: "clean", arg_hint: None, desc: "Clean up idle / orphan worktrees", takes_arg: false },
+    SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
+    SlashCommand { name: "quit", arg_hint: None, desc: "Quit swarm", takes_arg: false },
+];
+
 pub enum Action {
     None,
     Quit,
+    Slash(&'static str),
     Create {
         text: String,
         coordinator: Option<String>,
@@ -40,6 +55,7 @@ enum Hit {
     ModelPick(Option<String>),
     ModelCustom,
     EffortPick(Option<String>),
+    SlashPick(usize),
 }
 
 pub struct Home {
@@ -67,6 +83,7 @@ pub struct Home {
     coord_selected: usize,
     model_menu: ModelMenu,
     effort_menu: EffortMenu,
+    slash: SlashMenu,
     // hit-testing, filled by `draw`
     rows: Vec<(Rect, i64)>,
     hits: Vec<(Rect, Hit)>,
@@ -95,6 +112,7 @@ impl Home {
             coord_selected: 0,
             model_menu: ModelMenu::default(),
             effort_menu: EffortMenu::default(),
+            slash: SlashMenu::default(),
             rows: Vec::new(),
             hits: Vec::new(),
             prompt: Rect::default(),
@@ -113,6 +131,25 @@ impl Home {
             self.coordinator = info.default_coordinator;
             self.model = None;
             self.effort = None;
+        }
+    }
+
+    pub fn open_coord_picker(&mut self) {
+        self.model_menu.close();
+        self.effort_menu.close();
+        if !self.coordinators.is_empty() {
+            self.coord_selected = self.coordinators.iter().position(|c| c.id == self.coordinator).unwrap_or(0);
+            self.coord_menu = true;
+        }
+    }
+
+    pub fn open_model_picker(&mut self) {
+        self.coord_menu = false;
+        self.effort_menu.close();
+        if !self.coordinators.is_empty() {
+            let models = self.current_models();
+            let cur = self.model.clone();
+            self.model_menu.open(cur.as_deref(), &models);
         }
     }
 
@@ -163,6 +200,7 @@ impl Home {
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.slash.reset();
     }
 
     /// The create went through: remove the submitted text, keep what was typed since.
@@ -244,6 +282,23 @@ impl Home {
             }
             return Action::None;
         }
+        if self.focus == Focus::Prompt {
+            let cur_text: String = self.input.iter().collect();
+            match self.slash.on_key(k, &cur_text, HOME_SLASH_COMMANDS) {
+                SlashKey::Consumed => return Action::None,
+                SlashKey::Complete(s) => {
+                    self.input = s.chars().collect();
+                    self.cursor = self.input.len();
+                    self.slash.on_input_changed(&s);
+                    return Action::None;
+                }
+                SlashKey::Run(cmd) => {
+                    self.clear_input();
+                    return Action::Slash(cmd);
+                }
+                SlashKey::Pass => {}
+            }
+        }
         match (k.code, self.focus) {
             (KeyCode::Char('c'), _) if ctrl => return Action::Quit,
             (KeyCode::Tab, _) if !self.coordinators.is_empty() => {
@@ -252,6 +307,10 @@ impl Home {
             }
             (KeyCode::Enter, Focus::Prompt) => {
                 let text: String = self.input.iter().collect();
+                if let Some(cmd) = match_exact_slash(&text, HOME_SLASH_COMMANDS) {
+                    self.clear_input();
+                    return Action::Slash(cmd);
+                }
                 if !text.trim().is_empty() && !self.busy {
                     self.submitted = self.input.clone();
                     return Action::Create {
@@ -309,13 +368,19 @@ impl Home {
                 self.focus = Focus::Prompt;
                 self.input.insert(self.cursor, c);
                 self.cursor += 1;
+                let t: String = self.input.iter().collect();
+                self.slash.on_input_changed(&t);
             }
             (KeyCode::Backspace, Focus::Prompt) if self.cursor > 0 => {
                 self.cursor -= 1;
                 self.input.remove(self.cursor);
+                let t: String = self.input.iter().collect();
+                self.slash.on_input_changed(&t);
             }
             (KeyCode::Delete, Focus::Prompt) if self.cursor < self.input.len() => {
                 self.input.remove(self.cursor);
+                let t: String = self.input.iter().collect();
+                self.slash.on_input_changed(&t);
             }
             (KeyCode::Left, Focus::Prompt) => self.cursor = self.cursor.saturating_sub(1),
             (KeyCode::Right, Focus::Prompt) => self.cursor = (self.cursor + 1).min(self.input.len()),
@@ -393,6 +458,13 @@ impl Home {
                     }
                     Some(Hit::EffortPicker) => {
                         self.open_effort_picker();
+                        return Action::None;
+                    }
+                    Some(Hit::SlashPick(ci)) => {
+                        if let Some(c) = HOME_SLASH_COMMANDS.get(ci) {
+                            self.clear_input();
+                            return Action::Slash(c.name);
+                        }
                         return Action::None;
                     }
                     None => {}
@@ -686,6 +758,11 @@ impl Home {
         }
         if self.help {
             draw_help(buf, area);
+        } else if focused {
+            let txt: String = self.input.iter().collect();
+            for (r, ci) in self.slash.draw(buf, area, boxr, &txt, HOME_SLASH_COMMANDS) {
+                self.hits.push((r, Hit::SlashPick(ci)));
+            }
         }
     }
 

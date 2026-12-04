@@ -4,8 +4,8 @@
 //! edits, tool lines, a spinner on the running tool).
 use super::theme;
 use super::widgets::{
-    self, fit, key_hints, put, width, Btn, ChatLine, ChatLog, EffortMenu, EffortMenuAction, ModelHit, ModelMenu,
-    ModelMenuAction, Spans, TextInput,
+    self, fit, key_hints, match_exact_slash, put, width, Btn, ChatLine, ChatLog, EffortMenu, EffortMenuAction,
+    ModelHit, ModelMenu, ModelMenuAction, SlashCommand, SlashKey, SlashMenu, Spans, TextInput,
 };
 use crate::ipc::{Event, MessageView, ThreadView};
 use crate::store::{Role, Thread, ThreadStatus};
@@ -17,10 +17,20 @@ use ratatui::Frame;
 /// Comfortable maximum prose reading measure inside the thread view.
 const MAX_MEASURE: u16 = 98;
 
+const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { name: "model", arg_hint: None, desc: "Switch this thread's model", takes_arg: false },
+    SlashCommand { name: "effort", arg_hint: None, desc: "Switch this thread's reasoning effort", takes_arg: false },
+    SlashCommand { name: "handoff", arg_hint: None, desc: "Distill context & reset to a fresh session", takes_arg: false },
+    SlashCommand { name: "copy", arg_hint: None, desc: "Copy last reply to clipboard", takes_arg: false },
+    SlashCommand { name: "back", arg_hint: None, desc: "Return to project view", takes_arg: false },
+    SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
+];
+
 pub enum Action {
     None,
     Back,
     Send(String),
+    Slash(&'static str),
     /// allow (true) or deny the waiting permission request
     Answer(bool),
     /// change the model used by this thread (`None` = harness default)
@@ -38,6 +48,7 @@ enum Hit {
     ModelPick(Option<String>),
     ModelCustom,
     EffortPick(Option<String>),
+    SlashPick(usize),
 }
 
 pub struct ThreadScreen {
@@ -56,6 +67,7 @@ pub struct ThreadScreen {
     messages: Vec<MessageView>,
     activity: Option<String>,
     input: TextInput,
+    slash: SlashMenu,
     log: ChatLog,
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
@@ -80,6 +92,7 @@ impl ThreadScreen {
             messages: Vec::new(),
             activity: None,
             input: TextInput::multiline(),
+            slash: SlashMenu::default(),
             log: ChatLog::default(),
             notice: None,
             hits: Vec::new(),
@@ -172,6 +185,8 @@ impl ThreadScreen {
             return;
         }
         self.input.insert_str(s);
+        let t = self.input.text();
+        self.slash.on_input_changed(&t);
     }
 
     pub fn open_model_picker(&mut self) {
@@ -204,19 +219,43 @@ impl ThreadScreen {
             }
             return Action::None;
         }
+        match self.slash.on_key(k, &self.input.text(), THREAD_SLASH_COMMANDS) {
+            SlashKey::Consumed => return Action::None,
+            SlashKey::Complete(s) => {
+                self.input.clear();
+                self.input.insert_str(&s);
+                self.slash.on_input_changed(&s);
+                return Action::None;
+            }
+            SlashKey::Run(cmd) => {
+                self.input.clear();
+                self.slash.reset();
+                return Action::Slash(cmd);
+            }
+            SlashKey::Pass => {}
+        }
         let newline_key = (k.code == KeyCode::Enter && k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
             || (k.code == KeyCode::Char('j') && k.modifiers.contains(KeyModifiers::CONTROL));
         if newline_key {
             self.input.on_key(k);
+            let t = self.input.text();
+            self.slash.on_input_changed(&t);
             return Action::None;
         }
         match k.code {
-            KeyCode::Esc if !self.input.is_empty() => self.input.clear(),
+            KeyCode::Esc if !self.input.is_empty() => {
+                self.input.clear();
+                self.slash.reset();
+            }
             KeyCode::Esc => return Action::Back,
             KeyCode::Enter => {
                 let text = self.input.text();
                 if !text.trim().is_empty() {
                     self.input.clear();
+                    self.slash.reset();
+                    if let Some(cmd) = match_exact_slash(&text, THREAD_SLASH_COMMANDS) {
+                        return Action::Slash(cmd);
+                    }
                     self.log.follow();
                     return Action::Send(text.trim().to_string());
                 }
@@ -227,6 +266,8 @@ impl ThreadScreen {
             KeyCode::Down if !self.input.has_newline() => self.log.wheel(false),
             _ => {
                 self.input.on_key(k);
+                let t = self.input.text();
+                self.slash.on_input_changed(&t);
             }
         }
         Action::None
@@ -254,6 +295,13 @@ impl ThreadScreen {
                     Some(Hit::Answer(allow)) => return Action::Answer(allow),
                     Some(Hit::Harness) => self.open_model_picker(),
                     Some(Hit::EffortPicker) => self.open_effort_picker(),
+                    Some(Hit::SlashPick(ci)) => {
+                        if let Some(c) = THREAD_SLASH_COMMANDS.get(ci) {
+                            self.input.clear();
+                            self.slash.reset();
+                            return Action::Slash(c.name);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -513,6 +561,12 @@ impl ThreadScreen {
             );
             for (r, e) in ehits {
                 self.hits.push((r, Hit::EffortPick(e)));
+            }
+        }
+        if !self.model_menu.open && !self.effort_menu.open {
+            let txt = self.input.text();
+            for (r, ci) in self.slash.draw(buf, area, boxr, &txt, THREAD_SLASH_COMMANDS) {
+                self.hits.push((r, Hit::SlashPick(ci)));
             }
         }
     }

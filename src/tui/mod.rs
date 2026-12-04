@@ -1476,12 +1476,17 @@ impl App {
                     p.toggle_tab();
                 }
             }
-            A::SwitchCoordinator => {
-                if let Some(p) = self.project.as_mut() {
-                    p.open_coordinator_picker();
+            A::SwitchCoordinator => match self.screen() {
+                Screen::Home => self.home.open_coord_picker(),
+                Screen::Project(_) => {
+                    if let Some(p) = self.project.as_mut() {
+                        p.open_coordinator_picker();
+                    }
                 }
-            }
+                Screen::Thread(_) | Screen::Setup | Screen::PeerThread(_) => {}
+            },
             A::SwitchModel => match self.screen() {
+                Screen::Home => self.home.open_model_picker(),
                 Screen::Project(_) => {
                     if let Some(p) = self.project.as_mut() {
                         p.open_model_picker();
@@ -1492,7 +1497,7 @@ impl App {
                         t.open_model_picker();
                     }
                 }
-                Screen::Home | Screen::Setup | Screen::PeerThread(_) => {}
+                Screen::Setup | Screen::PeerThread(_) => {}
             },
             A::SwitchEffort => match self.screen() {
                 Screen::Home => self.home.open_effort_picker(),
@@ -1843,6 +1848,7 @@ impl App {
             project::Action::Send(text) => {
                 self.project_call(id, Request::SendToCoordinator { project: id, text }, ProjectUpdate::None)
             }
+            project::Action::Slash(cmd) => self.run_slash_command(cmd),
             project::Action::SetCoordinator(h) => self.project_call(
                 id,
                 Request::SetCoordinator { project: id, harness: h.clone(), model: None },
@@ -1889,6 +1895,7 @@ impl App {
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
+            thread::Action::Slash(cmd) => self.run_slash_command(cmd),
             thread::Action::SetModel(model) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
@@ -1910,11 +1917,41 @@ impl App {
         match a {
             home::Action::None => {}
             home::Action::Quit => self.quit = true,
+            home::Action::Slash(cmd) => self.run_slash_command(cmd),
             home::Action::Create { text, coordinator, model, effort } => self.create(text, coordinator, model, effort),
             // ignore opens while a create is in flight: it opens its own project
             home::Action::Open(id) if !self.home.busy => self.open(id),
             home::Action::Open(_) => {}
             home::Action::RequestDelete(id) => self.prompt_delete_project(id),
+        }
+    }
+
+    fn run_slash_command(&mut self, cmd: &str) {
+        use palette::PaletteAction as A;
+        match cmd {
+            "new" => self.run_palette_action(A::NewThread),
+            "share" => self.run_palette_action(A::ShareProject),
+            "join" => self.run_palette_action(A::JoinProject),
+            "coordinator" => self.run_palette_action(A::SwitchCoordinator),
+            "model" => self.run_palette_action(A::SwitchModel),
+            "effort" => self.run_palette_action(A::SwitchEffort),
+            "mods" => self.run_palette_action(A::ManageMods),
+            "accounts" => self.run_palette_action(A::ManageAccounts),
+            "remotes" => self.run_palette_action(A::ManageRemotes),
+            "sidebar" => self.run_palette_action(A::ToggleSidebar),
+            "setup" => self.run_palette_action(A::OpenSetup),
+            "handoff" => self.run_palette_action(A::HandoffThread),
+            "copy" => self.run_palette_action(A::CopyLastReply),
+            "clean" => self.run_palette_action(A::CleanWorktrees),
+            "back" => self.run_palette_action(A::BackToProject),
+            "quit" => self.run_palette_action(A::Quit),
+            "delete" => {
+                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                    self.run_palette_action(A::DeleteProject(pid));
+                }
+            }
+            "help" => self.open_palette(),
+            _ => {}
         }
     }
 

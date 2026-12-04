@@ -3,8 +3,8 @@
 //! and the prompt box. Everything clickable is in `hits`, rebuilt every frame.
 use super::theme;
 use super::widgets::{
-    self, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ChatLog, EffortMenu, EffortMenuAction, ModelHit,
-    ModelMenu, ModelMenuAction, Spans, TextInput,
+    self, fit, key_hints, match_exact_slash, put, tilde, width, wrap, Btn, ChatLine, ChatLog, EffortMenu,
+    EffortMenuAction, ModelHit, ModelMenu, ModelMenuAction, SlashCommand, SlashKey, SlashMenu, Spans, TextInput,
 };
 use std::collections::HashMap;
 use crate::ipc::{Event, HarnessChoice, MessageView, ProjectSummary, ProjectView};
@@ -31,10 +31,33 @@ const CARDS_MIN_WIDTH: u16 = 100;
 /// Comfortable maximum prose reading measure inside the chat canvas.
 const MAX_MEASURE: u16 = 92;
 
+const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "say",
+        arg_hint: Some("<message>"),
+        desc: "Chat with teammates without waking coordinator",
+        takes_arg: true,
+    },
+    SlashCommand { name: "new", arg_hint: None, desc: "Start a new worker thread", takes_arg: false },
+    SlashCommand { name: "share", arg_hint: None, desc: "Share this project (E2EE invite link)", takes_arg: false },
+    SlashCommand { name: "join", arg_hint: None, desc: "Join a teammate's shared project", takes_arg: false },
+    SlashCommand { name: "coordinator", arg_hint: None, desc: "Switch coordinator harness", takes_arg: false },
+    SlashCommand { name: "model", arg_hint: None, desc: "Switch coordinator model", takes_arg: false },
+    SlashCommand { name: "effort", arg_hint: None, desc: "Switch coordinator reasoning effort", takes_arg: false },
+    SlashCommand { name: "mods", arg_hint: None, desc: "Configure Token Saver mods (RTK, Serena, …)", takes_arg: false },
+    SlashCommand { name: "accounts", arg_hint: None, desc: "Manage multi-account profiles", takes_arg: false },
+    SlashCommand { name: "remotes", arg_hint: None, desc: "Manage remote SSH / homelab harnesses", takes_arg: false },
+    SlashCommand { name: "sidebar", arg_hint: None, desc: "Toggle threads sidebar", takes_arg: false },
+    SlashCommand { name: "setup", arg_hint: None, desc: "Re-run setup wizard", takes_arg: false },
+    SlashCommand { name: "delete", arg_hint: None, desc: "Delete this project from swarm", takes_arg: false },
+    SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
+];
+
 pub enum Action {
     None,
     Back,
     Send(String),
+    Slash(&'static str),
     SetCoordinator(String),
     SetCoordinatorModel(Option<String>),
     SetCoordinatorEffort(Option<String>),
@@ -70,6 +93,7 @@ enum Hit {
     ToggleSidebar,
     Tab(SidebarTab),
     Mention(usize),
+    SlashPick(usize),
     Card(usize),
     PeerThread(i64),
     SharePill,
@@ -124,6 +148,8 @@ pub struct ProjectScreen {
     /// `@thread` mention autocomplete selection & dismissed `@` position
     mention_selected: usize,
     mention_dismissed: Option<usize>,
+    /// inline `/` slash-command autocomplete popover
+    slash: SlashMenu,
     /// one-line problem report (pink), cleared on the next key
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
@@ -158,6 +184,7 @@ impl ProjectScreen {
             tab: None,
             mention_selected: 0,
             mention_dismissed: None,
+            slash: SlashMenu::default(),
             notice: None,
             hits: Vec::new(),
         }
@@ -584,6 +611,21 @@ impl ProjectScreen {
                 return Action::None;
             }
         }
+        match self.slash.on_key(k, &self.input.text(), PROJECT_SLASH_COMMANDS) {
+            SlashKey::Consumed => return Action::None,
+            SlashKey::Complete(s) => {
+                self.input.clear();
+                self.input.insert_str(&s);
+                self.slash.on_input_changed(&s);
+                return Action::None;
+            }
+            SlashKey::Run(cmd) => {
+                self.input.clear();
+                self.slash.reset();
+                return Action::Slash(cmd);
+            }
+            SlashKey::Pass => {}
+        }
         if let Some((at, matches)) = self.mention_matches() {
             let n = matches.len();
             let plain_enter = k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -626,6 +668,7 @@ impl ProjectScreen {
             KeyCode::Esc if !self.input.is_empty() => {
                 self.input.clear();
                 self.sync_mention_state();
+                self.slash.reset();
             }
             KeyCode::Esc => return Action::Back,
             KeyCode::Enter => {
@@ -633,6 +676,10 @@ impl ProjectScreen {
                 if !text.trim().is_empty() {
                     self.input.clear();
                     self.sync_mention_state();
+                    self.slash.reset();
+                    if let Some(cmd) = match_exact_slash(&text, PROJECT_SLASH_COMMANDS) {
+                        return Action::Slash(cmd);
+                    }
                     self.log.follow();
                     return Action::Send(text.trim().to_string());
                 }
@@ -651,6 +698,8 @@ impl ProjectScreen {
             _ => {
                 self.input.on_key(k);
                 self.sync_mention_state();
+                let t = self.input.text();
+                self.slash.on_input_changed(&t);
             }
         }
         Action::None
@@ -722,6 +771,19 @@ impl ProjectScreen {
                     Some(Hit::Mention(ti)) => {
                         if let Some((at, _)) = self.input.active_mention() {
                             self.accept_mention(at, ti);
+                        }
+                    }
+                    Some(Hit::SlashPick(ci)) => {
+                        if let Some(c) = PROJECT_SLASH_COMMANDS.get(ci) {
+                            self.input.clear();
+                            self.slash.reset();
+                            if c.takes_arg {
+                                let s = format!("/{} ", c.name);
+                                self.input.insert_str(&s);
+                                self.slash.on_input_changed(&s);
+                            } else {
+                                return Action::Slash(c.name);
+                            }
                         }
                     }
                     Some(Hit::Card(i)) => return self.open_card(i),
@@ -1102,6 +1164,11 @@ impl ProjectScreen {
         }
         if let Some((_, matches)) = self.mention_matches() {
             self.draw_mentions(buf, boxr, &matches, tick);
+        } else if self.form.is_none() && !self.dropdown && !self.model_menu.open && !self.effort_menu.open {
+            let txt = self.input.text();
+            for (r, ci) in self.slash.draw(buf, area, boxr, &txt, PROJECT_SLASH_COMMANDS) {
+                self.hits.push((r, Hit::SlashPick(ci)));
+            }
         }
         if self.form.is_some() {
             self.draw_form(buf, area);

@@ -606,13 +606,18 @@ fn write_rtk_shims(dir: &Path, rtk_bin: &Path) -> bool {
         let p = dir.join(name);
         let needs_write = std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str());
         if needs_write {
-            if std::fs::write(&p, &body).is_err() {
+            let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, &body).is_err() {
                 return false;
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+            }
+            if std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return false;
             }
         }
     }
