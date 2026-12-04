@@ -10,8 +10,9 @@
 //! - Checks `result.is_error == true` (not only `subtype != "success"`) for quota/error detection
 
 use super::{
-    build_spawn_command, is_auth_text, is_safe_readonly_command, is_swarm_tool_name, line_delta, prepare_mcp,
-    tail_suffix, wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_safe_readonly_command,
+    is_swarm_tool_name, line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent,
+    AgentOptions, McpServerSpec, PermReply, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,11 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::ChildStdin;
 use tokio::sync::{broadcast, oneshot, watch};
-
-type PermReply = Box<dyn FnOnce(bool) + Send>;
 
 struct Shared {
     events: broadcast::Sender<AgentEvent>,
@@ -50,11 +49,10 @@ struct Shared {
 
 impl Shared {
     fn touch(&self) {
-        self.last_activity.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        touch_activity(self.started, &self.last_activity);
     }
     fn idle_for(&self) -> Duration {
-        let last = Duration::from_millis(self.last_activity.load(Ordering::Relaxed));
-        self.started.elapsed().saturating_sub(last)
+        idle_since(self.started, &self.last_activity)
     }
     fn emit(&self, ev: AgentEvent) {
         let _ = self.events.send(ev);
@@ -392,7 +390,7 @@ impl ClaudeDriver {
         let _guard = TurnGuard(&self.shared);
         self.shared.touch();
 
-        if let Err(e) = write_json(
+        if let Err(e) = write_ndjson(
             &self.stdin,
             &json!({ "type": "user", "message": { "role": "user", "content": text } }),
         )
@@ -457,7 +455,7 @@ impl ClaudeDriver {
         if !self.shared.in_turn.load(Ordering::SeqCst) || self.has_exited() {
             bail!("no active turn to steer");
         }
-        write_json(
+        write_ndjson(
             &self.stdin,
             &json!({ "type": "user", "message": { "role": "user", "content": text } }),
         )
@@ -471,7 +469,7 @@ impl ClaudeDriver {
         let rid = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let stdin = self.stdin.clone();
         tokio::spawn(async move {
-            let _ = write_json(
+            let _ = write_ndjson(
                 &stdin,
                 &json!({
                     "type": "control_request",
@@ -508,7 +506,7 @@ impl ClaudeDriver {
         let rid = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.ctrl_pending.lock().unwrap().insert(rid.clone(), tx);
-        write_json(
+        write_ndjson(
             &self.stdin,
             &json!({ "type": "control_request", "request_id": rid, "request": req }),
         )
@@ -531,40 +529,14 @@ impl ClaudeDriver {
     }
 
     fn fatal(&self, e: anyhow::Error) -> anyhow::Error {
-        let msg = format!("{e:#}");
-        if !self.shared.shutting_down.swap(true, Ordering::Relaxed) {
-            self.shared.emit_exited(Some(msg.clone()));
-            unsafe { libc::killpg(self.pid, libc::SIGTERM) };
-        }
-        anyhow!(msg)
+        fatal_teardown(self.pid, &self.shared.shutting_down, &self.shared.exit_emitted, &self.shared.events, e)
     }
 }
 
 impl Drop for ClaudeDriver {
     fn drop(&mut self) {
-        if *self.exited.borrow() {
-            return;
-        }
-        self.shared.shutting_down.store(true, Ordering::Relaxed);
-        let pid = self.pid;
-        unsafe { libc::killpg(pid, libc::SIGTERM) };
-        let ex = self.exited.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            if !*ex.borrow() {
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-            }
-        });
+        drop_process_group(self.pid, &self.shared.shutting_down, &self.exited);
     }
-}
-
-async fn write_json(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, v: &Value) -> Result<()> {
-    let mut s = serde_json::to_string(v)?;
-    s.push('\n');
-    let mut w = stdin.lock().await;
-    w.write_all(s.as_bytes()).await?;
-    w.flush().await?;
-    Ok(())
 }
 
 /// Read-only built-in Claude tools safe for coordinators.
@@ -603,7 +575,7 @@ fn handle_control_request(
     if sub != "can_use_tool" {
         let stdin2 = stdin.clone();
         tokio::spawn(async move {
-            let _ = write_json(
+            let _ = write_ndjson(
                 &stdin2,
                 &json!({
                     "type": "control_response",
@@ -632,7 +604,7 @@ fn handle_control_request(
             json!({ "behavior": "deny", "message": "Permission denied by swarm", "toolUseID": tool_use_id })
         };
         tokio::spawn(async move {
-            let _ = write_json(
+            let _ = write_ndjson(
                 &stdin2,
                 &json!({
                     "type": "control_response",

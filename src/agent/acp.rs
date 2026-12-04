@@ -9,8 +9,9 @@
 //! - agy, opencode and anything else: `session/set_config_option` with id `model`
 
 use super::{
-    build_spawn_command, coordinator_allows, is_auth_text, line_delta, prepare_mcp, readonly_allows, tail_suffix,
-    wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, coordinator_allows, drop_process_group, idle_since, is_auth_text, line_delta, prepare_mcp,
+    readonly_allows, tail_suffix, touch_activity, wait_exit, AgentEvent, AgentOptions, McpServerSpec, PermReply,
+    Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use agent_client_protocol::schema::ProtocolVersion;
@@ -59,8 +60,6 @@ fn kind_of(def: &HarnessDef) -> Kind {
     by(bin).or_else(|| by(&def.id)).unwrap_or(Kind::Other)
 }
 
-type PermReply = Box<dyn FnOnce(bool) + Send>;
-
 struct Shared {
     events: broadcast::Sender<AgentEvent>,
     started: Instant,
@@ -81,11 +80,10 @@ struct Shared {
 
 impl Shared {
     fn touch(&self) {
-        self.last_activity.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        touch_activity(self.started, &self.last_activity);
     }
     fn idle_for(&self) -> Duration {
-        let last = Duration::from_millis(self.last_activity.load(Ordering::Relaxed));
-        self.started.elapsed().saturating_sub(last)
+        idle_since(self.started, &self.last_activity)
     }
     fn emit(&self, ev: AgentEvent) {
         let _ = self.events.send(ev);
@@ -880,19 +878,7 @@ impl AcpDriver {
 
 impl Drop for AcpDriver {
     fn drop(&mut self) {
-        if *self.exited.borrow() {
-            return;
-        }
-        self.shared.shutting_down.store(true, Ordering::Relaxed);
-        let pid = self.pid;
-        unsafe { libc::killpg(pid, libc::SIGTERM) };
-        let ex = self.exited.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            if !*ex.borrow() {
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-            }
-        });
+        drop_process_group(self.pid, &self.shared.shutting_down, &self.exited);
     }
 }
 

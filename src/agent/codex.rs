@@ -10,8 +10,9 @@
 //!   (`{"decision":"accept"|"decline"}`)
 
 use super::{
-    build_spawn_command, is_auth_text, is_safe_readonly_command, is_swarm_tool_name, prepare_mcp, tail_suffix,
-    wait_exit, AgentEvent, AgentOptions, McpServerSpec, Permissions, SessionId,
+    build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_safe_readonly_command,
+    is_swarm_tool_name, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent, AgentOptions,
+    McpServerSpec, PermReply, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,11 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::ChildStdin;
 use tokio::sync::{broadcast, oneshot, watch};
-
-type PermReply = Box<dyn FnOnce(bool) + Send>;
 
 struct Shared {
     events: broadcast::Sender<AgentEvent>,
@@ -50,11 +49,10 @@ struct Shared {
 
 impl Shared {
     fn touch(&self) {
-        self.last_activity.store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        touch_activity(self.started, &self.last_activity);
     }
     fn idle_for(&self) -> Duration {
-        let last = Duration::from_millis(self.last_activity.load(Ordering::Relaxed));
-        self.started.elapsed().saturating_sub(last)
+        idle_since(self.started, &self.last_activity)
     }
     fn emit(&self, ev: AgentEvent) {
         let _ = self.events.send(ev);
@@ -483,7 +481,7 @@ impl CodexDriver {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let stdin = self.stdin.clone();
         tokio::spawn(async move {
-            let _ = write_json(
+            let _ = write_ndjson(
                 &stdin,
                 &json!({ "id": id, "method": "turn/interrupt", "params": { "threadId": tid, "turnId": turn_id } }),
             )
@@ -521,7 +519,7 @@ impl CodexDriver {
         } else {
             json!({ "id": id, "method": method, "params": params })
         };
-        write_json(&self.stdin, &msg).await?;
+        write_ndjson(&self.stdin, &msg).await?;
         let mut exited = self.exited.clone();
         tokio::select! {
             r = tokio::time::timeout(timeout, rx) => match r {
@@ -546,44 +544,18 @@ impl CodexDriver {
         } else {
             json!({ "method": method, "params": params })
         };
-        write_json(&self.stdin, &msg).await
+        write_ndjson(&self.stdin, &msg).await
     }
 
     fn fatal(&self, e: anyhow::Error) -> anyhow::Error {
-        let msg = format!("{e:#}");
-        if !self.shared.shutting_down.swap(true, Ordering::Relaxed) {
-            self.shared.emit_exited(Some(msg.clone()));
-            unsafe { libc::killpg(self.pid, libc::SIGTERM) };
-        }
-        anyhow!(msg)
+        fatal_teardown(self.pid, &self.shared.shutting_down, &self.shared.exit_emitted, &self.shared.events, e)
     }
 }
 
 impl Drop for CodexDriver {
     fn drop(&mut self) {
-        if *self.exited.borrow() {
-            return;
-        }
-        self.shared.shutting_down.store(true, Ordering::Relaxed);
-        let pid = self.pid;
-        unsafe { libc::killpg(pid, libc::SIGTERM) };
-        let ex = self.exited.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
-            if !*ex.borrow() {
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-            }
-        });
+        drop_process_group(self.pid, &self.shared.shutting_down, &self.exited);
     }
-}
-
-async fn write_json(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, v: &Value) -> Result<()> {
-    let mut s = serde_json::to_string(v)?;
-    s.push('\n');
-    let mut w = stdin.lock().await;
-    w.write_all(s.as_bytes()).await?;
-    w.flush().await?;
-    Ok(())
 }
 
 fn sandbox_and_approval_for(opts: &AgentOptions) -> (&'static str, &'static str) {
@@ -652,7 +624,7 @@ fn handle_server_request(
             json!({ "decision": if allow { "accept" } else { "decline" } })
         };
         tokio::spawn(async move {
-            let _ = write_json(&stdin2, &json!({ "id": req_id, "result": result })).await;
+            let _ = write_ndjson(&stdin2, &json!({ "id": req_id, "result": result })).await;
         });
     };
 
