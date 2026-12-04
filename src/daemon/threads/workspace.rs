@@ -1,16 +1,15 @@
 //! Thread worktree lifecycle: creation, diffing, Apply/merge, auto-finish policies, and pruning.
 use super::super::finish;
 use super::{changed, coordinator, enqueue, now, set_status, worktree, Slot, State};
-use crate::store::{Role, Thread, ThreadStatus};
+use crate::store::{Role, Thread, ThreadStatus, WorkspaceFinish};
 use anyhow::{anyhow, bail, Result};
-use rusqlite::params;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub(super) async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: crate::config::FinishPolicy) {
     use crate::config::FinishPolicy as P;
     let Ok(t) = st.db().thread(id) else { return };
-    let Some(wd) = workdir_of(&t) else { return };
+    let Ok(Some(wd)) = workdir_of(&t) else { return };
     let Ok(folder) = st.db().project(t.project_id).map(|p| p.folder) else { return };
     let (waiting, prefix, what) = match &policy {
         P::LocalCheck { command } => ("checking", "The check failed, fix it:", format!("The check `{command}`")),
@@ -19,11 +18,12 @@ pub(super) async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: c
     };
     set_finish(st, id, Some(waiting));
     set_status(st, id, ThreadStatus::Working, None);
+    let Some(writable) = wd.clone().writable() else { return };
     let body = t.changes.as_deref().map(changes_text).unwrap_or_default();
     let (p2, wd2, folder2, title) = (policy.clone(), wd.clone(), folder.clone(), t.title.clone());
     let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<finish::FinishOutcome> {
         match &p2 {
-            P::LocalCheck { command } => Ok(match finish::check(command, &wd2)? {
+            P::LocalCheck { command } => Ok(match finish::check(command, &writable)? {
                 None => finish::FinishOutcome::Merged { url: None },
                 Some(log) => finish::FinishOutcome::Failed { log },
             }),
@@ -38,10 +38,11 @@ pub(super) async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: c
             slot.fixes.store(0, Ordering::SeqCst);
             if url.is_some() {
                 // merged on the server: the local folder was updated by merge_request
-                if let Some(sha) = worktree::applied_base(&wd, &folder) {
-                    let _ = st.db().conn.execute("UPDATE threads SET base = ?1 WHERE id = ?2", params![sha, id]);
+                let base = worktree::applied_base(&wd, &folder);
+                if let Err(error) = st.db().finish_workspace(id, WorkspaceFinish::Merged, base.as_deref()) {
+                    set_status(st, id, ThreadStatus::NeedsYou, Some(&format!("recording merged workspace: {error:#}")));
+                    return;
                 }
-                let _ = st.db().conn.execute("UPDATE threads SET finish = 'merged', changes = NULL WHERE id = ?1", params![id]);
                 let freed = if st.cfg().worktrees.prune_after_apply {
                     prune_worktree_for(st, id, false).await.unwrap_or(0)
                 } else {
@@ -54,7 +55,13 @@ pub(super) async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: c
                 } else {
                     String::new()
                 };
-                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("✔ Merged \"{}\": {url}{extra}", t.title));
+                coordinator::post(
+                    st,
+                    t.project_id,
+                    Some(id),
+                    Role::System,
+                    &format!("✔ Merged \"{}\": {url}{extra}", t.title),
+                );
             } else if let Err(e) = land(st, id, true).await {
                 set_finish(st, id, None);
                 set_status(st, id, ThreadStatus::NeedsYou, Some(&format!("{e:#}")));
@@ -68,7 +75,13 @@ pub(super) async fn auto_finish(st: &Arc<State>, slot: &Slot, id: i64, policy: c
                 let reason = format!("{what} still fails after {attempts} fixes.");
                 set_finish(st, id, None);
                 set_status(st, id, ThreadStatus::NeedsYou, Some(&reason));
-                coordinator::post(st, t.project_id, Some(id), Role::System, &format!("● {} needs you: {reason}", t.title));
+                coordinator::post(
+                    st,
+                    t.project_id,
+                    Some(id),
+                    Role::System,
+                    &format!("● {} needs you: {reason}", t.title),
+                );
             } else {
                 set_finish(st, id, Some("fixing"));
                 enqueue(st, id, format!("{prefix}\n{}", finish::tail(&log, 200)), Role::System);
@@ -101,21 +114,22 @@ pub(super) fn changes_text(changes: &str) -> String {
         .join("\n")
 }
 
-pub(super) fn workdir_of(t: &Thread) -> Option<worktree::Workdir> {
-    Some(worktree::Workdir {
-        path: std::path::PathBuf::from(t.workdir.as_ref()?),
-        branch: t.branch.clone(),
-        kind: worktree::Kind::parse(t.kind.as_deref()),
-        base: t.base.clone(),
-        note: None,
-    })
+pub(super) fn workdir_of(t: &Thread) -> Result<Option<worktree::Workdir>> {
+    worktree::Workdir::from_thread(t)
 }
 
 /// Store which files the thread has changed (shown with the Apply button).
-pub(super) fn record_changes(st: &State, id: i64) {
+pub(super) async fn record_changes(st: &State, id: i64) {
     let Ok(t) = st.db().thread(id) else { return };
-    let Some(wd) = workdir_of(&t).filter(|w| w.kind != worktree::Kind::Direct) else { return };
-    match worktree::diff(&wd) {
+    let Ok(Some(wd)) = workdir_of(&t) else { return };
+    if wd.kind() == worktree::Kind::Direct {
+        return;
+    }
+    let diff = tokio::task::spawn_blocking(move || worktree::diff(&wd))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+    match diff {
         Ok(files) => {
             let changes = (!files.is_empty()).then(|| files.iter().map(|f| f.to_line()).collect::<Vec<_>>().join("\n"));
             // new changes after an Apply need their own Apply
@@ -123,10 +137,7 @@ pub(super) fn record_changes(st: &State, id: i64) {
                 (Some(_), Some("applied" | "merged")) => None,
                 (_, f) => f.map(str::to_string),
             };
-            let r = st.db().conn.execute(
-                "UPDATE threads SET changes = ?1, finish = ?2 WHERE id = ?3",
-                params![changes, finish, id],
-            );
+            let r = st.db().record_workspace_changes(&t, changes.as_deref(), finish.as_deref());
             if let Err(e) = r {
                 eprintln!("swarm: saving thread {id} changes: {e:#}");
             }
@@ -137,7 +148,7 @@ pub(super) fn record_changes(st: &State, id: i64) {
 }
 
 pub(super) fn set_finish(st: &State, id: i64, finish: Option<&str>) {
-    let r = st.db().conn.execute("UPDATE threads SET finish = ?1 WHERE id = ?2", params![finish, id]);
+    let r = st.db().set_thread_finish(id, finish);
     if let Err(e) = r {
         eprintln!("swarm: updating thread {id}: {e:#}");
     }
@@ -155,22 +166,23 @@ pub(super) fn file_list(files: &[std::path::PathBuf]) -> String {
 
 /// Ensure an editing thread has an existing worktree on disk (lazily re-creates a fresh one
 /// from current `HEAD` if it was pruned after an earlier Apply/GC).
-pub(super) fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
+pub(super) async fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
     let t = st.db().thread(id)?;
-    if worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct {
+    if worktree::Kind::parse(t.kind.as_deref())? == worktree::Kind::Direct {
         return Ok(t);
     }
-    if t.workdir.as_deref().is_some_and(|w| std::path::Path::new(w).exists()) {
+    if workdir_of(&t)?.is_some_and(|workspace| workspace.path().is_dir()) {
         return Ok(t);
     }
     let p = st.db().project(t.project_id)?;
     let wt_cfg = st.cfg().worktrees.clone();
-    let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, wt_cfg.max_copy_mb)?;
-    worktree::share_heavy_dirs(&wd, &p.folder, &wt_cfg.share_dirs);
-    st.db().conn.execute(
-        "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4, acp_session_id = NULL, updated_at = ?5 WHERE id = ?6",
-        params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, now(), id],
-    )?;
+    let wd = tokio::task::spawn_blocking(move || -> Result<_> {
+        let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, wt_cfg.max_copy_mb)?;
+        worktree::share_heavy_dirs(&wd, &p.folder, &wt_cfg.share_dirs);
+        Ok(wd)
+    })
+    .await??;
+    st.db().assign_workspace(id, &wd, now())?;
     coordinator::store_thread_message(
         st,
         t.project_id,
@@ -184,7 +196,7 @@ pub(super) fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
 
 /// Unified diff of thread `t` for coordinator code review (`diff_thread`), capped at 24k chars.
 pub async fn diff_text(t: &Thread, project_folder: &std::path::Path) -> Result<String> {
-    let Some(wd) = workdir_of(t) else {
+    let Some(wd) = workdir_of(t)? else {
         return Ok("(worktree was cleaned up after apply)".to_string());
     };
     let folder = project_folder.to_path_buf();
@@ -197,7 +209,7 @@ pub async fn diff_text(t: &Thread, project_folder: &std::path::Path) -> Result<S
 /// `workdir`/`branch`/`acp_session_id` in SQLite while keeping full chat/report history intact.
 pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) -> Result<u64> {
     let t = st.db().thread(id)?;
-    let Some(wd) = workdir_of(&t).filter(|w| w.kind != worktree::Kind::Direct) else {
+    let Some(wd) = workdir_of(&t)?.and_then(worktree::Workdir::writable) else {
         return Ok(0);
     };
     let folder = st.db().project(t.project_id)?.folder;
@@ -211,10 +223,7 @@ pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) 
     let freed = tokio::task::spawn_blocking(move || worktree::remove(&wd, &folder, force_branch))
         .await
         .map_err(|e| anyhow!("{e}"))??;
-    st.db().conn.execute(
-        "UPDATE threads SET workdir = NULL, branch = NULL, acp_session_id = NULL WHERE id = ?1",
-        params![id],
-    )?;
+    st.db().clear_workspace(id)?;
     changed(st, id);
     Ok(freed)
 }
@@ -223,8 +232,8 @@ pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) 
 /// keeps its worktree so review fixes can follow; `cleanup_merged` removes it once merged.
 pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already cleaned up)", t.number))?;
-    if wd.kind != worktree::Kind::Git {
+    let wd = workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree (already cleaned up)", t.number))?;
+    if wd.kind() != worktree::Kind::Git {
         bail!("\"{}\" has no git branch of its own, so it can't open a pull request — use Apply", t.title);
     }
     if t.status == ThreadStatus::Working {
@@ -247,11 +256,8 @@ pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
         finish::PrOutcome::Updated(u) => (u, "updated"),
         finish::PrOutcome::NeedsYou(why) => bail!("{why}"),
     };
-    st.db().conn.execute(
-        "UPDATE threads SET pr_url = CASE WHEN ?1 = '' THEN pr_url ELSE ?1 END, updated_at = ?2 WHERE id = ?3",
-        params![url, now(), id],
-    )?;
-    record_changes(st, id);
+    st.db().record_pr(id, &url, now())?;
+    record_changes(st, id).await;
     changed(st, id);
     let shown = if url.is_empty() { String::new() } else { format!(": {url}") };
     let msg = format!("⇡ Pushed thread #{} \"{}\" and {verb} its pull request{shown}", t.number, t.title);
@@ -262,8 +268,8 @@ pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
 /// After the PR was merged upstream: remove thread `id`'s worktree and branch (its transcript stays).
 pub async fn cleanup_merged(st: &Arc<State>, id: i64) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree left to clean up", t.number))?;
-    if wd.kind != worktree::Kind::Git {
+    let wd = workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree left to clean up", t.number))?;
+    if wd.kind() != worktree::Kind::Git {
         bail!("\"{}\" has no branch of its own", t.title);
     }
     if t.status == ThreadStatus::Working {
@@ -279,16 +285,8 @@ pub async fn cleanup_merged(st: &Arc<State>, id: i64) -> Result<String> {
     }
     // the merge is upstream: bring it into the local folder when that can't disturb the user's work
     let f2 = folder.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(base) = worktree::current_branch(&f2) {
-            let clean = std::process::Command::new("git").arg("-C").arg(&f2).args(["status", "--porcelain"]).output();
-            if clean.is_ok_and(|o| o.stdout.is_empty()) {
-                let _ = std::process::Command::new("git").arg("-C").arg(&f2).args(["pull", "-q", "--ff-only", "origin", &base]).output();
-            }
-        }
-    })
-    .await;
-    st.db().conn.execute("UPDATE threads SET finish = 'merged', changes = NULL WHERE id = ?1", params![id])?;
+    tokio::task::spawn_blocking(move || worktree::fast_forward_if_clean(&f2)).await??;
+    st.db().finish_workspace(id, WorkspaceFinish::Merged, None)?;
     let freed = prune_worktree_for(st, id, true).await.unwrap_or(0);
     set_status(st, id, ThreadStatus::Done, None);
     let msg = format!(
@@ -305,8 +303,9 @@ pub async fn cleanup_merged(st: &Arc<State>, id: i64) -> Result<String> {
 /// Returns what happened, in plain words.
 pub async fn apply(st: &Arc<State>, id: i64) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
-    if wd.kind == worktree::Kind::Direct {
+    let wd =
+        workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
+    if wd.kind() == worktree::Kind::Direct {
         bail!("\"{}\" works in the project folder itself: there is nothing to apply", t.title);
     }
     if t.status == ThreadStatus::Working && t.finish.as_deref() != Some("resolving") {
@@ -319,20 +318,20 @@ pub async fn apply(st: &Arc<State>, id: i64) -> Result<String> {
 async fn land(st: &Arc<State>, id: i64, auto: bool) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
     let folder = st.db().project(t.project_id)?.folder;
-    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
-    let (wd2, folder2, title2) = (wd.clone(), folder.clone(), t.title.clone());
-    let outcome = tokio::task::spawn_blocking(move || worktree::apply(&wd2, &folder2, &title2))
+    let wd =
+        workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
+    let writable = wd.clone().writable().ok_or_else(|| anyhow!("a read-only thread has no changes to apply"))?;
+    let (folder2, title2) = (folder.clone(), t.title.clone());
+    let outcome = tokio::task::spawn_blocking(move || worktree::apply(&writable, &folder2, &title2))
         .await
         .map_err(|e| anyhow!("{e}"))??;
     let say = |body: &str| coordinator::post(st, t.project_id, Some(id), Role::System, body);
     match outcome {
         worktree::ApplyOutcome::Applied { files } => {
             // later changes are measured from what was just applied
-            if let Some(sha) = worktree::applied_base(&wd, &folder) {
-                st.db().conn.execute("UPDATE threads SET base = ?1 WHERE id = ?2", params![sha, id])?;
-            }
-            let finish = if auto { "merged" } else { "applied" };
-            st.db().conn.execute("UPDATE threads SET finish = ?1, changes = NULL WHERE id = ?2", params![finish, id])?;
+            let base = worktree::applied_base(&wd, &folder);
+            let finish = if auto { WorkspaceFinish::Merged } else { WorkspaceFinish::Applied };
+            st.db().finish_workspace(id, finish, base.as_deref())?;
             let freed = if st.cfg().worktrees.prune_after_apply {
                 prune_worktree_for(st, id, false).await.unwrap_or(0)
             } else {

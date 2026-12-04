@@ -92,9 +92,9 @@ fn radar_request_diff(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, pt: &Pee
         return;
     }
     let mine = st.db().threads(cfg.project_id).unwrap_or_default();
-    let overlaps = mine.iter().any(|t| {
-        crate::share::changed_file_paths(t.changes.as_deref()).iter().any(|f| peer_files.contains(f))
-    });
+    let overlaps = mine
+        .iter()
+        .any(|t| crate::share::changed_file_paths(t.changes.as_deref()).iter().any(|f| peer_files.contains(f)));
     if !overlaps {
         return;
     }
@@ -187,8 +187,9 @@ pub async fn start_share(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| share_cfg.relay.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-        let raw = ep_opt
-            .ok_or_else(|| anyhow!("relay mode needs a relay address (e.g. `wss://swarm.example.com` or `my-vps.ts.net:7433`)"))?;
+        let raw = ep_opt.ok_or_else(|| {
+            anyhow!("relay mode needs a relay address (e.g. `wss://swarm.example.com` or `my-vps.ts.net:7433`)")
+        })?;
         let ep = normalize_relay_endpoint(raw);
         (ep, None)
     };
@@ -298,10 +299,7 @@ pub async fn join_share(
 
 /// Rotate the 256-bit room key (immediately disconnecting existing teammates and invalidating old invites).
 pub async fn revoke_share(st: &Arc<State>, project_id: i64) -> Result<ShareStatus> {
-    let mut cfg = st
-        .db()
-        .project_share(project_id)?
-        .ok_or_else(|| anyhow!("project {project_id} is not shared"))?;
+    let mut cfg = st.db().project_share(project_id)?.ok_or_else(|| anyhow!("project {project_id} is not shared"))?;
     if cfg.mode == "joined" {
         bail!("only the project host can revoke an invite (stop sharing to leave the room)");
     }
@@ -324,10 +322,7 @@ pub async fn revoke_share(st: &Arc<State>, project_id: i64) -> Result<ShareStatu
 
 /// Toggle live tool-activity streaming (`share_activity`) on an active shared project.
 pub fn set_share_activity(st: &State, project_id: i64, share_activity: bool) -> Result<ShareStatus> {
-    let mut cfg = st
-        .db()
-        .project_share(project_id)?
-        .ok_or_else(|| anyhow!("project {project_id} is not shared"))?;
+    let mut cfg = st.db().project_share(project_id)?.ok_or_else(|| anyhow!("project {project_id} is not shared"))?;
     cfg.share_activity = share_activity;
     st.db().save_project_share(&cfg)?;
     if let Some(rt) = st.shares.get(project_id) {
@@ -402,9 +397,7 @@ pub fn status(st: &State, project_id: i64) -> ShareStatus {
 
 /// Local user handle for `project_id`, if shared.
 pub fn local_handle(st: &State, project_id: i64) -> Option<String> {
-    st.shares
-        .get(project_id)
-        .map(|rt| rt.cfg.lock().unwrap_or_else(|e| e.into_inner()).handle.clone())
+    st.shares.get(project_id).map(|rt| rt.cfg.lock().unwrap_or_else(|e| e.into_inner()).handle.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -432,10 +425,7 @@ pub fn on_local_thread(st: &State, t: &Thread) {
     let cfg = rt.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let folder = st.db().project(t.project_id).ok().map(|p| p.folder);
     let last_report = threads::last_report(st, t.id).map(|r| scrub_secrets(&r, folder.as_deref()));
-    let activity = st
-        .threads
-        .activity(t.id)
-        .map(|a| scrub_secrets(&a, folder.as_deref()));
+    let activity = st.threads.activity(t.id).map(|a| scrub_secrets(&a, folder.as_deref()));
     let ev = ShareEvent::ThreadState {
         owner_id: cfg.peer_id,
         owner_handle: cfg.handle,
@@ -601,7 +591,8 @@ async fn sync_client_loop(
             }
             Err(_) => {
                 rt.connected.store(false, Ordering::Relaxed);
-                *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("connect {connect_addr}: timed out"));
+                *rt.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("connect {connect_addr}: timed out"));
                 publish_bus(&st, Event::ShareChanged { project: project_id, status: status(&st, project_id) });
             }
         }
@@ -764,22 +755,11 @@ async fn run_connected(
     Ok(())
 }
 
-fn send_encrypted(
-    wire: &WireClient,
-    rt: &RoomRuntime,
-    cfg: &ProjectShare,
-    ev: &ShareEvent,
-) -> Result<()> {
+fn send_encrypted(wire: &WireClient, rt: &RoomRuntime, cfg: &ProjectShare, ev: &ShareEvent) -> Result<()> {
     let (nonce, ct) = encrypt_event(&cfg.room_key, &cfg.room_id, ev)?;
     let n = rt.seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}:{}:{}", cfg.peer_id, now(), n);
-    wire.send_msg(&WireMsg::Pub {
-        room: cfg.room_id.clone(),
-        id,
-        from: cfg.peer_id.clone(),
-        nonce,
-        ct,
-    })
+    wire.send_msg(&WireMsg::Pub { room: cfg.room_id.clone(), id, from: cfg.peer_id.clone(), nonce, ct })
 }
 
 /// A teammate (re)connected and asked what it missed: re-send our own chat messages newer than
@@ -840,9 +820,8 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
             }
             if let (Some(mine), Some(theirs)) = (local_git_root, git_root.as_deref()) {
                 if mine != theirs {
-                    *rt.git_warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                        "Repo mismatch: @{handle} is on a different git history than your local folder."
-                    ));
+                    *rt.git_warning.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("Repo mismatch: @{handle} is on a different git history than your local folder."));
                 }
             }
             rt.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -862,7 +841,10 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
             let handle_now = rt.peers.lock().unwrap_or_else(|e| e.into_inner()).get(&peer_id).map(|p| p.handle.clone());
             if let Some(h) = handle_now {
                 let _ = st.db().merge_peer_identity(cfg.project_id, &h, &peer_id);
-                rt.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| id == &peer_id || p.handle != h || p.is_self);
+                rt.peers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|id, p| id == &peer_id || p.handle != h || p.is_self);
             }
             let updated = st.db().set_peer_owner_online(cfg.project_id, &peer_id, true);
             if let Ok(updated) = updated {
@@ -887,7 +869,9 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
                 let folder = st.db().project(cfg.project_id).ok().map(|p| p.folder);
                 let wd = threads::workdir_of_thread(&t);
                 let diff = match (wd, folder.as_deref()) {
-                    (Some(wd), Some(f)) => super::worktree::unified_diff(&wd, f, 60_000).unwrap_or_else(|e| format!("(diff unavailable: {e:#})")),
+                    (Ok(Some(wd)), Some(f)) => super::worktree::unified_diff(&wd, f, 60_000)
+                        .unwrap_or_else(|e| format!("(diff unavailable: {e:#})")),
+                    (Err(error), _) => format!("(diff unavailable: {error:#})"),
                     _ => "(no worktree: its changes were applied or cleaned up)".to_string(),
                 };
                 let _ = rt.outbound.send(ShareEvent::DiffReply {
@@ -903,7 +887,12 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
             if to_id != cfg.peer_id {
                 return;
             }
-            let pt = st.db().peer_threads(cfg.project_id).unwrap_or_default().into_iter().find(|p| p.owner_id == owner_id && p.number == number);
+            let pt = st
+                .db()
+                .peer_threads(cfg.project_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| p.owner_id == owner_id && p.number == number);
             if let Some(pt) = pt {
                 let _ = st.db().save_peer_thread_diff(pt.id, &diff, updated_at.max(pt.updated_at));
                 publish_bus(st, Event::PeerThread(pt));

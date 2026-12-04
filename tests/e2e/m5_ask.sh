@@ -92,7 +92,8 @@ click_text ' Allow ' || fail "Allow not clickable"
 wait_cmd 10 '[ -e "$wt/X.txt" ]' || fail "X.txt not written after Allow"
 wait_cmd 10 '[ "$(status_of 2)" = done ]' || fail "not Done after Allow"
 wait_for 'perm Write X.txt -> allowed' 5 || fail "agent did not get 'allowed'"
-press Escape
+wait_for 'back to the project' 5 || fail "allowed thread did not leave its working state"
+press Escape; wait_for '← Projects' 5 || fail "Esc did not return to the project"
 
 # 3. Deny refuses
 type_text 'CALL start_thread {"title":"Make Y","harness":"fake-dev","task":"PERM edit Write Y.txt"}'; press Enter
@@ -107,5 +108,7 @@ wt2="$(ctl threads "$pid" | jq -r '.threads[2].workdir')"
 [ -e "$wt2/Y.txt" ] && fail "Y.txt written despite Deny"
 wait_for 'perm Write Y.txt -> rejected' 5 || fail "agent did not get 'rejected'"
 
-press Escape; press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
+wait_for 'back to the project' 5 || fail "finished thread did not leave its working state"
+press Escape; wait_for '← Projects' 5 || fail "Esc did not return to the project"
+press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
 echo "PASS m5_ask"

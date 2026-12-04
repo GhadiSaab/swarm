@@ -3,7 +3,7 @@
 //! RTK + Serena LSP + Context Mode + Context7 + Swarm Output Filter, auto-installing any missing
 //! prerequisite automatically). Individual mods remain visible and optionally toggleable below.
 use super::theme;
-use super::widgets::{fit, put, width};
+use super::widgets::{fit, key_hints, put, width, KeyHints};
 use crate::ipc::ModsState;
 use crate::mods::{ModInfo, ModStatus};
 use ratatui::buffer::Buffer;
@@ -114,11 +114,7 @@ impl ModsModal {
     fn activate_normal(&mut self) -> ModsAction {
         self.busy = Some("Switching to Normal mode…".into());
         self.notice = None;
-        let mods = if self.scope_project.is_some() && self.project_override {
-            None
-        } else {
-            Some(Vec::new())
-        };
+        let mods = if self.scope_project.is_some() && self.project_override { None } else { Some(Vec::new()) };
         ModsAction::Save { project: self.scope_project, mods }
     }
 
@@ -245,19 +241,11 @@ impl ModsModal {
         self.hits.clear();
         let w = area.width.saturating_sub(6).clamp(52, 86);
         let h = area.height.saturating_sub(4).clamp(18, 27);
-        let r = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
+        let r = Rect::new(area.x + area.width.saturating_sub(w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
         self.rect = r;
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::BORDER))
-            .render(r, buf);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::BORDER)).render(r, buf);
 
         let ix = r.x + 2;
         let right = r.right().saturating_sub(2);
@@ -273,13 +261,7 @@ impl ModsModal {
         } else {
             ("Custom", theme::bold(theme::GOLD))
         };
-        put(
-            buf,
-            ix,
-            r.y + 1,
-            right,
-            &vec![("Mode  ", theme::bold(theme::FG)), (mode_label.0, mode_label.1)],
-        );
+        put(buf, ix, r.y + 1, right, &vec![("Mode  ", theme::bold(theme::FG)), (mode_label.0, mode_label.1)]);
         let close_lbl = " ✕ ";
         let cx = right.saturating_sub(width(close_lbl));
         put(buf, cx, r.y + 1, right, &vec![(close_lbl, theme::mute())]);
@@ -348,7 +330,10 @@ impl ModsModal {
                 ix,
                 y,
                 right,
-                &vec![("Lean = rtk + output-filter (0 MCP schema cost); +Code MCPs adds Serena/Context7.", theme::faint())],
+                &vec![(
+                    "Lean = rtk + output-filter (0 MCP schema cost); +Code MCPs adds Serena/Context7.",
+                    theme::faint(),
+                )],
             );
         }
 
@@ -410,12 +395,11 @@ impl ModsModal {
             put(buf, ix, foot_y.saturating_sub(1), right, &vec![(n.as_str(), st)]);
         }
 
-        let hint = if self.context_project.is_some() {
-            "n Normal · t Token Saver · c +Code MCPs · space toggle · tab scope · esc close"
+        let hints: KeyHints<'_> = if self.context_project.is_some() {
+            (&[("space", "toggle"), ("tab", "scope"), ("esc", "close")]).into()
         } else {
-            "n Normal · t Token Saver · c +Code MCPs · space toggle · esc close"
+            (&[("space", "toggle"), ("esc", "close")]).into()
         };
-        let hint = fit(hint, inner_w);
-        put(buf, ix, foot_y, right, &vec![(hint.as_str(), theme::faint())]);
+        key_hints(buf, r, foot_y, hints);
     }
 }

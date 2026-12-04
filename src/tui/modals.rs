@@ -1,7 +1,7 @@
 //! TUI modal and overlay handlers (Share, Setup, Accounts, Remotes, Mods, Delete confirmation).
 use super::{
-    accounts_modal, clipboard, mods_modal, peer_thread, remotes_modal, setup, share_modal, theme,
-    widgets, App, ConfirmDelete, Msg, Screen,
+    accounts_modal, clipboard, mods_modal, peer_thread, remotes_modal, setup, share_modal, theme, widgets, App,
+    ConfirmDelete, Msg, Screen,
 };
 use crate::ipc::{self, Request, Response};
 use ratatui::crossterm::event::{
@@ -41,13 +41,8 @@ impl App {
             A::Start { project, mode, endpoint, handle, share_activity } => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = match ipc::call(&Request::ShareProject {
-                        project,
-                        mode,
-                        endpoint,
-                        handle,
-                        share_activity,
-                    }) {
+                    let r = match ipc::call(&Request::ShareProject { project, mode, endpoint, handle, share_activity })
+                    {
                         Ok(Response::Share(st)) => Ok(st),
                         Ok(_) => Err("unexpected reply from the daemon".to_string()),
                         Err(e) => Err(format!("{e:#}")),
@@ -110,12 +105,7 @@ impl App {
                 let tx = self.tx.clone();
                 let folder = self.cwd.clone();
                 std::thread::spawn(move || {
-                    let r = match ipc::call(&Request::JoinProject {
-                        invite,
-                        handle,
-                        folder,
-                        project,
-                    }) {
+                    let r = match ipc::call(&Request::JoinProject { invite, handle, folder, project }) {
                         Ok(Response::Joined { project_id, status }) => Ok((project_id, status)),
                         Ok(_) => Err("unexpected reply from the daemon".to_string()),
                         Err(e) => Err(format!("{e:#}")),
@@ -209,7 +199,6 @@ impl App {
             }
         }
     }
-
 
     pub(super) fn fetch_accounts(&self) {
         let tx = self.tx.clone();
@@ -394,9 +383,7 @@ impl App {
                 let tx = self.tx.clone();
                 let id2 = id.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::RemoveRemote { id: id2 })
-                        .map(|_| id)
-                        .map_err(|e| format!("{e:#}"));
+                    let r = ipc::call(&Request::RemoveRemote { id: id2 }).map(|_| id).map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::RemoteRemoved(r));
                 });
             }
@@ -448,19 +435,11 @@ impl App {
         }
     }
 
-
     pub(super) fn prompt_delete_project(&mut self, id: i64) {
-        let found = self
-            .projects
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| (p.name.clone(), p.folder.clone(), p.working))
-            .or_else(|| {
-                self.project
-                    .as_ref()
-                    .filter(|p| p.id == id)
-                    .map(|p| (p.name().to_string(), self.cwd.clone(), 0))
-            });
+        let found =
+            self.projects.iter().find(|p| p.id == id).map(|p| (p.name.clone(), p.folder.clone(), p.working)).or_else(
+                || self.project.as_ref().filter(|p| p.id == id).map(|p| (p.name().to_string(), self.cwd.clone(), 0)),
+            );
         let Some((name, folder, working)) = found else { return };
         self.confirm_delete = Some(ConfirmDelete {
             id,
@@ -537,19 +516,11 @@ impl App {
         let Some(c) = self.confirm_delete.as_mut() else { return };
         let w = area.width.saturating_sub(6).clamp(50, 70);
         let h = if c.working > 0 { 12 } else { 11 }.min(area.height.saturating_sub(2));
-        let r = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
+        let r = Rect::new(area.x + area.width.saturating_sub(w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
         c.card = r;
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::PINK))
-            .render(r, buf);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::PINK)).render(r, buf);
 
         let ix = r.x + 3;
         let right = r.right().saturating_sub(3);
@@ -570,10 +541,7 @@ impl App {
         widgets::put(buf, ix + 2, y, right, &vec![(folder.as_str(), theme::faint())]);
         y += 1;
         if c.working > 0 {
-            let warn = widgets::fit(
-                &format!("⚠ {} active thread(s) will be stopped immediately.", c.working),
-                iw,
-            );
+            let warn = widgets::fit(&format!("⚠ {} active thread(s) will be stopped immediately.", c.working), iw);
             widgets::put(buf, ix, y, right, &vec![(warn.as_str(), theme::fg(theme::GOLD))]);
             y += 1;
         }
@@ -596,6 +564,4 @@ impl App {
         );
         c.btn_delete = Rect::new(dx, fy, dw, 1);
     }
-
-
 }

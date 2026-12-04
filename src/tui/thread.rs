@@ -8,7 +8,7 @@ use super::widgets::{
     ModelHit, ModelMenu, ModelMenuAction, SlashCommand, SlashKey, SlashMenu, Spans, TextInput,
 };
 use crate::ipc::{Event, MessageView, ThreadView};
-use crate::store::{Role, Thread, ThreadStatus};
+use crate::protocol::{Role, Thread, ThreadStatus};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -20,16 +20,36 @@ const MAX_MEASURE: u16 = 98;
 const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "model", arg_hint: None, desc: "Switch this thread's model", takes_arg: false },
     SlashCommand { name: "effort", arg_hint: None, desc: "Switch this thread's reasoning effort", takes_arg: false },
-    SlashCommand { name: "handoff", arg_hint: None, desc: "Distill context & reset to a fresh session", takes_arg: false },
+    SlashCommand {
+        name: "handoff",
+        arg_hint: None,
+        desc: "Distill context & reset to a fresh session",
+        takes_arg: false,
+    },
     SlashCommand { name: "copy", arg_hint: None, desc: "Copy last reply to clipboard", takes_arg: false },
-    SlashCommand { name: "pr", arg_hint: None, desc: "Push the branch & open/update its pull request", takes_arg: false },
-    SlashCommand { name: "cleanup", arg_hint: None, desc: "Remove worktree & branch once the PR is merged", takes_arg: false },
+    SlashCommand {
+        name: "pr",
+        arg_hint: None,
+        desc: "Push the branch & open/update its pull request",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "cleanup",
+        arg_hint: None,
+        desc: "Remove worktree & branch once the PR is merged",
+        takes_arg: false,
+    },
     SlashCommand { name: "plan", arg_hint: None, desc: "Toggle plan mode (Shift+Tab)", takes_arg: false },
     SlashCommand { name: "approve", arg_hint: None, desc: "Approve this thread's proposed plan", takes_arg: false },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
     SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Esc)", takes_arg: false },
     SlashCommand { name: "archive", arg_hint: None, desc: "Archive this thread (hide from sidebar)", takes_arg: false },
-    SlashCommand { name: "remove", arg_hint: None, desc: "Delete this thread (worktree, branch, transcript)", takes_arg: false },
+    SlashCommand {
+        name: "remove",
+        arg_hint: None,
+        desc: "Delete this thread (worktree, branch, transcript)",
+        takes_arg: false,
+    },
     SlashCommand { name: "back", arg_hint: None, desc: "Return to project view", takes_arg: false },
     SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
 ];
@@ -134,11 +154,7 @@ impl ThreadScreen {
 
     /// Raw text of the most recent thread reply (for Ctrl+Y copy).
     pub fn last_reply(&self) -> Option<String> {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Thread)
-            .map(|m| m.body.clone())
+        self.messages.iter().rev().find(|m| m.role == Role::Thread).map(|m| m.body.clone())
     }
 
     /// Clean plain-text transcript of this thread.
@@ -193,13 +209,17 @@ impl ThreadScreen {
                     if t.status != ThreadStatus::Working {
                         self.interrupt_sent = false;
                     }
-                    self.thread = Some(t);
+                    self.thread = Some(*t);
                 }
             }
-            Event::ProjectRenamed { project, name } if self.thread.as_ref().is_some_and(|t| t.project_id == project) => {
+            Event::ProjectRenamed { project, name }
+                if self.thread.as_ref().is_some_and(|t| t.project_id == project) =>
+            {
                 self.project_name = name;
             }
-            Event::ModelsDiscovered { harness, models } if self.thread.as_ref().is_some_and(|t| t.harness == harness) => {
+            Event::ModelsDiscovered { harness, models }
+                if self.thread.as_ref().is_some_and(|t| t.harness == harness) =>
+            {
                 self.models = models;
             }
             _ => {}
@@ -388,7 +408,10 @@ impl ThreadScreen {
                     } else {
                         ("◉ Coordinator asked", theme::fg(theme::GOLD_DIM), theme::GOLD)
                     };
-                    out.push(ChatLine::new(vec![("▎ ".into(), bar), (label.into(), theme::bold(color))]).with_bg(theme::SURFACE));
+                    out.push(
+                        ChatLine::new(vec![("▎ ".into(), bar), (label.into(), theme::bold(color))])
+                            .with_bg(theme::SURFACE),
+                    );
                     widgets::card_md(&mut out, m.body.trim_end(), text_w, bar, theme::SURFACE, theme::fg(theme::FG));
                 }
                 Role::Thread => {
@@ -397,17 +420,15 @@ impl ThreadScreen {
                         if !out.is_empty() {
                             out.push(ChatLine::blank());
                         }
-                        out.push(ChatLine::new(vec![
-                            (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
-                        ]));
+                        out.push(ChatLine::new(vec![(format!("◆ {}", self.harness_name), theme::bold(harness_color))]));
                     }
                     widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
                 Role::System => {
-                    let is_delivery_note = m.body.starts_with("Message queued for ")
-                        || m.body == crate::daemon::threads::STEERED_NOTE;
+                    let is_delivery_note =
+                        m.body.starts_with("Message queued for ") || m.body == crate::protocol::STEERED_NOTE;
                     if is_delivery_note {
-                        let style = if m.body == crate::daemon::threads::STEERED_NOTE {
+                        let style = if m.body == crate::protocol::STEERED_NOTE {
                             theme::fg(theme::GREEN)
                         } else {
                             theme::fg(theme::GOLD_DIM)
@@ -421,9 +442,7 @@ impl ThreadScreen {
                         if !out.is_empty() {
                             out.push(ChatLine::blank());
                         }
-                        out.push(ChatLine::new(vec![
-                            (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
-                        ]));
+                        out.push(ChatLine::new(vec![(format!("◆ {}", self.harness_name), theme::bold(harness_color))]));
                     }
                     activity_lines(&mut out, &m.body, w);
                 }
@@ -435,9 +454,7 @@ impl ThreadScreen {
                 if !out.is_empty() {
                     out.push(ChatLine::blank());
                 }
-                out.push(ChatLine::new(vec![
-                    (format!("◆ {}", self.harness_name), theme::bold(harness_color)),
-                ]));
+                out.push(ChatLine::new(vec![(format!("◆ {}", self.harness_name), theme::bold(harness_color))]));
             }
             let what = self.activity.as_deref().map(|a| format!(" {a}…")).unwrap_or_else(|| " Working…".into());
             out.push(ChatLine::new(vec![
@@ -447,15 +464,19 @@ impl ThreadScreen {
             ]));
         }
         // "ask" policy: the request waiting for the user, with its two answers
-        let asking = self
-            .thread
-            .as_ref()
-            .filter(|t| t.status == ThreadStatus::NeedsYou)
-            .and_then(|t| t.error.as_deref()?.strip_prefix(crate::daemon::threads::ASKS).map(str::to_string));
-        if let Some(what) = asking {
+        let asking = self.thread.as_ref().and_then(|thread| thread.permission.as_ref());
+        if let Some(permission) = asking {
+            let what = &permission.title;
             let bar = theme::fg(theme::PINK);
             out.push(ChatLine::blank());
-            widgets::card_lines(&mut out, &format!("● {} wants to: {what}", self.harness_name), w, bar, theme::SURFACE, theme::fg(theme::PINK));
+            widgets::card_lines(
+                &mut out,
+                &format!("● {} wants to: {what}", self.harness_name),
+                w,
+                bar,
+                theme::SURFACE,
+                theme::fg(theme::PINK),
+            );
             out.push(
                 ChatLine::new(vec![("▎ ".into(), bar)])
                     .with_bg(theme::SURFACE)
@@ -570,15 +591,18 @@ impl ThreadScreen {
             let msg = fit(n, area.width.saturating_sub(4));
             widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
         } else if let Some(t) = self.thread.as_ref() {
-            let heavy = if t.status == ThreadStatus::Done { None } else { context_load(t.context_tokens, t.context_window) };
+            let heavy =
+                if t.status == ThreadStatus::Done { None } else { context_load(t.context_tokens, t.context_window) };
             if let Some(severe) = heavy {
                 let st = if severe { theme::fg(theme::PINK) } else { theme::fg(theme::GOLD) };
-                let hint = fit("↺ Heavy context — Ctrl+K → Handoff to distill & reset cleanly", area.width.saturating_sub(4));
+                let hint =
+                    fit("↺ Heavy context — Ctrl+K → Handoff to distill & reset cleanly", area.width.saturating_sub(4));
                 widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(hint.as_str(), st)]);
             }
         }
         let working = self.thread.as_ref().is_some_and(|t| t.status == ThreadStatus::Working);
-        let plan_ready = self.thread.as_ref().is_some_and(|t| t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval"));
+        let plan_ready =
+            self.thread.as_ref().is_some_and(|t| t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval"));
         if plan_ready {
             key_hints(buf, area, y_keys, &[("/approve", "approve plan"), ("⏎", "send feedback"), ("esc", "back")]);
         } else if working && !self.interrupt_sent {
@@ -620,16 +644,8 @@ impl ThreadScreen {
         if self.effort_menu.open {
             let cur = self.thread.as_ref().and_then(|t| t.effort.as_deref());
             let title = format!("{} effort", self.harness_name);
-            let (_, ehits) = self.effort_menu.draw(
-                buf,
-                area,
-                eff_x,
-                2,
-                &title,
-                cur,
-                self.default_effort.as_deref(),
-                &self.efforts,
-            );
+            let (_, ehits) =
+                self.effort_menu.draw(buf, area, eff_x, 2, &title, cur, self.default_effort.as_deref(), &self.efforts);
             for (r, e) in ehits {
                 self.hits.push((r, Hit::EffortPick(e)));
             }

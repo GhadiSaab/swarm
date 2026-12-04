@@ -2,8 +2,8 @@
 //! and assignees, and a second tab with the team mailbox (direct messages and broadcasts).
 use super::theme;
 use super::widgets::{self, fit, put, width, TextInput};
-use crate::daemon::tasks::{Task, TaskStatus};
-use crate::daemon::team::Mail;
+use crate::protocol::Mail;
+use crate::protocol::{Task, TaskStatus};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -313,10 +313,22 @@ impl BoardModal {
         let mail_lbl = format!(" Mailbox {} ", self.mail.len());
         let on = Style::new().fg(theme::FG).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD);
         let tx = ix;
-        let x2 = put(buf, tx, r.y + 1, right, &vec![(tasks_lbl.as_str(), if self.tab == BoardTab::Tasks { on } else { theme::mute() })]);
+        let x2 = put(
+            buf,
+            tx,
+            r.y + 1,
+            right,
+            &vec![(tasks_lbl.as_str(), if self.tab == BoardTab::Tasks { on } else { theme::mute() })],
+        );
         self.hits.push((Rect::new(tx, r.y + 1, width(&tasks_lbl), 1), Hit::Tab(BoardTab::Tasks)));
         let mx = x2 + 2;
-        put(buf, mx, r.y + 1, right, &vec![(mail_lbl.as_str(), if self.tab == BoardTab::Mailbox { on } else { theme::mute() })]);
+        put(
+            buf,
+            mx,
+            r.y + 1,
+            right,
+            &vec![(mail_lbl.as_str(), if self.tab == BoardTab::Mailbox { on } else { theme::mute() })],
+        );
         self.hits.push((Rect::new(mx, r.y + 1, width(&mail_lbl), 1), Hit::Tab(BoardTab::Mailbox)));
         let close = " ✕ ";
         let cx = right.saturating_sub(width(close));
@@ -356,18 +368,35 @@ impl BoardModal {
                         tail.push_str(&format!("  → {a}"));
                     }
                     if !t.waiting_on.is_empty() && t.status != TaskStatus::Done {
-                        tail.push_str(&format!("  waits {}", crate::daemon::tasks::fmt_nums(&t.waiting_on)));
+                        tail.push_str(&format!("  waits {}", crate::protocol::fmt_nums(&t.waiting_on)));
                     }
                     if t.status == TaskStatus::Blocked {
                         if let Some(nt) = t.note.as_deref().filter(|n| !n.is_empty()) {
                             tail.push_str(&format!("  ({nt})"));
                         }
                     }
-                    let x = put(buf, ix, y, right, &vec![(mark, st), (" ", Style::default()), (num.as_str(), theme::faint()), (state.as_str(), st)]);
+                    let x = put(
+                        buf,
+                        ix,
+                        y,
+                        right,
+                        &vec![
+                            (mark, st),
+                            (" ", Style::default()),
+                            (num.as_str(), theme::faint()),
+                            (state.as_str(), st),
+                        ],
+                    );
                     let room = right.saturating_sub(x + 1);
                     let tail_w = width(&tail).min(room / 2);
                     let title = fit(&t.title, room.saturating_sub(tail_w + 1));
-                    let x2 = put(buf, x, y, right, &vec![(title.as_str(), if sel { theme::bold(theme::FG) } else { theme::fg(theme::FG) })]);
+                    let x2 = put(
+                        buf,
+                        x,
+                        y,
+                        right,
+                        &vec![(title.as_str(), if sel { theme::bold(theme::FG) } else { theme::fg(theme::FG) })],
+                    );
                     let tail = fit(&tail, right.saturating_sub(x2));
                     put(buf, x2, y, right, &vec![(tail.as_str(), theme::faint())]);
                 }
@@ -390,10 +419,10 @@ impl BoardModal {
             };
             widgets::draw_composer(buf, boxr, c, true, theme::GOLD, ph);
         }
-        let hints: &[(&str, &str)] = match (self.tab, self.compose.is_some()) {
-            (_, true) => &[("⏎", "save"), ("esc", "cancel")],
-            (BoardTab::Tasks, false) => &[("n", "new task"), ("space", "next status"), ("tab", "mailbox")],
-            (BoardTab::Mailbox, false) => &[("m", "message"), ("tab", "tasks"), ("esc", "close")],
+        let hints: widgets::KeyHints<'_> = match (self.tab, self.compose.is_some()) {
+            (_, true) => (&[("⏎", "save"), ("esc", "cancel")]).into(),
+            (BoardTab::Tasks, false) => (&[("n", "new task"), ("space", "next status"), ("tab", "mailbox")]).into(),
+            (BoardTab::Mailbox, false) => (&[("m", "message"), ("tab", "tasks"), ("esc", "close")]).into(),
         };
         let hy = r.bottom().saturating_sub(2);
         if let Some(n) = &self.notice {

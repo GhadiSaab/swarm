@@ -53,11 +53,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
         .harnesses
         .iter()
         .map(|h| {
-            let mut ms: Vec<String> = ctx
-                .harness_models
-                .and_then(|map| map.get(&h.id))
-                .cloned()
-                .unwrap_or_default();
+            let mut ms: Vec<String> = ctx.harness_models.and_then(|map| map.get(&h.id)).cloned().unwrap_or_default();
             if ms.is_empty() {
                 if let Some(m) = &h.model {
                     ms.push(m.clone());
@@ -209,11 +205,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
         for pt in ctx.peer_threads {
             let state = if !pt.online { "offline" } else { pt.status.label() };
             let files = crate::share::changed_file_paths(pt.changes.as_deref());
-            let touched = if files.is_empty() {
-                String::new()
-            } else {
-                format!(" [touching: {}]", files.join(", "))
-            };
+            let touched = if files.is_empty() { String::new() } else { format!(" [touching: {}]", files.join(", ")) };
             p.push_str(&format!("- {} \"{}\" on {}: {}{touched}\n", pt.ref_label(), pt.title, pt.harness, state));
         }
     }
@@ -493,9 +485,10 @@ pub fn insert_remote_chat(
         return Ok(None);
     }
     let id = store.conn.last_insert_rowid();
-    store
-        .conn
-        .execute("UPDATE projects SET last_active_at = max(last_active_at, ?1) WHERE id = ?2", params![created_at, project])?;
+    store.conn.execute(
+        "UPDATE projects SET last_active_at = max(last_active_at, ?1) WHERE id = ?2",
+        params![created_at, project],
+    )?;
     Ok(Some(MessageView {
         id,
         project_id: project,
@@ -574,15 +567,16 @@ pub fn store_thread_message(st: &State, project: i64, thread: i64, role: Role, b
 pub fn update_thread_message(st: &State, id: i64, body: &str) {
     let r = {
         let db = st.db();
-        db.conn.execute("UPDATE messages SET body = ?1 WHERE id = ?2", params![body, id]).map_err(anyhow::Error::from).and_then(
-            |_| {
+        db.conn
+            .execute("UPDATE messages SET body = ?1 WHERE id = ?2", params![body, id])
+            .map_err(anyhow::Error::from)
+            .and_then(|_| {
                 Ok(db.conn.query_row(
                     "SELECT id, project_id, role, thread_id, body, created_at, author FROM messages WHERE id = ?1",
                     [id],
                     row_to_view,
                 )?)
-            },
-        )
+            })
     };
     match r {
         Ok(m) => publish(st, Event::ThreadMessage(m)),
@@ -629,8 +623,9 @@ fn transcript(store: &Store, project: i64, before: i64) -> Result<String> {
         "SELECT id, project_id, role, thread_id, body, created_at, author FROM messages
          WHERE project_id = ?1 AND scope = 'chat' AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
-    let mut rows: Vec<MessageView> =
-        st.query_map(params![project, before, TRANSCRIPT_MESSAGES as i64], row_to_view)?.collect::<rusqlite::Result<_>>()?;
+    let mut rows: Vec<MessageView> = st
+        .query_map(params![project, before, TRANSCRIPT_MESSAGES as i64], row_to_view)?
+        .collect::<rusqlite::Result<_>>()?;
     rows.reverse();
     let lines: Vec<String> = rows
         .iter()
@@ -875,11 +870,14 @@ async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
             if let Some(a) = slot.agent.lock().unwrap().take() {
                 tokio::spawn(async move { a.shutdown().await });
             }
-            let _ = st.db().conn.execute(
-                "UPDATE projects SET acp_session_id = NULL WHERE id = ?1",
-                [project],
+            let _ = st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project]);
+            post(
+                st,
+                project,
+                None,
+                Role::Coordinator,
+                &format!("↺ Handoff summary for my fresh session:\n\n{}", summary.trim()),
             );
-            post(st, project, None, Role::Coordinator, &format!("↺ Handoff summary for my fresh session:\n\n{}", summary.trim()));
             note(st, project, "↺ Lead handed off: its next message starts a fresh, light session from this summary.");
         }
         Ok(_) => note(st, project, "Lead handoff failed: it wrote no summary."),
@@ -941,21 +939,10 @@ pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> R
         if p.coordinator_model.as_deref() == model {
             return Ok(());
         }
-        db.conn.execute(
-            "UPDATE projects SET coordinator_model = ?1 WHERE id = ?2",
-            params![model, project],
-        )?;
+        db.conn.execute("UPDATE projects SET coordinator_model = ?1 WHERE id = ?2", params![model, project])?;
         (p.coordinator, p.coordinator_effort)
     };
-    publish(
-        st,
-        Event::CoordinatorChanged {
-            project,
-            harness,
-            model: model.map(str::to_string),
-            effort,
-        },
-    );
+    publish(st, Event::CoordinatorChanged { project, harness, model: model.map(str::to_string), effort });
     let msg = match model {
         Some(m) => format!("Coordinator model is now {m}. It takes over from your next message."),
         None => "Coordinator model reset to default. It takes over from your next message.".to_string(),
@@ -966,31 +953,18 @@ pub fn set_coordinator_model(st: &State, project: i64, model: Option<&str>) -> R
 
 /// Switch the project's coordinator reasoning/thinking effort (`None` = provider default); preserves session.
 pub fn set_coordinator_effort(st: &State, project: i64, effort: Option<&str>) -> Result<()> {
-    let effort = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
-        .map(str::to_lowercase);
+    let effort =
+        effort.map(str::trim).filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default")).map(str::to_lowercase);
     let (harness, model) = {
         let db = st.db();
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
         if p.coordinator_effort.as_deref() == effort.as_deref() {
             return Ok(());
         }
-        db.conn.execute(
-            "UPDATE projects SET coordinator_effort = ?1 WHERE id = ?2",
-            params![effort, project],
-        )?;
+        db.conn.execute("UPDATE projects SET coordinator_effort = ?1 WHERE id = ?2", params![effort, project])?;
         (p.coordinator, p.coordinator_model)
     };
-    publish(
-        st,
-        Event::CoordinatorChanged {
-            project,
-            harness,
-            model,
-            effort: effort.clone(),
-        },
-    );
+    publish(st, Event::CoordinatorChanged { project, harness, model, effort: effort.clone() });
     let msg = match effort.as_deref() {
         Some(e) => format!("Coordinator effort is now {e}. It takes over from your next message."),
         None => "Coordinator effort reset to provider default. It takes over from your next message.".to_string(),
@@ -1052,10 +1026,7 @@ pub fn set_lead_mode(st: &State, project: i64, mode: LeadMode) -> Result<LeadMod
             );
         }
     }
-    st.db().conn.execute(
-        "UPDATE projects SET lead_mode = ?1 WHERE id = ?2",
-        params![mode.as_str(), project],
-    )?;
+    st.db().conn.execute("UPDATE projects SET lead_mode = ?1 WHERE id = ?2", params![mode.as_str(), project])?;
     if effective_before != mode {
         // its working folder changes, so its session can't be resumed: the chat transcript seeds a new one
         st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project])?;
@@ -1067,10 +1038,14 @@ pub fn set_lead_mode(st: &State, project: i64, mode: LeadMode) -> Result<LeadMod
         }
         publish(st, Event::LeadModeChanged { project, mode });
         let msg = match mode {
-            LeadMode::Active => "Lead is now in Active Lead mode: it works in the project folder, runs safe checks, \
-                                 and makes small edits to files no thread owns.",
-            LeadMode::Delegate => "Lead is now in Delegate mode: it only plans and orchestrates, and delegates all \
-                                   implementation to threads.",
+            LeadMode::Active => {
+                "Lead is now in Active Lead mode: it works in the project folder, runs safe checks, \
+                                 and makes small edits to files no thread owns."
+            }
+            LeadMode::Delegate => {
+                "Lead is now in Delegate mode: it only plans and orchestrates, and delegates all \
+                                   implementation to threads."
+            }
         };
         note(st, project, msg);
     }
@@ -1109,13 +1084,13 @@ pub fn file_owner(st: &State, project: i64, folder: &std::path::Path, path: &std
         if t.status == crate::store::ThreadStatus::Done {
             continue;
         }
-        if super::worktree::Kind::parse(t.kind.as_deref()) == super::worktree::Kind::Direct {
+        if !super::worktree::Kind::is_writable(t.kind.as_deref()) {
             continue;
         }
         let mut files = crate::share::changed_file_paths(t.changes.as_deref());
         if t.status == crate::store::ThreadStatus::Working {
             // a working thread's edits of this turn aren't recorded yet: look at its tree now
-            if let Some(wd) = super::threads::workdir_of_thread(&t) {
+            if let Ok(Some(wd)) = super::threads::workdir_of_thread(&t) {
                 if let Ok(live) = super::worktree::diff(&wd) {
                     files.extend(live.into_iter().map(|d| d.path.to_string_lossy().into_owned()));
                 }
@@ -1285,8 +1260,11 @@ async fn agent_for(st: &Arc<State>, slot: &Slot, project: &Project) -> Result<(A
     // and Active Lead edits are checked file by file against thread ownership)
     let opts = match mode {
         LeadMode::Delegate => AgentOptions::from_settings(&acp_settings, Permissions::Coordinator),
-        LeadMode::Active => AgentOptions::from_settings(&acp_settings, Permissions::Lead)
-            .with_owner(owner_check(st, project.id, project.folder.clone())),
+        LeadMode::Active => AgentOptions::from_settings(&acp_settings, Permissions::Lead).with_owner(owner_check(
+            st,
+            project.id,
+            project.folder.clone(),
+        )),
     };
     // the coordinator runs in a folder of its own, not in the project: some agents (codex)
     // write inside their working folder without asking. It reads the project by absolute path.
@@ -1307,19 +1285,11 @@ async fn agent_for(st: &Arc<State>, slot: &Slot, project: &Project) -> Result<(A
         std::fs::create_dir_all(&local)?;
         local
     };
-    let (agent, fresh) = AgentHandle::open(
-        &def,
-        &home,
-        vec![shim_spec(project.id)?],
-        opts,
-        project.acp_session_id.clone(),
-    )
-    .await?;
+    let (agent, fresh) =
+        AgentHandle::open(&def, &home, vec![shim_spec(project.id)?], opts, project.acp_session_id.clone()).await?;
     if fresh {
         if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
-            st.db()
-                .conn
-                .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
+            st.db().conn.execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project.id])?;
         }
     }
     st.record_models(&project.coordinator, agent.discovered_models());
@@ -1389,7 +1359,14 @@ fn has_provisional_name(store: &Store, project: &Project) -> bool {
 
 /// `message_id`: the user message, or the first report of a report turn (the
 /// transcript of a new session stops before it).
-async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64, text: String, reports: bool) -> Result<()> {
+async fn run_turn(
+    st: &Arc<State>,
+    slot: &Slot,
+    project_id: i64,
+    message_id: i64,
+    text: String,
+    reports: bool,
+) -> Result<()> {
     let (project, threads, peer_threads, provisional) = {
         let db = st.db();
         let p = db.project(project_id)?;
@@ -1466,18 +1443,20 @@ async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64
     };
 
     let mut rx = agent.events();
-    let mut reply = Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false, needs_break: false };
+    let mut reply =
+        Reply { project: project_id, id: None, body: String::new(), flushed: None, dirty: false, needs_break: false };
     let mut problems: Vec<String> = Vec::new();
     let mut failed_tools: Vec<String> = Vec::new();
     let mut ran_tool = false;
     let mut exited = false;
+    use super::denials::{self, TurnOutcome};
     let mut denials = super::denials::Denials::default();
     let mut continuations: u32 = 0;
     let mut interrupted = false;
     slot.interrupted.store(false, Ordering::SeqCst);
     let mut next_prompt = Some(prompt);
     while let Some(prompt) = next_prompt.take() {
-        let mut stop_reason: Option<String> = None;
+        let mut stop_reason = None;
         let mut prompt_text = String::new();
         let turn = agent.prompt(prompt);
         tokio::pin!(turn);
@@ -1541,10 +1520,8 @@ async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64
             }
         }
         interrupted = slot.interrupted.swap(false, Ordering::SeqCst);
-        if !exited
-            && !agent.has_exited()
-            && super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, &prompt_text, continuations)
-        {
+        let outcome = TurnOutcome::classify(&denials, interrupted, stop_reason.as_ref(), &problems, &prompt_text);
+        if !exited && !agent.has_exited() && outcome.can_resume(&denials, continuations) {
             continuations += 1;
             problems.clear();
             // copilot's "Info: Operation cancelled by user" line was a policy block, not the user
@@ -1552,20 +1529,31 @@ async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64
             reply.dirty = true;
             reply.mark_tool_break();
             next_prompt = Some(denials.continue_prompt());
+            continue;
         }
-    }
-    if interrupted {
-        // the user stopped this turn on purpose: not an error
-        problems.retain(|p| !super::denials::is_false_cancel(None, std::slice::from_ref(p)));
+        match outcome {
+            TurnOutcome::UserCancelled => denials::remove_cancellation_messages(&mut problems),
+            TurnOutcome::PolicyDenied => {
+                denials::remove_cancellation_messages(&mut problems);
+                denials::strip_trailing_cancel(&mut reply.body);
+                reply.dirty = true;
+                problems.push("The lead stopped after a tool call was blocked by the permission policy.".into());
+            }
+            TurnOutcome::UnexpectedCancellation => {
+                denials::remove_cancellation_messages(&mut problems);
+                denials::strip_trailing_cancel(&mut reply.body);
+                reply.dirty = true;
+                problems.push("The lead's harness stopped the turn unexpectedly.".into());
+            }
+            TurnOutcome::Completed | TurnOutcome::TimedOut | TurnOutcome::Failed => {}
+        }
     }
     reply.finish(st);
     // Persist session id learned during the turn (e.g. Claude stream-json emits session_id on Turn 1).
     if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
         if project.acp_session_id.as_deref() != Some(sid.as_str()) {
-            let _ = st
-                .db()
-                .conn
-                .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project_id]);
+            let _ =
+                st.db().conn.execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project_id]);
         }
     }
     if exited || agent.has_exited() {
@@ -1635,7 +1623,7 @@ mod tests {
         assert!(s.contains("ask_coordinator"));
         assert!(s.contains("this repo is a demo"));
         assert!(s.contains("call rename_project"));
-        for t in crate::agent::SWARM_TOOLS {
+        for t in crate::protocol::ToolCall::advertised(crate::protocol::Caller::Lead) {
             assert!(s.contains(t), "prompt lacks {t}");
         }
         assert!(s.contains("never edit"));
@@ -1663,7 +1651,7 @@ mod tests {
         assert!(active.contains("T1 [pending] Add login form"));
         assert!(active.contains("@all"));
         assert!(!active.contains("never change anything in it"));
-        for t in crate::agent::SWARM_TOOLS {
+        for t in crate::protocol::ToolCall::advertised(crate::protocol::Caller::Lead) {
             assert!(active.contains(t), "active prompt lacks {t}");
         }
     }

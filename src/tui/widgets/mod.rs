@@ -16,9 +16,9 @@ pub use markdown::{barred_md, card_lines, card_md, prose_md, surface_lines, Btn,
 #[cfg(test)]
 pub use markdown::{md_inline, wrap_spans};
 pub use menus::{EffortMenu, EffortMenuAction, ModelHit, ModelMenu, ModelMenuAction};
-pub use slash::{match_exact_slash, SlashCommand, SlashKey, SlashMenu};
 #[cfg(test)]
 pub use slash::active_slash;
+pub use slash::{match_exact_slash, SlashCommand, SlashKey, SlashMenu};
 
 use super::theme;
 use ratatui::buffer::Buffer;
@@ -116,9 +116,49 @@ pub fn put_centered(buf: &mut Buffer, area: Rect, y: u16, spans: &Spans) -> Rect
     Rect::new(x, y, w, 1)
 }
 
-/// The bottom key hints, e.g. `[("⏎", "new / open"), ("↑↓", "pick project")]`. At most 3.
-pub fn key_hints(buf: &mut Buffer, area: Rect, y: u16, hints: &[(&str, &str)]) -> Rect {
-    debug_assert!(hints.len() <= 3, "≤ 3 key hints per screen");
+/// A footer can contain up to three shortcut hints.
+pub enum KeyHints<'a> {
+    One([(&'a str, &'a str); 1]),
+    Two([(&'a str, &'a str); 2]),
+    Three([(&'a str, &'a str); 3]),
+}
+
+impl<'a> From<&[(&'a str, &'a str); 1]> for KeyHints<'a> {
+    fn from(hints: &[(&'a str, &'a str); 1]) -> Self {
+        Self::One(*hints)
+    }
+}
+impl<'a> From<&[(&'a str, &'a str); 2]> for KeyHints<'a> {
+    fn from(hints: &[(&'a str, &'a str); 2]) -> Self {
+        Self::Two(*hints)
+    }
+}
+impl<'a> From<&[(&'a str, &'a str); 3]> for KeyHints<'a> {
+    fn from(hints: &[(&'a str, &'a str); 3]) -> Self {
+        Self::Three(*hints)
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    message = "This screen renders more than three key hints. Move secondary shortcuts into the command palette and keep up to three in the footer."
+)]
+pub trait FooterHints<'a> {
+    fn into_hints(self) -> KeyHints<'a>;
+}
+
+impl<'a, T: Into<KeyHints<'a>>> FooterHints<'a> for T {
+    fn into_hints(self) -> KeyHints<'a> {
+        self.into()
+    }
+}
+
+pub fn key_hints<'a>(buf: &mut Buffer, area: Rect, y: u16, hints: impl FooterHints<'a>) -> Rect {
+    let hints = hints.into_hints();
+    let hints: &[(&str, &str)] = match &hints {
+        KeyHints::One(values) => values,
+        KeyHints::Two(values) => values,
+        KeyHints::Three(values) => values,
+    };
     let gap = "    ";
     let mut spans: Spans = Vec::new();
     for (i, (k, label)) in hints.iter().enumerate() {
@@ -268,7 +308,13 @@ impl Starfield {
                 Some(phase) => {
                     // mostly faint; flares briefly once per cycle
                     let v = wave(tick, TWINKLE_PERIOD, phase).powi(3);
-                    let g = if v > 0.6 { '✦' } else if v > 0.25 { '✧' } else { '·' };
+                    let g = if v > 0.6 {
+                        '✦'
+                    } else if v > 0.25 {
+                        '✧'
+                    } else {
+                        '·'
+                    };
                     (g, theme::mix(theme::STARS[0], theme::STAR_PEAK, v))
                 }
                 None => (s.glyph, theme::STARS[s.level as usize]),
@@ -329,13 +375,12 @@ pub fn wrap(text: &str, max: u16) -> Vec<String> {
     out
 }
 
-
 // ---------------------------------------------------------------- thread status
 
 /// A thread's status in words: "⠋ Working…" (spinner), "✔ Done", "● Waiting for your
 /// answer" (pulsing).
-pub fn status_spans(status: crate::store::ThreadStatus, tick: u64) -> Vec<(String, Style)> {
-    use crate::store::ThreadStatus as S;
+pub fn status_spans(status: crate::protocol::ThreadStatus, tick: u64) -> Vec<(String, Style)> {
+    use crate::protocol::ThreadStatus as S;
     match status {
         S::Working => vec![(format!("{} Working…", spinner(tick)), theme::fg(theme::GREEN))],
         S::Done => vec![("✔ Done".into(), theme::fg(theme::BLUE))],
@@ -347,10 +392,32 @@ pub fn status_spans(status: crate::store::ThreadStatus, tick: u64) -> Vec<(Strin
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::wrap;
+
+    #[test]
+    fn footer_hints_fit_at_supported_widths() -> anyhow::Result<()> {
+        use super::{key_hints, keys_row};
+        use ratatui::{backend::TestBackend, Terminal};
+        for width in [54, 80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24))?;
+            terminal.draw(|frame| {
+                let area = frame.area();
+                key_hints(
+                    frame.buffer_mut(),
+                    area,
+                    keys_row(area),
+                    &[("⏎", "send"), ("esc", "back"), ("⇧↑↓", "teammates")],
+                );
+            })?;
+            let buffer = terminal.backend().buffer();
+            let y = keys_row(buffer.area);
+            let line: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(line.contains("send") && line.contains("back") && line.contains("teammates"), "{line}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn markdown_inline() {
@@ -359,7 +426,9 @@ mod tests {
         let text: String = spans.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(text, "Here is bold, (italic), code, and 2 * 3");
         assert!(spans.iter().any(|(t, s)| t == "bold" && s.add_modifier.contains(ratatui::style::Modifier::BOLD)));
-        assert!(spans.iter().any(|(t, s)| t == "(italic)" && s.add_modifier.contains(ratatui::style::Modifier::ITALIC)));
+        assert!(spans
+            .iter()
+            .any(|(t, s)| t == "(italic)" && s.add_modifier.contains(ratatui::style::Modifier::ITALIC)));
     }
 
     #[test]
@@ -382,10 +451,20 @@ mod tests {
                     | Gemini 3 Pro (`g3`) | $2.00 | 560 tokens (~$0.0011) | $0.20 | $12.00 *(thinking)* | $120.00 | • 1K: $0.134<br>• 4K: $0.240 |";
         let mut out2 = Vec::new();
         super::barred_md(&mut out2, wide, 100, b, b);
-        let joined2: String = out2.iter().map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let joined2: String = out2
+            .iter()
+            .map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined2.contains("▸ Gemini 3 Pro (g3)"), "expected card title:\n{joined2}");
-        assert!(joined2.contains("Text / Thinking Output per 1M Tokens: $12.00 (thinking)"), "expected italic stripped:\n{joined2}");
-        assert!(!joined2.contains("<br>") && !joined2.contains(":---") && !joined2.contains("*(thinking)*"), "raw markdown leaked:\n{joined2}");
+        assert!(
+            joined2.contains("Text / Thinking Output per 1M Tokens: $12.00 (thinking)"),
+            "expected italic stripped:\n{joined2}"
+        );
+        assert!(
+            !joined2.contains("<br>") && !joined2.contains(":---") && !joined2.contains("*(thinking)*"),
+            "raw markdown leaked:\n{joined2}"
+        );
     }
 
     #[test]
@@ -548,10 +627,7 @@ mod tests {
         );
         // Esc dismisses until input no longer starts with slash
         menu.on_input_changed("/s");
-        assert_eq!(
-            menu.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), "/s", CMDS),
-            super::SlashKey::Consumed
-        );
+        assert_eq!(menu.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), "/s", CMDS), super::SlashKey::Consumed);
         assert!(menu.matches("/s", CMDS).is_none());
         menu.on_input_changed("");
         assert!(menu.matches("/e", CMDS).is_some());

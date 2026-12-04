@@ -323,4 +323,3 @@ pub fn draw_composer(
         }
     }
 }
-

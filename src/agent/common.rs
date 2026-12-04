@@ -112,11 +112,8 @@ pub fn resolve_model(requested: &str, available: &[String]) -> Option<String> {
         return Some(m.clone());
     }
     let tokens = |s: &str| {
-        let mut t: Vec<String> = s
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect();
+        let mut t: Vec<String> =
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
         t.sort();
         t
     };
@@ -156,11 +153,8 @@ pub(crate) fn is_auth_text(t: &str) -> bool {
         "invalid credentials",
         "missing credentials",
     ];
-    let words: Vec<String> = t
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let words: Vec<String> =
+        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
     let norm = format!(" {} ", words.join(" "));
     PHRASES.iter().any(|p| norm.contains(&format!(" {p} ")))
 }
@@ -303,11 +297,7 @@ mod tests {
 
     #[test]
     fn resolve_model_exact_case_and_transposed_tokens() {
-        let avail = vec![
-            "gemini-4-neon".to_string(),
-            "gemini-4-hydrogen".to_string(),
-            "claude-opus-5-5".to_string(),
-        ];
+        let avail = vec!["gemini-4-neon".to_string(), "gemini-4-hydrogen".to_string(), "claude-opus-5-5".to_string()];
         assert_eq!(resolve_model("gemini-4-neon", &avail).as_deref(), Some("gemini-4-neon"));
         assert_eq!(resolve_model("GEMINI-4-NEON", &avail).as_deref(), Some("gemini-4-neon"));
         assert_eq!(resolve_model("gemini-neon-4", &avail).as_deref(), Some("gemini-4-neon"));

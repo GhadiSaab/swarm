@@ -60,8 +60,8 @@ This document captures what has been built, how the codebase is structured, key 
 
 These decisions were verified with tests and should not be regressed:
 
-1. **Coordinator isolation:** Coordinators run in `$XDG_DATA_HOME/swarm/projects/<id>/coordinator/` and read the user's repo by absolute path. Do *not* rely solely on ACP read-only mode for coordinators — Codex's read-only mode cancels MCP tool calls.
-2. **Strict coordinator permissions:** `coordinator_allows()` in `src/acp/mod.rs` permits read/search/think/fetch and exact MCP-qualified swarm tool names (`mcp__swarm__*`, `mcp_swarm_*`, `swarm-*`, `swarm_*`, `Run mcp_swarm_*`). Edits, deletes, moves, and arbitrary shell commands are always rejected.
+1. **Lead modes.** Active Lead works in the project folder and can make small edits outside files owned by active threads. Delegate runs in Swarm’s coordinator directory and accesses the project by absolute path. Some harnesses need writable scratch space for MCP even in Delegate mode.
+2. **Permission policy.** `src/agent/permissions.rs` applies the current mode, and the MCP tool registry in `crates/swarm-protocol/src/lib.rs` defines which tools the lead and workers can call. `tests/e2e/m17_lead_modes_and_cleanup.sh` exercises both modes and the distinction between policy refusal and a user interrupt.
 3. **OpenCode coordinator flag:** `opencode` defaults to `coordinator = false` because it reaches MCP tools via a code-execution tool (`execute`), which coordinator permissions must deny.
 4. **Never overwrite user work:** Apply checks for in-progress git merges/rebases (never aborts the user's own merge) and refuses to overwrite conflicting unsaved edits in the project folder. Folders untracked by an enclosing git repo get a plain copy rather than a worktree. Home/parent directories containing `data_dir` are refused.
 5. **No AI attribution:** Thread preambles, commits, and PR bodies must never include `Co-authored-by` trailers or AI tool mentions.
@@ -83,21 +83,16 @@ cargo test
 cargo install --path .        # installs `swarm` to ~/.cargo/bin
 ```
 
-### E2E Test Suite
-All E2E tests isolate state in temporary XDG directories and drive the real daemon + TUI in `tmux`:
+### Verification
 
-```sh
-# Full free fake-agent suite (18 scenarios):
-for t in tests/e2e/m*.sh tests/e2e/final_*.sh; do bash "$t" || break; done
-
-# Real-agent tests (uses live accounts/tokens; pass env file via SWARM_E2E_ENV if needed):
-bash tests/e2e/m3_coordinators.sh
-bash tests/e2e/walkthrough.sh
-```
+Run `just check` for formatting, types, Clippy, dependency and suppression checks, unit tests,
+and the fake-agent smoke suite. Run `just check-all` for the larger suite. Pull request
+holdouts use the base branch’s scenario fixtures against the candidate binary.
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for runtime prerequisites and live-agent commands.
 
 ### Conventions
 - Add or extend an E2E scenario in `tests/e2e/` that fails before your fix and passes after.
-- Run `cargo fmt` and `cargo clippy` before committing.
+- Run `just check` before committing.
 - Commit messages: plain `feat: ...`, `fix: ...`, `docs: ...` — no AI attribution trailers.
 - UI copy: plain human words, max 3 key hints per screen, mouse support for all clickable controls.
 - Regenerate README screenshots with `scripts/demo-screens.sh`.
@@ -115,7 +110,7 @@ bash tests/e2e/walkthrough.sh
 6. **Harness transport evolution (ACP vs. Native Bidirectional JSON/RPC):** *Implemented* (`src/agent/`): `codex` defaults to native `codex app-server --listen stdio://` (`protocol = "codex"`) and `claude` defaults to native `claude` `stream-json` (`protocol = "claude"`), with zero Node.js/npm adapters required and automatic ACP fallback if a user config overrides `command` to `*-acp`. `copilot`, `agy`, `opencode`, and any custom harness stay on first-party ACP (`protocol = "acp"`). See [`docs/analysis-native-rpc-vs-acp.md`](analysis-native-rpc-vs-acp.md) and [`docs/spike-results-native.md`](spike-results-native.md).
 
 ### Known Minor Tech Debt (from milestone & final reviews)
-- `git status --porcelain` without `-z`/`-uall` (filename quoting edge cases) and copy-manifest uses `DefaultHasher` (not guaranteed stable across Rust versions).
+- The copy manifest uses `DefaultHasher` (not guaranteed stable across Rust versions).
 - Blocking `git`/copy operations run on tokio runtime threads in some paths instead of `spawn_blocking`.
 - `gh pr checks --watch` has no upper timeout.
 - Coordinator prompt lists all configured harnesses rather than marking which ones are currently installed.

@@ -7,7 +7,7 @@
 //!
 //! These functions block (they run commands and wait for CI); call them off the runtime.
 
-use super::worktree::{self, Workdir};
+use super::worktree::{self, Workdir, WritableWorkspace};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
 use std::process::Command;
@@ -31,8 +31,9 @@ pub fn tail(log: &str, lines: usize) -> String {
 
 /// local-check: run `command` (sh -c) in the thread's folder.
 /// Ok(None) = passed; Ok(Some(log)) = failed with that output.
-pub fn check(command: &str, wd: &Workdir) -> Result<Option<String>> {
-    let out = Command::new("sh").arg("-c").arg(command).current_dir(&wd.path).output().context("running the check")?;
+pub fn check(command: &str, wd: &WritableWorkspace) -> Result<Option<String>> {
+    let out =
+        Command::new("sh").arg("-c").arg(command).current_dir(wd.path()?).output().context("running the check")?;
     if out.status.success() {
         return Ok(None);
     }
@@ -65,14 +66,16 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// merge-request: push, open (or reuse) the PR/MR, wait for CI, merge, update the folder.
 /// `body` is the PR description (the changed files); `title` names commit and PR.
 pub fn merge_request(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<FinishOutcome> {
-    let branch = wd.branch.as_deref().ok_or_else(|| anyhow!("this thread has no branch of its own"))?;
+    let branch = wd.branch().ok_or_else(|| anyhow!("this thread has no branch of its own"))?;
     let Some(base) = worktree::current_branch(folder) else {
-        return Ok(FinishOutcome::NeedsYou("the project folder is not on a branch, so there is nothing to merge into".into()));
+        return Ok(FinishOutcome::NeedsYou(
+            "the project folder is not on a branch, so there is nothing to merge into".into(),
+        ));
     };
     let Ok(remote) = git(folder, &["remote", "get-url", "origin"]) else {
         return Ok(FinishOutcome::NeedsYou("the project has no remote named origin to open a merge request on".into()));
     };
-    let wt = std::path::PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+    let wt = wd.checked_git_branch()?;
     git(&wt, &["add", "-A"])?;
     if !run(&wt, "git", &["diff", "--cached", "--quiet"])?.0 {
         git(&wt, &["commit", "-q", "-m", title])?;
@@ -81,16 +84,14 @@ pub fn merge_request(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Re
         return Ok(FinishOutcome::NeedsYou(format!("pushing {branch} failed: {}", tail(&out, 5))));
     }
     let gitlab = remote.contains("gitlab");
-    let url = if gitlab { glab_flow(&wt, branch, &base, title, body)? } else { gh_flow(&wt, branch, &base, title, body)? };
+    let url =
+        if gitlab { glab_flow(&wt, branch, &base, title, body)? } else { gh_flow(&wt, branch, &base, title, body)? };
     let url = match url {
         Ok(url) => url,
         Err(outcome) => return Ok(outcome),
     };
-    // bring the merge into the local folder when that can't disturb the user's work
-    let _ = git(folder, &["fetch", "-q", "origin", &base]);
-    let clean = git(folder, &["status", "--porcelain"]).map(|s| s.is_empty()).unwrap_or(false);
-    if clean {
-        let _ = git(folder, &["merge", "-q", "--ff-only", &format!("origin/{base}")]);
+    if let Err(error) = worktree::fast_forward_if_clean(folder) {
+        eprintln!("swarm: the pull request merged upstream, but the local checkout could not fast-forward: {error:#}");
     }
     Ok(FinishOutcome::Merged { url: Some(url) })
 }
@@ -110,14 +111,14 @@ pub enum PrOutcome {
 /// pull request (GitHub `gh`) or merge request (GitLab `glab`) — or update the one already open.
 /// Never merges: the team reviews and merges it.
 pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<PrOutcome> {
-    let branch = wd.branch.as_deref().ok_or_else(|| anyhow!("this thread has no git branch of its own to push"))?;
+    let branch = wd.branch().ok_or_else(|| anyhow!("this thread has no git branch of its own to push"))?;
     let Some(base) = worktree::current_branch(folder) else {
         return Ok(PrOutcome::NeedsYou("the project folder is not on a branch, so there is no base for the PR".into()));
     };
     let Ok(remote) = git(folder, &["remote", "get-url", "origin"]) else {
         return Ok(PrOutcome::NeedsYou("the project has no remote named origin to push to".into()));
     };
-    let wt = std::path::PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+    let wt = wd.checked_git_branch()?;
     git(&wt, &["add", "-A"])?;
     if !run(&wt, "git", &["diff", "--cached", "--quiet"])?.0 {
         git(&wt, &["commit", "-q", "-m", title])?;
@@ -125,12 +126,14 @@ pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<P
     if let (false, out) = run(&wt, "git", &["push", "-q", "-u", "origin", branch])? {
         // no push access to origin (someone else's repo): use your GitHub fork, like `gh pr create` does
         if !remote.contains("gitlab") && is_push_denied(&out) {
-            return fork_pr(&wt, folder, branch, &base, title, body).map(|r| r.unwrap_or_else(|why| {
-                PrOutcome::NeedsYou(format!(
-                    "you can't push to origin ({}) and opening the PR from your fork failed: {why}",
-                    tail(&out, 2)
-                ))
-            }));
+            return fork_pr(&wt, folder, branch, &base, title, body).map(|r| {
+                r.unwrap_or_else(|why| {
+                    PrOutcome::NeedsYou(format!(
+                        "you can't push to origin ({}) and opening the PR from your fork failed: {why}",
+                        tail(&out, 2)
+                    ))
+                })
+            });
         }
         return Ok(PrOutcome::NeedsYou(format!("pushing {branch} failed: {}", tail(&out, 5))));
     }
@@ -138,7 +141,19 @@ pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<P
         let (ok, out) = run(
             &wt,
             "glab",
-            &["mr", "create", "--source-branch", branch, "--target-branch", &base, "--title", title, "--description", body, "--yes"],
+            &[
+                "mr",
+                "create",
+                "--source-branch",
+                branch,
+                "--target-branch",
+                &base,
+                "--title",
+                title,
+                "--description",
+                body,
+                "--yes",
+            ],
         )?;
         let url = out.split_whitespace().find(|w| w.starts_with("https://")).map(str::to_string);
         return Ok(match (ok, url) {
@@ -153,7 +168,8 @@ pub fn open_pr(wd: &Workdir, folder: &Path, title: &str, body: &str) -> Result<P
             return Ok(PrOutcome::Updated(url.lines().last().unwrap_or_default().to_string()));
         }
     }
-    let (ok, out) = run(&wt, "gh", &["pr", "create", "--head", branch, "--base", &base, "--title", title, "--body", body])?;
+    let (ok, out) =
+        run(&wt, "gh", &["pr", "create", "--head", branch, "--base", &base, "--title", title, "--body", body])?;
     if !ok {
         return Ok(PrOutcome::NeedsYou(format!("opening the pull request failed: {}", tail(&out, 5))));
     }
@@ -173,7 +189,14 @@ fn is_push_denied(out: &str) -> bool {
 /// Open the PR from the user's fork of origin: fork it if needed (`gh repo fork`), push the
 /// branch to the fork, and open (or find) the PR on origin with `--head <login>:<branch>`.
 /// `Ok(Err(why))` = couldn't (plain words).
-fn fork_pr(wt: &Path, folder: &Path, branch: &str, base: &str, title: &str, body: &str) -> Result<Result<PrOutcome, String>> {
+fn fork_pr(
+    wt: &Path,
+    folder: &Path,
+    branch: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+) -> Result<Result<PrOutcome, String>> {
     let first = |o: String| o.lines().last().unwrap_or_default().trim().to_string();
     let (ok, upstream) = run(folder, "gh", &["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])?;
     if !ok || upstream.trim().is_empty() {
@@ -206,14 +229,21 @@ fn fork_pr(wt: &Path, folder: &Path, branch: &str, base: &str, title: &str, body
         return Ok(Err(format!("pushing to your fork {fork} failed: {}", tail(&out, 3))));
     }
     let head = format!("{login}:{branch}");
-    if let (true, existing) = run(folder, "gh", &["pr", "list", "--repo", &upstream, "--head", branch, "--author", "@me", "--json", "url", "-q", ".[0].url"])? {
+    if let (true, existing) = run(
+        folder,
+        "gh",
+        &["pr", "list", "--repo", &upstream, "--head", branch, "--author", "@me", "--json", "url", "-q", ".[0].url"],
+    )? {
         let existing = first(existing);
         if existing.starts_with("http") {
             return Ok(Ok(PrOutcome::Updated(existing)));
         }
     }
-    let (ok, out) =
-        run(folder, "gh", &["pr", "create", "--repo", &upstream, "--head", &head, "--base", base, "--title", title, "--body", body])?;
+    let (ok, out) = run(
+        folder,
+        "gh",
+        &["pr", "create", "--repo", &upstream, "--head", &head, "--base", base, "--title", title, "--body", body],
+    )?;
     if !ok {
         return Ok(Err(format!("opening the pull request on {upstream} failed: {}", tail(&out, 3))));
     }
@@ -223,17 +253,21 @@ fn fork_pr(wt: &Path, folder: &Path, branch: &str, base: &str, title: &str, body
 /// Has the thread's branch (or its PR) been merged upstream? `Ok(None)` = merged;
 /// `Ok(Some(state))` = not yet, in plain words.
 pub fn merged_upstream(wd: &Workdir, folder: &Path, pr_url: Option<&str>) -> Result<Option<String>> {
-    let branch = wd.branch.as_deref().ok_or_else(|| anyhow!("this thread has no branch"))?;
+    let branch = wd.branch().ok_or_else(|| anyhow!("this thread has no branch"))?;
     if let Some(url) = pr_url.filter(|u| !u.is_empty()) {
         if let Ok((true, state)) = run(folder, "gh", &["pr", "view", url, "--json", "state", "-q", ".state"]) {
             let state = state.trim().to_uppercase();
-            return Ok(if state == "MERGED" { None } else { Some(format!("its pull request is {}", state.to_lowercase())) });
+            return Ok(if state == "MERGED" {
+                None
+            } else {
+                Some(format!("its pull request is {}", state.to_lowercase()))
+            });
         }
     }
     // no PR info: merged when the branch tip is in the base branch upstream (or locally)
     let base = worktree::current_branch(folder).unwrap_or_else(|| "main".into());
     let _ = git(folder, &["fetch", "-q", "origin", &base]);
-    let tip = git(folder, &["rev-parse", branch]).or_else(|_| git(&wd.path, &["rev-parse", "HEAD"]))?;
+    let tip = git(folder, &["rev-parse", branch]).or_else(|_| git(wd.path(), &["rev-parse", "HEAD"]))?;
     for target in [format!("origin/{base}"), base.clone()] {
         if run(folder, "git", &["merge-base", "--is-ancestor", &tip, &target])?.0 {
             return Ok(None);
@@ -247,7 +281,8 @@ fn gh_flow(dir: &Path, branch: &str, base: &str, title: &str, body: &str) -> Res
     let url = match run(dir, "gh", &["pr", "view", branch, "--json", "url", "-q", ".url"])? {
         (true, url) if !url.is_empty() => url.lines().last().unwrap_or_default().to_string(),
         _ => {
-            let (ok, out) = run(dir, "gh", &["pr", "create", "--head", branch, "--base", base, "--title", title, "--body", body])?;
+            let (ok, out) =
+                run(dir, "gh", &["pr", "create", "--head", branch, "--base", base, "--title", title, "--body", body])?;
             if !ok {
                 return Ok(Err(FinishOutcome::NeedsYou(format!("opening the pull request failed: {}", tail(&out, 5)))));
             }
@@ -258,7 +293,11 @@ fn gh_flow(dir: &Path, branch: &str, base: &str, title: &str, body: &str) -> Res
     let none = checks.contains("no checks reported");
     if !passed && !none {
         let mut log = checks;
-        let id = run(dir, "gh", &["run", "list", "--branch", branch, "--limit", "1", "--json", "databaseId", "-q", ".[0].databaseId"])?;
+        let id = run(
+            dir,
+            "gh",
+            &["run", "list", "--branch", branch, "--limit", "1", "--json", "databaseId", "-q", ".[0].databaseId"],
+        )?;
         if id.0 && !id.1.is_empty() {
             if let Ok((_, failed)) = run(dir, "gh", &["run", "view", id.1.trim(), "--log-failed"]) {
                 log.push('\n');
@@ -279,12 +318,26 @@ fn glab_flow(dir: &Path, branch: &str, base: &str, title: &str, body: &str) -> R
     let (ok, out) = run(
         dir,
         "glab",
-        &["mr", "create", "--source-branch", branch, "--target-branch", base, "--title", title, "--description", body, "--yes"],
+        &[
+            "mr",
+            "create",
+            "--source-branch",
+            branch,
+            "--target-branch",
+            base,
+            "--title",
+            title,
+            "--description",
+            body,
+            "--yes",
+        ],
     )?;
     let url = out.split_whitespace().find(|w| w.starts_with("https://")).map(str::to_string);
     let url = match (ok, url) {
         (_, Some(u)) => u,
-        (false, None) => return Ok(Err(FinishOutcome::NeedsYou(format!("opening the merge request failed: {}", tail(&out, 5))))),
+        (false, None) => {
+            return Ok(Err(FinishOutcome::NeedsYou(format!("opening the merge request failed: {}", tail(&out, 5)))))
+        }
         (true, None) => String::new(),
     };
     let (passed, log) = run(dir, "glab", &["ci", "status", "--branch", branch, "--live"])?;

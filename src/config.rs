@@ -451,9 +451,8 @@ fn merge(base: &mut toml::Value, over: toml::Value, key: &str) {
         (Array(b), Array(o)) if matches!(key, "harnesses" | "accounts" | "remotes") => {
             for item in o {
                 let id = item.get("id").and_then(|i| i.as_str()).map(str::to_owned);
-                let existing = id
-                    .as_ref()
-                    .and_then(|id| b.iter_mut().find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id)));
+                let existing =
+                    id.as_ref().and_then(|id| b.iter_mut().find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id)));
                 match existing {
                     Some(e) => merge(e, item, ""),
                     None => b.push(item),
@@ -496,11 +495,7 @@ impl Config {
     pub fn siblings(&self, id: &str) -> Vec<&HarnessDef> {
         let Some(cur) = self.harness(id) else { return Vec::new() };
         let fam = cur.family_id();
-        let mut out: Vec<&HarnessDef> = self
-            .harnesses
-            .iter()
-            .filter(|h| h.id != id && h.family_id() == fam)
-            .collect();
+        let mut out: Vec<&HarnessDef> = self.harnesses.iter().filter(|h| h.id != id && h.family_id() == fam).collect();
         // Prefer accounts marked default, then other named accounts, then the base harness.
         out.sort_by_key(|h| {
             let is_def = self.accounts.iter().any(|a| a.id == h.id && a.default);
@@ -514,8 +509,7 @@ impl Config {
     fn materialize_accounts(&mut self) {
         // Strip any previously materialized account profiles or managed remotes before rebuilding.
         let remote_ids: Vec<String> = self.remotes.iter().map(|r| r.id.clone()).collect();
-        self.harnesses
-            .retain(|h| h.base_harness.is_none() && !remote_ids.iter().any(|rid| rid == &h.id));
+        self.harnesses.retain(|h| h.base_harness.is_none() && !remote_ids.iter().any(|rid| rid == &h.id));
         for rem in &self.remotes {
             if self.harnesses.iter().any(|h| h.id == rem.id) {
                 continue;
@@ -602,14 +596,20 @@ impl Config {
     }
 
     pub fn load() -> Result<Config> {
-        Self::load_with_extras(&crate::paths::config_file(), &crate::paths::accounts_file(), &crate::paths::remotes_file())
+        Self::load_with_extras(
+            &crate::paths::config_file(),
+            &crate::paths::accounts_file(),
+            &crate::paths::remotes_file(),
+        )
     }
 
     pub fn load_from(user_file: &std::path::Path) -> Result<Config> {
         let mut base: toml::Value = toml::from_str(DEFAULT_TOML).context("built-in default config is invalid")?;
         if user_file.exists() {
-            let text = std::fs::read_to_string(user_file).with_context(|| format!("reading {}", user_file.display()))?;
-            let over: toml::Value = toml::from_str(&text).with_context(|| format!("parsing {}", user_file.display()))?;
+            let text =
+                std::fs::read_to_string(user_file).with_context(|| format!("reading {}", user_file.display()))?;
+            let over: toml::Value =
+                toml::from_str(&text).with_context(|| format!("parsing {}", user_file.display()))?;
             merge(&mut base, over, "");
         }
         let mut cfg: Config = base.try_into().context("invalid swarm config")?;
@@ -680,9 +680,7 @@ impl Config {
         };
 
         if coordinator.is_some() || permission_policy.is_some() {
-            let entry = root
-                .entry("defaults".to_string())
-                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            let entry = root.entry("defaults".to_string()).or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
             if !entry.is_table() {
                 *entry = toml::Value::Table(toml::map::Map::new());
             }
@@ -701,9 +699,7 @@ impl Config {
         }
 
         if let Some(h) = handle.map(|s| s.trim().trim_start_matches('@')).filter(|s| !s.is_empty()) {
-            let entry = root
-                .entry("share".to_string())
-                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            let entry = root.entry("share".to_string()).or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
             if !entry.is_table() {
                 *entry = toml::Value::Table(toml::map::Map::new());
             }
@@ -713,9 +709,8 @@ impl Config {
         }
 
         let body = toml::to_string_pretty(&toml::Value::Table(root)).context("serializing swarm config")?;
-        let out = format!(
-            "# swarm config — edit anytime or re-run `swarm setup` (Ctrl+K → Run setup wizard).\n\n{body}"
-        );
+        let out =
+            format!("# swarm config — edit anytime or re-run `swarm setup` (Ctrl+K → Run setup wizard).\n\n{body}");
         std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }

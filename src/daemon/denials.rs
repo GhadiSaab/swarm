@@ -3,6 +3,8 @@
 //! "Operation cancelled by user" when a permission is rejected; this module recognizes that
 //! false cancellation and builds the follow-up prompt that resumes the turn.
 
+use crate::agent::TransportStop;
+
 /// How many times one turn is resumed after policy refusals before giving up.
 pub const MAX_CONTINUATIONS: u32 = 3;
 
@@ -48,22 +50,22 @@ impl Denials {
 
     /// One-line note shown in transcripts for a refusal.
     pub fn note(title: &str, reason: &str) -> String {
-        let reason = reason.strip_prefix(crate::agent::POLICY_PREFIX).map(|r| r.trim_start_matches([':', ' '])).unwrap_or(reason);
+        let reason = reason
+            .strip_prefix(crate::agent::POLICY_PREFIX)
+            .map(|r| r.trim_start_matches([':', ' ']))
+            .unwrap_or(reason);
         format!("⊘ Blocked `{}` — {reason}", title.trim())
     }
 }
 
 fn is_cancel_text(t: &str) -> bool {
     let l = t.to_lowercase();
-    l.contains("cancelled by user") || l.contains("canceled by user") || l.contains("operation cancelled")
-        || l.contains("operation canceled") || l.contains("aborted by user") || l.contains("request was aborted")
-}
-
-/// True when a turn ended as a cancellation the user never asked for (the harness turned a
-/// policy rejection into "Operation cancelled by user", or reported stop reason `cancelled`).
-pub fn is_false_cancel(stop_reason: Option<&str>, problems: &[String]) -> bool {
-    let cancelled_stop = stop_reason.is_some_and(|r| r.eq_ignore_ascii_case("cancelled") || r.eq_ignore_ascii_case("canceled"));
-    cancelled_stop || problems.iter().any(|p| is_cancel_text(p))
+    l.contains("cancelled by user")
+        || l.contains("canceled by user")
+        || l.contains("operation cancelled")
+        || l.contains("operation canceled")
+        || l.contains("aborted by user")
+        || l.contains("request was aborted")
 }
 
 /// The last non-empty line of the agent's text this prompt, when it is a cancellation notice
@@ -88,21 +90,66 @@ pub fn strip_trailing_cancel(text: &mut String) {
     *text = lines.join("\n");
 }
 
-/// Whether to resume this turn: the user did not interrupt, a refusal happened that the agent
-/// hasn't been told about, and the harness reported a cancellation — as a stop reason, an
-/// error, or the reply's last line (`prompt_text`: what the agent wrote this prompt).
-pub fn should_continue(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    PolicyDenied,
+    UserCancelled,
+    UnexpectedCancellation,
+    TimedOut,
+    Failed,
+}
+
+impl TurnOutcome {
+    pub fn classify(
+        denials: &Denials,
+        user_interrupted: bool,
+        stop: Option<&TransportStop>,
+        problems: &[String],
+        prompt_text: &str,
+    ) -> Self {
+        if user_interrupted {
+            return Self::UserCancelled;
+        }
+        if matches!(stop, Some(TransportStop::TimedOut)) {
+            return Self::TimedOut;
+        }
+        let cancelled = matches!(stop, Some(TransportStop::Cancelled(_)))
+            || problems.iter().any(|problem| is_cancel_text(problem))
+            || trailing_cancel_line(prompt_text);
+        if cancelled && !denials.list.is_empty() {
+            return Self::PolicyDenied;
+        }
+        match stop {
+            Some(TransportStop::TimedOut) => Self::TimedOut,
+            _ if cancelled => Self::UnexpectedCancellation,
+            Some(TransportStop::Failed) => Self::Failed,
+            _ if !problems.is_empty() => Self::Failed,
+            Some(TransportStop::Completed(_)) | None => Self::Completed,
+            Some(TransportStop::Cancelled(_)) => Self::UnexpectedCancellation,
+        }
+    }
+
+    pub fn can_resume(self, denials: &Denials, used: u32) -> bool {
+        self == Self::PolicyDenied && used < MAX_CONTINUATIONS && denials.has_unexplained()
+    }
+}
+
+pub fn remove_cancellation_messages(problems: &mut Vec<String>) {
+    problems.retain(|problem| !is_cancel_text(problem));
+}
+
+#[cfg(test)]
+fn should_continue(
     denials: &Denials,
     user_interrupted: bool,
-    stop_reason: Option<&str>,
+    stop: Option<&str>,
     problems: &[String],
     prompt_text: &str,
     used: u32,
 ) -> bool {
-    !user_interrupted
-        && used < MAX_CONTINUATIONS
-        && denials.has_unexplained()
-        && (is_false_cancel(stop_reason, problems) || trailing_cancel_line(prompt_text))
+    let stop = stop.map(|reason| TransportStop::from_provider(reason.to_owned()));
+    TurnOutcome::classify(denials, user_interrupted, stop.as_ref(), problems, prompt_text).can_resume(denials, used)
 }
 
 #[cfg(test)]

@@ -132,10 +132,9 @@ press Down; press Enter
 wait_for 'on Fake Codex ▾' 5 || fail "↓ + Enter did not open the active Codex card"
 assert_screen '◆ Offline mode' || fail "card opened the wrong thread"
 wait_for 'add offline mode' 5 || fail "codex task not shown"
-# on a working thread the first Esc interrupts its turn (agent-teams control); the next goes back
-if screen | grep -q 'esc interrupt'; then press Escape; sleep 0.3; fi
-press Escape
-wait_for 'coordinator: fake-coord ▾' 5 || fail "Esc did not return to the project"
+# The back link returns without interrupting the still-running thread.
+click_at '← Thread demo' || fail "Codex thread back link not clickable"
+wait_for 'coordinator: fake-coord ▾' 5 || fail "back link did not return to the project"
 
 # 6. the result message's Open thread button opens that thread
 r="$(screen | grep -n '✔ Thread "Mobile sync bug" finished' | tail -1 | cut -d: -f1)"

@@ -5,31 +5,15 @@
 //! idle ones at the start of their next turn.
 use super::{coordinator, threads, State};
 use crate::ipc::Event;
+use crate::protocol::Mail;
 use crate::store::{Role, Thread, ThreadStatus};
 use anyhow::{anyhow, bail, Result};
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Names that always mean something else.
 const RESERVED: &[&str] = &["lead", "all", "team", "everyone", "user", "you", "coordinator", "me"];
-
-/// One mailbox message as shown to people and agents.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Mail {
-    pub id: i64,
-    pub project_id: i64,
-    /// canonical sender: `@lead`, `@user`, or `#N`
-    pub from: String,
-    /// canonical recipient: `@lead`, `@all`, or `#N`
-    pub to: String,
-    /// "#2 @api" / "@lead" / "you"
-    pub from_label: String,
-    pub to_label: String,
-    pub body: String,
-    pub created_at: i64,
-}
 
 /// Who sends a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +85,8 @@ pub fn unique_role(st: &State, project: i64, base: &str, exclude: Option<i64>) -
 /// Give thread `id` the role `raw` (made unique). Returns the role it got.
 pub fn set_role(st: &State, id: i64, raw: &str) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
-    let base = normalize_role(raw).ok_or_else(|| anyhow!("`{raw}` can't be a teammate name (use letters, digits, dashes)"))?;
+    let base =
+        normalize_role(raw).ok_or_else(|| anyhow!("`{raw}` can't be a teammate name (use letters, digits, dashes)"))?;
     let role = unique_role(st, t.project_id, &base, Some(id));
     st.db().conn.execute("UPDATE threads SET role = ?1 WHERE id = ?2", params![role, id])?;
     threads::changed_pub(st, id);
@@ -127,17 +112,9 @@ pub fn resolve(st: &State, project: i64, raw: &str) -> Result<Target> {
     match found {
         Some(t) => Ok(Target::Thread(t)),
         None => {
-            let names: Vec<String> = st
-                .db()
-                .threads(project)?
-                .iter()
-                .filter_map(|t| t.role.as_ref().map(|r| format!("@{r}")))
-                .collect();
-            bail!(
-                "no teammate named {r} (team: @lead{}{})",
-                if names.is_empty() { "" } else { ", " },
-                names.join(", ")
-            )
+            let names: Vec<String> =
+                st.db().threads(project)?.iter().filter_map(|t| t.role.as_ref().map(|r| format!("@{r}"))).collect();
+            bail!("no teammate named {r} (team: @lead{}{})", if names.is_empty() { "" } else { ", " }, names.join(", "))
         }
     }
 }
@@ -233,9 +210,13 @@ pub async fn send(st: &Arc<State>, project: i64, from: Sender, to: &str, body: &
                 Sender::Thread(_) => {}
             }
             let m = store(st, project, &from_canon, "@lead", body)?;
-            if let Some(chat) =
-                coordinator::post(st, project, None, Role::System, &format!("✉ {from_label} → @lead: {}", short(body, 240)))
-            {
+            if let Some(chat) = coordinator::post(
+                st,
+                project,
+                None,
+                Role::System,
+                &format!("✉ {from_label} → @lead: {}", short(body, 240)),
+            ) {
                 coordinator::deliver_report(
                     st,
                     project,
@@ -253,7 +234,13 @@ pub async fn send(st: &Arc<State>, project: i64, from: Sender, to: &str, body: &
                 bail!("a thread can't message itself");
             }
             let m = store(st, project, &from_canon, &format!("#{}", t.number), body)?;
-            coordinator::post(st, project, Some(t.id), Role::System, &format!("✉ {from_label} → {}: {}", label(&t), short(body, 240)));
+            coordinator::post(
+                st,
+                project,
+                Some(t.id),
+                Role::System,
+                &format!("✉ {from_label} → {}: {}", label(&t), short(body, 240)),
+            );
             let text = match from {
                 Sender::User => body.to_string(),
                 _ => format!(
@@ -266,8 +253,13 @@ pub async fn send(st: &Arc<State>, project: i64, from: Sender, to: &str, body: &
         }
         Target::All => {
             let m = store(st, project, &from_canon, "@all", body)?;
-            let chat =
-                coordinator::post(st, project, None, Role::System, &format!("📣 {from_label} → @all: {}", short(body, 240)));
+            let chat = coordinator::post(
+                st,
+                project,
+                None,
+                Role::System,
+                &format!("📣 {from_label} → @all: {}", short(body, 240)),
+            );
             let text = format!("📣 Broadcast from {from_label}:\n{body}");
             let mut now_count = 0;
             let mut later = 0;
@@ -286,9 +278,16 @@ pub async fn send(st: &Arc<State>, project: i64, from: Sender, to: &str, body: &
                 }
             }
             if let (Sender::Thread(_), Some(chat)) = (from, chat) {
-                coordinator::deliver_report(st, project, chat.id, format!("[Broadcast from {from_label} to the team]\n{body}"));
+                coordinator::deliver_report(
+                    st,
+                    project,
+                    chat.id,
+                    format!("[Broadcast from {from_label} to the team]\n{body}"),
+                );
             }
-            Ok(json!({ "sent": true, "to": "@all", "delivered_now": now_count, "queued_for_idle": later, "mail_id": m.id }))
+            Ok(
+                json!({ "sent": true, "to": "@all", "delivered_now": now_count, "queued_for_idle": later, "mail_id": m.id }),
+            )
         }
     }
 }

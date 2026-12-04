@@ -2,6 +2,7 @@
 //! (`Request::Tool`). Each returns a small JSON value the coordinator reads.
 use super::{coordinator, projects, tasks, team, threads, State};
 use crate::ipc::Event;
+use crate::protocol::{Caller, Dependencies, TaskNumber, ToolCall};
 use crate::store::Role;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -30,89 +31,57 @@ fn id_arg(st: &State, project: i64, args: &Value, key: &str) -> Result<i64> {
     }
 }
 
-/// A task number argument: `3`, `"3"`, or `"T3"`.
 fn task_arg(args: &Value, key: &str) -> Result<i64> {
-    match args.get(key) {
-        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| anyhow!("`{key}` must be a whole number")),
-        Some(Value::String(s)) => s
-            .trim()
-            .trim_start_matches(['T', 't', '#'])
-            .parse()
-            .map_err(|_| anyhow!("`{key}` must be a task number like 3 or T3")),
-        _ => Err(anyhow!("missing `{key}` (task number)")),
-    }
+    let raw = args.get(key).ok_or_else(|| anyhow!("missing `{key}` (a task number like 3 or T3)"))?;
+    Ok(serde_json::from_value::<TaskNumber>(raw.clone())?.0)
 }
 
-/// Dependency list: `[1, 2]`, `["T1","T2"]`, or `"T1, T2"`.
 fn deps_arg(args: &Value) -> Result<Option<Vec<i64>>> {
-    let parse = |s: &str| s.trim().trim_start_matches(['T', 't', '#']).parse::<i64>().map_err(|_| anyhow!("bad task number `{s}`"));
-    match args.get("depends_on") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| match v {
-                Value::Number(n) => n.as_i64().ok_or_else(|| anyhow!("bad task number")),
-                Value::String(s) => parse(s),
-                _ => Err(anyhow!("bad task number")),
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(Some(vec![])),
-        Some(Value::String(s)) => s.split(',').map(parse).collect::<Result<Vec<_>>>().map(Some),
-        Some(Value::Number(n)) => Ok(Some(vec![n.as_i64().unwrap_or(0)])),
-        _ => Err(anyhow!("`depends_on` must be a list of task numbers")),
-    }
+    args.get("depends_on")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<Dependencies>(value.clone()).map(|deps| deps.0))
+        .transpose()
+        .map_err(Into::into)
 }
 
-/// Tools a worker thread may call (the rest are the lead's).
-const THREAD_TOOLS: &[&str] = &[
-    "list_threads",
-    "read_thread",
-    "message_thread",
-    "ask_coordinator",
-    "list_tasks",
-    "claim_task",
-    "complete_task",
-    "update_task",
-    "send_message",
-    "read_mailbox",
-];
-
-pub async fn call(
-    st: &Arc<State>,
-    project: i64,
-    from_thread: Option<i64>,
-    name: &str,
-    args: &Value,
-) -> Result<Value> {
-    st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
-    if from_thread.is_some() && !THREAD_TOOLS.contains(&name) {
-        bail!("threads may only call {}", THREAD_TOOLS.join(", "));
+pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call: ToolCall) -> Result<Value> {
+    let caller = if from_thread.is_some() { Caller::Worker } else { Caller::Lead };
+    if !call.allowed_for(caller) {
+        match caller {
+            Caller::Lead => bail!("only worker threads may call {}", call.name()),
+            Caller::Worker => {
+                let allowed = ToolCall::advertised(caller).into_iter().collect::<Vec<_>>().join(", ");
+                bail!("threads may only call {allowed}; {} is a lead tool", call.name());
+            }
+        }
     }
-    if from_thread.is_none() && name == "ask_coordinator" {
-        bail!("only worker threads may call ask_coordinator");
+    {
+        let db = st.db();
+        db.project(project).map_err(|_| anyhow!("no project {project}"))?;
+        if let Some(thread) = from_thread {
+            if db.thread(thread)?.project_id != project {
+                bail!("thread {thread} does not belong to project {project}");
+            }
+        }
     }
-    match name {
-        "start_thread" => {
+    match call {
+        ToolCall::StartThread(args) => {
             let max_hops = st.cfg().defaults.max_auto_hops;
             st.coordinators.consume_auto_hop(project, max_hops)?;
-            let model = args.get("model").and_then(Value::as_str);
-            let effort = args.get("effort").and_then(Value::as_str);
-            let readonly = args.get("readonly").and_then(Value::as_bool).unwrap_or(false);
             let opts = threads::StartOpts {
-                role: args.get("name").and_then(Value::as_str).map(str::to_string),
-                plan: args.get("plan").and_then(Value::as_bool).unwrap_or(false),
-                task_number: args.get("task_id").map(|_| task_arg(args, "task_id")).transpose()?,
+                role: args.name,
+                plan: args.plan.unwrap_or(false),
+                task_number: args.task_id.map(|number| number.0),
             };
             let t = threads::start(
                 st,
                 project,
-                str_arg(args, "title")?,
-                str_arg(args, "harness")?,
-                str_arg(args, "task")?,
-                model,
-                effort,
-                readonly,
+                &args.title,
+                &args.harness,
+                &args.task,
+                args.model.as_deref(),
+                args.effort.as_deref(),
+                args.readonly.unwrap_or(false),
                 Role::Coordinator,
                 opts,
             )?;
@@ -130,7 +99,7 @@ pub async fn call(
             }
             Ok(out)
         }
-        "message_thread" => {
+        ToolCall::MessageThread(ref args) => {
             let target = id_arg(st, project, args, "thread_id")?;
             let text = str_arg(args, "text")?;
             if from_thread.is_none() {
@@ -147,11 +116,11 @@ pub async fn call(
                 threads::Delivery::Started => Ok(json!({ "queued": false })),
             }
         }
-        "ask_coordinator" => {
+        ToolCall::AskCoordinator(ref args) => {
             let src_id = from_thread.ok_or_else(|| anyhow!("ask_coordinator requires a thread context"))?;
             threads::ask_coordinator(st, project, src_id, str_arg(args, "question")?)
         }
-        "list_threads" => {
+        ToolCall::ListThreads(_) => {
             let db = st.db();
             let mut list: Vec<Value> = db
                 .threads(project)?
@@ -191,7 +160,7 @@ pub async fn call(
             }
             Ok(Value::Array(list))
         }
-        "read_thread" => {
+        ToolCall::ReadThread(ref args) => {
             if let Some((owner, num)) = peer_ref_arg(args, "thread_id") {
                 let pt = st
                     .db()
@@ -233,7 +202,7 @@ pub async fn call(
                 "awaiting_coordinator": threads::is_awaiting_coordinator(st, t.id),
             }))
         }
-        "diff_thread" => {
+        ToolCall::DiffThread(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let folder = st.db().project(project)?.folder;
             let diff_text = threads::diff_text(&t, &folder).await?;
@@ -246,21 +215,21 @@ pub async fn call(
                 "diff": diff_text,
             }))
         }
-        "stop_thread" => {
+        ToolCall::StopThread(ref args) => {
             threads::stop(st, project, id_arg(st, project, args, "thread_id")?).await?;
             Ok(json!({ "stopped": true }))
         }
-        "update_memory" => {
+        ToolCall::UpdateMemory(ref args) => {
             let text = str_arg(args, "text")?;
             coordinator::write_memory(st, project, text)?;
             Ok(json!({ "saved": true, "chars": text.chars().count() }))
         }
-        "rename_project" => {
+        ToolCall::RenameProject(ref args) => {
             let name = rename(st, project, str_arg(args, "name")?)?;
             Ok(json!({ "name": name }))
         }
-        "list_tasks" => Ok(json!({ "tasks": tasks::list(st, project)? })),
-        "add_task" => {
+        ToolCall::ListTasks(_) => Ok(json!({ "tasks": tasks::list(st, project)? })),
+        ToolCall::AddTask(ref args) => {
             let assignee = match args.get("assignee").filter(|v| !v.is_null()) {
                 Some(v) => Some(threads::get(st, project, team::thread_number(st, project, v)?)?.id),
                 None => None,
@@ -277,65 +246,73 @@ pub async fn call(
             )?;
             Ok(json!({ "task": t }))
         }
-        "update_task" => {
-            let number = task_arg(args, "task_id")?;
-            let status = args
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| tasks::TaskStatus::parse(s).ok_or_else(|| anyhow!("unknown status `{s}` (pending, in_progress, blocked, done)")))
-                .transpose()?;
+        ToolCall::UpdateTask(args) => {
+            let number = args.task_id.0;
+            let status = args.status.map(|status| status.0);
             if let Some(src) = from_thread {
-                // teammates update their own task's progress; the board's shape is the lead's
                 let t = tasks::get(st, project, number)?;
                 if t.assignee != Some(src) {
                     bail!("T{number} isn't yours — claim it first, or ask the lead");
                 }
-                if args.get("title").is_some() || args.get("depends_on").is_some() || args.get("assignee").is_some() {
+                if args.title.is_some() || args.detail.is_some() || args.depends_on.is_some() || args.assignee.is_some()
+                {
                     bail!("teammates may change only status, note, and result of their task");
                 }
             }
-            let assignee = match args.get("assignee") {
+            let assignee = match args.assignee {
                 None => None,
-                Some(Value::Null) => Some(None),
-                Some(Value::String(s)) if s.trim().is_empty() || s.trim() == "none" => Some(None),
-                Some(v) => Some(Some(threads::get(st, project, team::thread_number(st, project, v)?)?.id)),
+                Some(None) => Some(None),
+                Some(Some(reference)) if reference.is_unassigned() => Some(None),
+                Some(Some(reference)) => {
+                    let v = serde_json::to_value(reference)?;
+                    Some(Some(threads::get(st, project, team::thread_number(st, project, &v)?)?.id))
+                }
             };
-            let patch = tasks::TaskPatch {
-                title: args.get("title").and_then(Value::as_str).map(str::to_string),
-                detail: args.get("detail").and_then(Value::as_str).map(str::to_string),
+            let patch = crate::protocol::TaskPatch {
+                title: args.title,
+                detail: args.detail,
                 status,
-                depends_on: deps_arg(args)?,
+                depends_on: args.depends_on.map(|deps| deps.0),
                 assignee,
-                note: args.get("note").and_then(Value::as_str).map(str::to_string),
-                result: args.get("result").and_then(Value::as_str).map(str::to_string),
+                note: args.note,
+                result: args.result,
             };
             let t = tasks::update(st, project, number, patch)?;
-            if status == Some(tasks::TaskStatus::Blocked) {
-                let who = from_thread.and_then(|id| st.db().thread(id).ok()).map(|t| team::label(&t)).unwrap_or_else(|| "@lead".into());
+            if status == Some(crate::protocol::TaskStatus::Blocked) {
+                let who = from_thread
+                    .and_then(|id| st.db().thread(id).ok())
+                    .map(|t| team::label(&t))
+                    .unwrap_or_else(|| "@lead".into());
                 coordinator::post(
                     st,
                     project,
                     None,
                     Role::System,
-                    &format!("📋 T{} \"{}\" is blocked ({who}): {}", t.number, t.title, t.note.clone().unwrap_or_default()),
+                    &format!(
+                        "📋 T{} \"{}\" is blocked ({who}): {}",
+                        t.number,
+                        t.title,
+                        t.note.clone().unwrap_or_default()
+                    ),
                 );
             }
             Ok(json!({ "task": t }))
         }
-        "delete_task" => {
+        ToolCall::DeleteTask(ref args) => {
             let number = task_arg(args, "task_id")?;
             tasks::delete(st, project, number)?;
             Ok(json!({ "deleted": number }))
         }
-        "claim_task" => {
-            let src = from_thread.ok_or_else(|| anyhow!("only threads claim tasks — the lead assigns them with add_task/update_task"))?;
+        ToolCall::ClaimTask(ref args) => {
+            let src = from_thread
+                .ok_or_else(|| anyhow!("only threads claim tasks — the lead assigns them with add_task/update_task"))?;
             let want = args.get("task_id").filter(|v| !v.is_null()).map(|_| task_arg(args, "task_id")).transpose()?;
             match tasks::claim(st, project, src, want)? {
                 Some(t) => Ok(json!({ "claimed": true, "task": t, "instructions": tasks::task_prompt(&t) })),
                 None => Ok(json!({ "claimed": false, "note": "no ready task on the board right now" })),
             }
         }
-        "complete_task" => {
+        ToolCall::CompleteTask(ref args) => {
             let number = task_arg(args, "task_id")?;
             if let Some(src) = from_thread {
                 let t = tasks::get(st, project, number)?;
@@ -346,7 +323,7 @@ pub async fn call(
             let t = tasks::complete(st, project, number, args.get("result").and_then(Value::as_str).unwrap_or(""))?;
             Ok(json!({ "task": t }))
         }
-        "send_message" => {
+        ToolCall::SendMessage(ref args) => {
             let from = match from_thread {
                 Some(id) => team::Sender::Thread(id),
                 None => {
@@ -355,30 +332,33 @@ pub async fn call(
                     team::Sender::Lead
                 }
             };
-            let to = args.get("to").and_then(Value::as_str).ok_or_else(|| anyhow!("missing `to` (@name, #N, @lead, or @all)"))?;
+            let to = args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing `to` (@name, #N, @lead, or @all)"))?;
             team::send(st, project, from, to, str_arg(args, "text")?).await
         }
-        "read_mailbox" => {
+        ToolCall::ReadMailbox(_) => {
             let who = from_thread.map(team::Sender::Thread).unwrap_or(team::Sender::Lead);
             Ok(json!({ "team": team::roster(st, project), "messages": team::mailbox(st, project, who, 30)? }))
         }
-        "approve_plan" => {
+        ToolCall::ApprovePlan(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let note = threads::approve_plan(st, t.id, args.get("note").and_then(Value::as_str), "the lead")?;
             Ok(json!({ "approved": true, "note": note }))
         }
-        "reject_plan" => {
+        ToolCall::RejectPlan(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let note = threads::revise_plan(st, t.id, str_arg(args, "feedback")?, "the lead").await?;
             Ok(json!({ "revising": true, "note": note }))
         }
-        "open_pr" => {
+        ToolCall::OpenPr(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let note = threads::open_pr(st, t.id).await?;
             Ok(json!({ "pushed": true, "note": note }))
         }
-        "inspect_thread" => threads::inspect(st, project, id_arg(st, project, args, "thread_id")?),
-        "switch_thread" => {
+        ToolCall::InspectThread(ref args) => threads::inspect(st, project, id_arg(st, project, args, "thread_id")?),
+        ToolCall::SwitchThread(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let harness = args.get("harness").and_then(Value::as_str);
             let model = args.get("model").and_then(Value::as_str);
@@ -389,7 +369,7 @@ pub async fn call(
             let note = threads::switch(st, t.id, harness, model, reason).await?;
             Ok(json!({ "switched": true, "note": note }))
         }
-        "archive_thread" => {
+        ToolCall::ArchiveThread(ref args) => {
             // `thread_id` may be a number, or "done" / "finished" / "stale" for every such thread
             if let Some(which) = args.get("thread_id").and_then(Value::as_str).map(|s| s.trim().to_lowercase()) {
                 if matches!(which.as_str(), "done" | "finished" | "all" | "stale" | "dead") {
@@ -402,17 +382,16 @@ pub async fn call(
             let note = threads::archive(st, t.id).await?;
             Ok(json!({ "archived": [t.number], "note": note }))
         }
-        "delete_thread" => {
+        ToolCall::DeleteThread(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             let note = threads::delete(st, t.id, force).await?;
             Ok(json!({ "deleted": t.number, "note": note }))
         }
-        "mark_needs_you" => {
+        ToolCall::MarkNeedsYou(ref args) => {
             threads::mark_needs_you(st, project, id_arg(st, project, args, "thread_id")?, str_arg(args, "question")?)?;
             Ok(json!({ "status": "needs_you" }))
         }
-        other => bail!("unknown tool `{other}`"),
     }
 }
 

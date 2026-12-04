@@ -84,14 +84,14 @@ coord_dir="$XDG_DATA_HOME/swarm/projects/$pid/coordinator"
 grep -qx "cwd=$coord_dir" "$flog" || fail "coordinator session cwd is not its own folder: $(cat "$flog")"
 grep -qx "proc_cwd=$coord_dir" "$flog" || fail "coordinator process cwd is not its own folder"
 
-# 3. the next message reuses the same agent; the stale chunk from the cancelled turn
-#    (sent 1.5 s after the cancel) must not leak into the new turn
+# 3. idle timeout permits one reconnect. The next message reuses the replacement
+#    session, and cancellation chunks from either attempt must stay out of chat.
 type_text "second message"; press Enter
 wait_for 'fake-a heard: second message' 15 || fail "second reply missing"
 sleep 2
 screen | grep -q 'LATE-LEAK' && fail "late chunk of the cancelled turn leaked into the next turn"
 db "select body from messages" | grep -q 'LATE-LEAK' && fail "late chunk stored"
-[ "$(grep -c '^cwd=' "$flog")" = 1 ] || fail "coordinator was restarted instead of reused"
+[ "$(grep -c '^cwd=' "$flog")" = 2 ] || fail "expected one coordinator reconnect: $(cat "$flog")"
 wait_db "select body from messages where project_id=$pid and role='coordinator' order by id desc limit 1" \
   '^fake-a heard: second message$' 5 || fail "final coordinator body not persisted"
 screen | grep -q 'coordinator is working' && fail "busy indicator stuck after the turn ended"

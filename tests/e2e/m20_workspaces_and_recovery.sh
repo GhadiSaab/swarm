@@ -71,7 +71,8 @@ type_text 'CALL start_thread {"title":"Shared deps","harness":"fake-dev","task":
 press Enter
 wait_for '← Projects' 10 || fail "project not opened"
 pid="$(ctl projects | jq -r '.projects[0].id')"
-wait_cmd 20 '[ "$(status_of 1 status)" = done ]' || fail "thread #1 did not finish: $(ctl threads "$pid")"
+wait_cmd 20 '[ "$(status_of 1 status)" = needs_you ] && [ "$(status_of 1 budget_state)" = 2 ]' \
+  || fail "thread #1 did not pause at its token budget: $(ctl threads "$pid")"
 wt="$(status_of 1 workdir)"
 
 # ---- 1. shared dependency folder, invisible to git; disk usage

@@ -145,23 +145,17 @@ impl SetupScreen {
         self.busy = None;
 
         // Keep user's already-picked coordinator on Re-scan if still valid; otherwise pick best ready.
-        let keep = !first_load
-            && self
-                .harnesses
-                .iter()
-                .any(|h| h.id == self.coordinator && h.available && h.coordinator);
+        let keep =
+            !first_load && self.harnesses.iter().any(|h| h.id == self.coordinator && h.available && h.coordinator);
         if !keep {
-            self.coordinator = if self
-                .harnesses
-                .iter()
-                .any(|h| h.id == info.default_coordinator && h.available && h.coordinator)
-            {
-                info.default_coordinator.clone()
-            } else if let Some(first) = self.harnesses.iter().find(|h| h.available && h.coordinator) {
-                first.id.clone()
-            } else {
-                info.default_coordinator.clone()
-            };
+            self.coordinator =
+                if self.harnesses.iter().any(|h| h.id == info.default_coordinator && h.available && h.coordinator) {
+                    info.default_coordinator.clone()
+                } else if let Some(first) = self.harnesses.iter().find(|h| h.available && h.coordinator) {
+                    first.id.clone()
+                } else {
+                    info.default_coordinator.clone()
+                };
         }
         if let Some(pos) = self.harnesses.iter().position(|h| h.id == self.coordinator) {
             self.cursor = pos;
@@ -222,17 +216,15 @@ impl SetupScreen {
     }
 
     fn submit_finish(&mut self) -> SetupAction {
-        let handle = self
-            .handle_input
-            .text()
-            .trim()
-            .trim_start_matches('@')
-            .to_string();
+        let handle = self.handle_input.text().trim().trim_start_matches('@').to_string();
         let handle = if handle.is_empty() { crate::share::default_handle() } else { handle };
         let join_invite = if self.join_mode {
             let inv = self.invite_input.text().trim().to_string();
             if inv.is_empty() {
-                self.set_notice("Paste your friend's invite link (swarm+wss://…#…) or switch to Start fresh.".into(), true);
+                self.set_notice(
+                    "Paste your friend's invite link (swarm+wss://…#…) or switch to Start fresh.".into(),
+                    true,
+                );
                 return SetupAction::None;
             }
             if let Err(e) = crate::share::parse_invite(&inv) {
@@ -452,7 +444,12 @@ impl SetupScreen {
         buf.set_style(area, theme::base());
 
         if area.width < 46 || area.height < 16 {
-            put_centered(buf, area, area.y + area.height / 2, &vec![("✧ swarm setup — widen terminal", theme::bold(theme::GOLD))]);
+            put_centered(
+                buf,
+                area,
+                area.y + area.height / 2,
+                &vec![("✧ swarm setup — widen terminal", theme::bold(theme::GOLD))],
+            );
             return;
         }
 
@@ -472,10 +469,7 @@ impl SetupScreen {
 
         Clear.render(card, buf);
         buf.set_style(card, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::BORDER))
-            .render(card, buf);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::BORDER)).render(card, buf);
 
         let ix = card.x + 3;
         let right = card.right().saturating_sub(3);
@@ -483,13 +477,7 @@ impl SetupScreen {
 
         // Header: ✧ Welcome to swarm                          Step tabs: 1 Agents · 2 Preferences · 3 Start
         let hy = card.y + 1;
-        put(
-            buf,
-            ix,
-            hy,
-            right,
-            &vec![("✧ ", theme::bold(theme::GOLD)), ("Welcome to swarm", theme::bold(theme::FG))],
-        );
+        put(buf, ix, hy, right, &vec![("✧ ", theme::bold(theme::GOLD)), ("Welcome to swarm", theme::bold(theme::FG))]);
 
         let skip_lbl = "Skip (esc)";
         let sw = width(skip_lbl);
@@ -541,7 +529,12 @@ impl SetupScreen {
         }
 
         // Footer divider & buttons
-        buf.set_string(card.x + 1, foot_y.saturating_sub(1), "─".repeat(card.width.saturating_sub(2) as usize), theme::fg(theme::BORDER));
+        buf.set_string(
+            card.x + 1,
+            foot_y.saturating_sub(1),
+            "─".repeat(card.width.saturating_sub(2) as usize),
+            theme::fg(theme::BORDER),
+        );
         if self.step != Step::Agents {
             let back_lbl = " ← Back ";
             put(buf, ix, foot_y, right, &vec![(back_lbl, Style::new().fg(theme::MUTE).bg(theme::SELECT_BG))]);
@@ -570,16 +563,25 @@ impl SetupScreen {
 
         // Subtle hint below card
         if card.bottom() < area.bottom() {
-            let hint = match self.step {
-                Step::Agents => "↑↓ choose lead AI · space select · r re-scan · enter continue",
-                Step::Preferences => "tab next field · ←→ toggle · enter continue",
-                Step::Start => "↑↓ choose start path · paste invite link · enter finish",
+            let hints: widgets::KeyHints<'_> = match self.step {
+                Step::Agents => (&[("↑↓", "choose lead AI"), ("r", "re-scan"), ("⏎", "continue")]).into(),
+                Step::Preferences => (&[("tab", "next field"), ("←→", "toggle"), ("⏎", "continue")]).into(),
+                Step::Start => (&[("↑↓", "choose start path"), ("⏎", "finish")]).into(),
             };
-            put_centered(buf, area, card.bottom(), &vec![(hint, theme::faint())]);
+            widgets::key_hints(buf, area, card.bottom(), hints);
         }
     }
 
-    fn draw_agents_step(&mut self, buf: &mut Buffer, card: Rect, ix: u16, right: u16, inner_w: u16, mut y: u16, tick: u64) {
+    fn draw_agents_step(
+        &mut self,
+        buf: &mut Buffer,
+        card: Rect,
+        ix: u16,
+        right: u16,
+        inner_w: u16,
+        mut y: u16,
+        tick: u64,
+    ) {
         let ready_cnt = self.harnesses.iter().filter(|h| h.available).count();
         let sub = if !self.loaded {
             format!("{} Scanning your installed AI CLIs…", spinner(tick))
@@ -614,12 +616,22 @@ impl SetupScreen {
             };
             let accent = theme::hex(&h.color, theme::GOLD);
             let name_st = if h.available {
-                if is_cur || is_sel { theme::bold(theme::FG) } else { theme::fg(theme::FG) }
+                if is_cur || is_sel {
+                    theme::bold(theme::FG)
+                } else {
+                    theme::fg(theme::FG)
+                }
             } else {
                 theme::faint()
             };
-            let role_tag = if !h.coordinator { "  (threads only)" } else if is_sel { "  (default lead)" } else { "" };
-                let mut x = put(
+            let role_tag = if !h.coordinator {
+                "  (threads only)"
+            } else if is_sel {
+                "  (default lead)"
+            } else {
+                ""
+            };
+            let mut x = put(
                 buf,
                 ix + 2,
                 y,
@@ -673,8 +685,7 @@ impl SetupScreen {
         let hrow = Rect::new(ix, y, inner_w, 1);
         buf.set_style(hrow, Style::new().bg(theme::SELECT_BG));
         put(buf, ix + 1, y, right, &vec![("@", Style::new().fg(theme::GOLD).bg(theme::SELECT_BG))]);
-        self.handle_input
-            .draw(buf, ix + 2, y, inner_w.saturating_sub(3), h_foc, "alex");
+        self.handle_input.draw(buf, ix + 2, y, inner_w.saturating_sub(3), h_foc, "alex");
         self.hits.push((hrow, Hit::HandleField));
         y += 2;
 
@@ -698,7 +709,10 @@ impl SetupScreen {
             y,
             right,
             &vec![
-                (if self.token_saver { "● " } else { "○ " }, if self.token_saver { theme::bold(theme::GREEN) } else { theme::mute() }),
+                (
+                    if self.token_saver { "● " } else { "○ " },
+                    if self.token_saver { theme::bold(theme::GREEN) } else { theme::mute() },
+                ),
                 ("Token Saver  ", if self.token_saver { theme::bold(theme::FG) } else { theme::mute() }),
                 ("(recommended · rtk + output-filter, zero MCP overhead)", theme::faint()),
             ],
@@ -715,7 +729,10 @@ impl SetupScreen {
             y,
             right,
             &vec![
-                (if !self.token_saver { "● " } else { "○ " }, if !self.token_saver { theme::bold(theme::GREEN) } else { theme::mute() }),
+                (
+                    if !self.token_saver { "● " } else { "○ " },
+                    if !self.token_saver { theme::bold(theme::GREEN) } else { theme::mute() },
+                ),
                 ("Normal       ", if !self.token_saver { theme::bold(theme::FG) } else { theme::mute() }),
                 ("(pure native agent CLIs with zero filtering)", theme::faint()),
             ],
@@ -806,7 +823,10 @@ impl SetupScreen {
             y,
             right,
             &vec![
-                (if !self.join_mode { "● " } else { "○ " }, if !self.join_mode { theme::bold(theme::GREEN) } else { theme::mute() }),
+                (
+                    if !self.join_mode { "● " } else { "○ " },
+                    if !self.join_mode { theme::bold(theme::GREEN) } else { theme::mute() },
+                ),
                 ("Start fresh on Home", if !self.join_mode { theme::bold(theme::FG) } else { theme::mute() }),
             ],
         );
@@ -833,7 +853,10 @@ impl SetupScreen {
             y,
             right,
             &vec![
-                (if self.join_mode { "● " } else { "○ " }, if self.join_mode { theme::bold(theme::GREEN) } else { theme::mute() }),
+                (
+                    if self.join_mode { "● " } else { "○ " },
+                    if self.join_mode { theme::bold(theme::GREEN) } else { theme::mute() },
+                ),
                 ("Join a friend's shared project", if self.join_mode { theme::bold(theme::FG) } else { theme::mute() }),
             ],
         );

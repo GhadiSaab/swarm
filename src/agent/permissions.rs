@@ -1,39 +1,6 @@
 //! Permission policies for coordinators, read-only threads, and worker threads.
 //! Kept self-contained so policy rules and shell inspection checks are easy to audit and evolve.
 
-/// The tools `swarm mcp-shim` serves to coordinators.
-pub const SWARM_TOOLS: &[&str] = &[
-    "start_thread",
-    "message_thread",
-    "list_threads",
-    "read_thread",
-    "diff_thread",
-    "stop_thread",
-    "update_memory",
-    "rename_project",
-    "mark_needs_you",
-    "archive_thread",
-    "delete_thread",
-    "inspect_thread",
-    "switch_thread",
-    "add_task",
-    "update_task",
-    "list_tasks",
-    "delete_task",
-    "send_message",
-    "read_mailbox",
-    "approve_plan",
-    "reject_plan",
-    "open_pr",
-];
-
-/// Swarm tools only worker threads get (their `ThreadShim`); allowed by the same gates.
-pub const THREAD_ONLY_TOOLS: &[&str] = &["ask_coordinator", "claim_task", "complete_task"];
-
-fn all_swarm_tools() -> impl Iterator<Item = &'static &'static str> {
-    SWARM_TOOLS.iter().chain(THREAD_ONLY_TOOLS.iter())
-}
-
 /// How permission requests from an agent are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permissions {
@@ -117,35 +84,39 @@ pub fn decide(perms: Permissions, req: &PermRequest, owner: Option<&OwnerCheck>)
         Permissions::Ask => None,
         Permissions::Allow => Some(Decision::allow()),
         Permissions::Deny => Some(Decision::deny(format!("{POLICY_PREFIX}: tool use is disabled here."))),
-        Permissions::Coordinator => Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
-            Decision::allow()
-        } else if is_edit {
-            Decision::deny(format!(
-                "{POLICY_PREFIX}: the lead is in Delegate mode and never edits files. Delegate the change to a \
+        Permissions::Coordinator => {
+            Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
+                Decision::allow()
+            } else if is_edit {
+                Decision::deny(format!(
+                    "{POLICY_PREFIX}: the lead is in Delegate mode and never edits files. Delegate the change to a \
                  thread (start_thread / message_thread) and continue."
-            ))
-        } else {
-            Decision::deny(format!(
-                "{POLICY_PREFIX}: `{}` is not a verified read-only command and the lead is in Delegate mode. Use \
+                ))
+            } else {
+                Decision::deny(format!(
+                    "{POLICY_PREFIX}: `{}` is not a verified read-only command and the lead is in Delegate mode. Use \
                  read-only inspection (git status/log/diff, gh issue/pr view, ls, rg, cat…) or delegate it to a \
                  thread, then continue.",
-                short(cmd)
-            ))
-        }),
-        Permissions::ReadOnly => Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
-            Decision::allow()
-        } else if is_edit {
-            Decision::deny(format!(
-                "{POLICY_PREFIX}: this is a read-only research thread working in the user's real folder, so it \
+                    short(cmd)
+                ))
+            })
+        }
+        Permissions::ReadOnly => {
+            Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
+                Decision::allow()
+            } else if is_edit {
+                Decision::deny(format!(
+                    "{POLICY_PREFIX}: this is a read-only research thread working in the user's real folder, so it \
                  cannot change files. Describe the change in your report instead and continue."
-            ))
-        } else {
-            Decision::deny(format!(
+                ))
+            } else {
+                Decision::deny(format!(
                 "{POLICY_PREFIX}: `{}` is not a verified read-only command in this read-only thread. Use read-only \
                  inspection instead and continue.",
                 short(cmd)
             ))
-        }),
+            })
+        }
         Permissions::Lead => Some(lead_decision(kind, title, cmd, &req.paths, owner)),
     }
 }
@@ -159,7 +130,13 @@ fn short(s: &str) -> String {
     }
 }
 
-fn lead_decision(kind: Option<&str>, title: &str, cmd: &str, paths: &[std::path::PathBuf], owner: Option<&OwnerCheck>) -> Decision {
+fn lead_decision(
+    kind: Option<&str>,
+    title: &str,
+    cmd: &str,
+    paths: &[std::path::PathBuf],
+    owner: Option<&OwnerCheck>,
+) -> Decision {
     match kind {
         Some("edit" | "delete" | "move") => {
             if paths.is_empty() {
@@ -212,11 +189,11 @@ fn lead_decision(kind: Option<&str>, title: &str, cmd: &str, paths: &[std::path:
     }
 }
 
-/// Exact match against `SWARM_TOOLS` (optionally prefixed with `mcp__swarm__`, `mcp_swarm_`, `swarm-`, `swarm_`).
+/// Exact match against the tool registry (optionally prefixed with `mcp__swarm__`, `mcp_swarm_`, `swarm-`, `swarm_`).
 pub(crate) fn is_swarm_tool_name(name: &str) -> bool {
     let t = name.trim().to_lowercase();
     const PREFIXES: &[&str] = &["mcp__swarm__", "mcp_swarm_", "swarm-", "swarm_", "swarm.", ""];
-    for tool in all_swarm_tools() {
+    for tool in crate::protocol::ToolCall::NAMES {
         for p in PREFIXES {
             if t == format!("{p}{tool}") {
                 return true;
@@ -240,7 +217,7 @@ fn swarm_tool_title(title: &str) -> Option<bool> {
         Some(rest) => (rest.to_string(), QUALIFIED),
         None => (t, ALL),
     };
-    for tool in all_swarm_tools() {
+    for tool in crate::protocol::ToolCall::NAMES {
         for prefix in prefixes {
             let name = format!("{prefix}{tool}");
             let Some(rest) = t.strip_prefix(&name) else { continue };
@@ -284,15 +261,7 @@ pub fn readonly_allows(kind: Option<&str>, title: &str) -> bool {
 /// `&>/dev/null`, `1>&2`) when they stand as their own word outside quotes: routine
 /// inspection chains use them constantly and they cannot write anywhere.
 fn strip_harmless_redirections(cmd: &str) -> String {
-    const HARMLESS: &[&str] = &[
-        "2>/dev/null",
-        ">/dev/null",
-        "1>/dev/null",
-        "&>/dev/null",
-        "2>&1",
-        "1>&2",
-        ">&2",
-    ];
+    const HARMLESS: &[&str] = &["2>/dev/null", ">/dev/null", "1>/dev/null", "&>/dev/null", "2>&1", "1>&2", ">&2"];
     let mut out = String::with_capacity(cmd.len());
     let (mut in_single, mut in_double) = (false, false);
     let mut word = String::new();
@@ -439,8 +408,7 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
     // arguments (e.g. `find . {-delete,-print}`), and a lone `{`/`}` opens a command group
     if braced
         && segments.iter().flatten().any(|w| {
-            (w.contains('{') || w.contains('}'))
-                && (w == "{" || w == "}" || w.contains(',') || w.contains(".."))
+            (w.contains('{') || w.contains('}')) && (w == "{" || w == "}" || w.contains(',') || w.contains(".."))
         })
     {
         return None;
@@ -463,7 +431,15 @@ fn xargs_command(args: &[String]) -> Option<&[String]> {
             "-p" | "--interactive" | "-o" | "--open-tty" => return None,
             s if s.starts_with("--") && s.contains('=') => i += 1,
             // attached values: -I{} -n1 -P4 -d'\n'
-            s if s.len() > 2 && (s.starts_with("-I") || s.starts_with("-n") || s.starts_with("-L") || s.starts_with("-P") || s.starts_with("-d")) => i += 1,
+            s if s.len() > 2
+                && (s.starts_with("-I")
+                    || s.starts_with("-n")
+                    || s.starts_with("-L")
+                    || s.starts_with("-P")
+                    || s.starts_with("-d")) =>
+            {
+                i += 1
+            }
             s if s.starts_with('-') => return None,
             _ => break,
         }
@@ -473,27 +449,24 @@ fn xargs_command(args: &[String]) -> Option<&[String]> {
 
 fn is_safe_readonly_segment(words: &[String]) -> bool {
     // Allow transparent `rtk <readonly-cmd>` prefix when the RTK mod is used on read-only threads.
-    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 {
-        &words[1..]
-    } else {
-        words
-    };
+    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 { &words[1..] } else { words };
     let Some((prog, args)) = words.split_first() else { return false };
     // Never allow path-qualified executables like `./script` or `/tmp/x`.
     if prog.contains('/') {
         return false;
     }
     match prog.as_str() {
-        "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat"
-        | "file" | "basename" | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du"
-        | "df" | "rev" | "column" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "jq"
-        | "echo" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum" | "date" | "whoami" | "hostname"
-        | "id" | "ps" | "true" | "type" | "uptime" | "free" | "nproc" | "lsblk" => true,
+        "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat" | "file" | "basename"
+        | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du" | "df" | "rev" | "column" | "rg" | "grep"
+        | "egrep" | "fgrep" | "ag" | "fd" | "jq" | "echo" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum"
+        | "date" | "whoami" | "hostname" | "id" | "ps" | "true" | "type" | "uptime" | "free" | "nproc" | "lsblk" => {
+            true
+        }
         "printf" => !args.iter().any(|a| a == "-v" || a.starts_with("-v")),
         "cd" => args.len() <= 2 && args.iter().filter(|a| *a != "--").count() <= 1,
-        "sort" => !args
-            .iter()
-            .any(|a| a == "-o" || a.starts_with("-o") || a == "--output" || a.starts_with("--output=")),
+        "sort" => {
+            !args.iter().any(|a| a == "-o" || a.starts_with("-o") || a == "--output" || a.starts_with("--output="))
+        }
         "uniq" => {
             // `uniq INPUT OUTPUT` writes OUTPUT; allow at most 1 positional argument.
             let positional = args.iter().filter(|a| !a.starts_with('-')).count();
@@ -537,10 +510,9 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
             let Some(sub) = args.get(i).map(String::as_str) else { return false };
             let sub_args = &args[i + 1..];
             match sub {
-                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
-                | "cat-file" | "describe" | "shortlog" | "blame" | "grep" | "merge-base"
-                | "rev-list" | "name-rev" | "check-ignore" | "ls-remote" | "for-each-ref"
-                | "show-ref" | "count-objects" | "cherry" | "range-diff" => true,
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "describe"
+                | "shortlog" | "blame" | "grep" | "merge-base" | "rev-list" | "name-rev" | "check-ignore"
+                | "ls-remote" | "for-each-ref" | "show-ref" | "count-objects" | "cherry" | "range-diff" => true,
                 "stash" => matches!(sub_args.first().map(String::as_str), Some("list" | "show")),
                 "worktree" => matches!(sub_args.first().map(String::as_str), Some("list")),
                 "reflog" => sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("show")),
@@ -576,7 +548,9 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
         "gh" => match args.first().map(String::as_str) {
             Some("status" | "search") => true,
             Some("issue") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "status")),
-            Some("pr") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "status" | "diff" | "checks")),
+            Some("pr") => {
+                matches!(args.get(1).map(String::as_str), Some("view" | "list" | "status" | "diff" | "checks"))
+            }
             Some("repo" | "release" | "run" | "workflow") => {
                 matches!(args.get(1).map(String::as_str), Some("view" | "list"))
             }
@@ -601,11 +575,7 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
 /// build caches (`target/`, `node_modules/.cache`, …), never source files: fixers (`--fix`,
 /// `fmt` without `--check`) and installers are excluded.
 fn is_check_segment(words: &[String]) -> bool {
-    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 {
-        &words[1..]
-    } else {
-        words
-    };
+    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 { &words[1..] } else { words };
     let Some((prog, args)) = words.split_first() else { return false };
     if prog.contains('/') {
         return false;
@@ -634,14 +604,18 @@ fn is_check_segment(words: &[String]) -> bool {
             Some("lint" | "build" | "typecheck") if prog != "npm" => true,
             _ => false,
         },
-        "npx" | "pnpx" => matches!(first, Some("tsc" | "vitest" | "jest" | "eslint" | "prettier"))
-            && (first != Some("prettier") || has("--check")),
+        "npx" | "pnpx" => {
+            matches!(first, Some("tsc" | "vitest" | "jest" | "eslint" | "prettier"))
+                && (first != Some("prettier") || has("--check"))
+        }
         "tsc" => true,
         "vitest" | "jest" | "pytest" | "mypy" | "pyright" | "eslint" | "shellcheck" => true,
         "ruff" => first == Some("check") || (first == Some("format") && has("--check")),
         "black" | "prettier" => has("--check"),
-        "python" | "python3" => first == Some("-m")
-            && matches!(args.get(1).map(String::as_str), Some("pytest" | "mypy" | "unittest" | "compileall")),
+        "python" | "python3" => {
+            first == Some("-m")
+                && matches!(args.get(1).map(String::as_str), Some("pytest" | "mypy" | "unittest" | "compileall"))
+        }
         "go" => matches!(first, Some("test" | "vet" | "build" | "list" | "version")),
         "make" | "just" => matches!(first, Some("test" | "check" | "lint" | "build" | "typecheck")),
         "mvn" | "gradle" => matches!(first, Some("test" | "verify" | "check" | "build" | "compile")),
@@ -649,7 +623,10 @@ fn is_check_segment(words: &[String]) -> bool {
         "dotnet" => matches!(first, Some("test" | "build")),
         "swift" => matches!(first, Some("test" | "build")),
         "zig" => matches!(first, Some("build" | "test")),
-        "nix" => matches!(first, Some("flake")) && matches!(args.get(1).map(String::as_str), Some("check" | "show" | "metadata")),
+        "nix" => {
+            matches!(first, Some("flake"))
+                && matches!(args.get(1).map(String::as_str), Some("check" | "show" | "metadata"))
+        }
         _ => false,
     }
 }

@@ -240,7 +240,10 @@ fn replace_html_breaks(s: &str) -> String {
             let rem = &s[i..];
             if let Some(end) = rem.find('>') {
                 let tag = rem[1..end].trim();
-                if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") || tag.trim_end_matches('/').trim().eq_ignore_ascii_case("br") {
+                if tag.eq_ignore_ascii_case("br")
+                    || tag.eq_ignore_ascii_case("br/")
+                    || tag.trim_end_matches('/').trim().eq_ignore_ascii_case("br")
+                {
                     out.push('\n');
                     i += end + 1;
                     continue;
@@ -315,7 +318,12 @@ fn render_table(
             let rw = rows
                 .iter()
                 .filter_map(|r| r.get(c))
-                .flat_map(|cell| replace_html_breaks(cell).split('\n').map(|s| spans_plain_width(&md_inline(s.trim(), style))).collect::<Vec<_>>())
+                .flat_map(|cell| {
+                    replace_html_breaks(cell)
+                        .split('\n')
+                        .map(|s| spans_plain_width(&md_inline(s.trim(), style)))
+                        .collect::<Vec<_>>()
+                })
                 .max()
                 .unwrap_or(0);
             hw.max(rw).max(3)
@@ -433,8 +441,14 @@ fn render_table(
                 out.push(make_line(Vec::new()));
             }
             let first = r.first().map(String::as_str).unwrap_or("").trim();
-            let head_text = if first.is_empty() { format!("Row {}", ri + 1) } else { replace_html_breaks(first).replace('\n', " ") };
-            for (i, mut spans) in wrap_spans(&md_inline(&head_text, title_style), w.saturating_sub(2).max(1)).into_iter().enumerate() {
+            let head_text = if first.is_empty() {
+                format!("Row {}", ri + 1)
+            } else {
+                replace_html_breaks(first).replace('\n', " ")
+            };
+            for (i, mut spans) in
+                wrap_spans(&md_inline(&head_text, title_style), w.saturating_sub(2).max(1)).into_iter().enumerate()
+            {
                 let mut line = vec![(if i == 0 { "▸ ".into() } else { "  ".into() }, theme::fg(theme::GOLD))];
                 line.append(&mut spans);
                 out.push(make_line(line));
@@ -602,9 +616,12 @@ fn md_lines(
         for sub in cleaned.split('\n') {
             let trimmed = sub.trim_start();
             let indent = width(sub) - width(trimmed);
-            let (prefix, rest, st) = if let Some(r) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let (prefix, rest, st) = if let Some(r) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))
+            {
                 (format!("{}• ", " ".repeat(indent as usize)), r, style)
-            } else if let Some(r) = trimmed.trim_start_matches('#').strip_prefix(' ').filter(|_| trimmed.starts_with('#')) {
+            } else if let Some(r) =
+                trimmed.trim_start_matches('#').strip_prefix(' ').filter(|_| trimmed.starts_with('#'))
+            {
                 (String::new(), r, style.add_modifier(ratatui::style::Modifier::BOLD))
             } else {
                 (String::new(), sub, style)
@@ -614,7 +631,8 @@ fn md_lines(
                 continue;
             }
             let pw = width(&prefix);
-            for (li, mut spans) in wrap_spans(&md_inline(rest, st), w.saturating_sub(pw).max(1)).into_iter().enumerate() {
+            for (li, mut spans) in wrap_spans(&md_inline(rest, st), w.saturating_sub(pw).max(1)).into_iter().enumerate()
+            {
                 let lead = if li == 0 { prefix.clone() } else { " ".repeat(pw as usize) };
                 let mut row = Vec::new();
                 if !lead.is_empty() {

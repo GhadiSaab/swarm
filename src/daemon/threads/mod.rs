@@ -24,19 +24,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runner::{enqueue, enqueue_item, user_steering_summary};
 #[cfg(test)]
 use runner::{clip_report_for_coordinator, preamble};
+use runner::{enqueue, enqueue_item, user_steering_summary};
 
 /// A thread agent nobody used for this long is stopped (resumed on the next message).
 pub(super) const IDLE_STOP: Duration = coordinator::IDLE_STOP;
 /// Reports handed to the coordinator are kept up to this many characters (the chat keeps all).
 pub(super) const REPORT_TO_COORDINATOR: usize = 32_000;
 /// Shown when a follow-up message is injected live mid-turn.
-pub const STEERED_NOTE: &str = "↳ Delivered mid-turn.";
+use crate::protocol::STEERED_NOTE;
 /// Error text of a turn the user interrupted with Esc.
 pub const INTERRUPTED: &str = "interrupted by you";
-
 
 pub(super) struct QueuedTurn {
     pub(super) text: String,
@@ -264,7 +263,7 @@ pub(super) fn changed(st: &State, id: i64) {
     match r {
         Ok(t) => {
             super::share::on_local_thread(st, &t);
-            publish(st, Event::Thread(t));
+            publish(st, Event::Thread(Box::new(t)));
         }
         Err(e) => eprintln!("swarm: reading thread {id}: {e:#}"),
     }
@@ -296,10 +295,7 @@ pub(super) fn ensure_working(st: &State, id: i64) {
 
 /// Normalize a harness/account lookup name into lowercase alphanumeric tokens.
 fn norm_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 /// Find a harness or account profile by id, display name, or normalized words (case-insensitive).
@@ -308,19 +304,11 @@ fn harness_id(st: &State, name: &str) -> Result<String> {
     let cfg = st.cfg();
     let n = name.trim().to_lowercase();
     let ntok = norm_tokens(name);
-    let found = cfg
-        .harnesses
-        .iter()
-        .find(|h| h.id.to_lowercase() == n || h.name.to_lowercase() == n)
-        .or_else(|| {
-            (!ntok.is_empty())
-                .then(|| {
-                    cfg.harnesses
-                        .iter()
-                        .find(|h| norm_tokens(&h.id) == ntok || norm_tokens(&h.name) == ntok)
-                })
-                .flatten()
-        });
+    let found = cfg.harnesses.iter().find(|h| h.id.to_lowercase() == n || h.name.to_lowercase() == n).or_else(|| {
+        (!ntok.is_empty())
+            .then(|| cfg.harnesses.iter().find(|h| norm_tokens(&h.id) == ntok || norm_tokens(&h.name) == ntok))
+            .flatten()
+    });
     match found {
         Some(h) => {
             if h.base_harness.is_none() {
@@ -403,11 +391,10 @@ pub fn start(
         let p = db.project(project).map_err(|_| anyhow!("no project {project}"))?;
         let t = now();
         let tx = db.conn.unchecked_transaction()?;
-        let number: i64 = tx.query_row(
-            "SELECT coalesce(max(number), 0) + 1 FROM threads WHERE project_id = ?1",
-            [project],
-            |r| r.get(0),
-        )?;
+        let number: i64 =
+            tx.query_row("SELECT coalesce(max(number), 0) + 1 FROM threads WHERE project_id = ?1", [project], |r| {
+                r.get(0)
+            })?;
         tx.execute(
             "INSERT INTO threads(project_id, number, title, harness, model, effort, status, workdir, created_at, updated_at,
                                  plan_mode, plan_state)
@@ -479,11 +466,8 @@ pub fn start(
     let mut workdir_note = None;
     let missing = match prepared {
         Ok(wd) => {
-            workdir_note = wd.note;
-            st.db().conn.execute(
-                "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4 WHERE id = ?5",
-                params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, id],
-            )?;
+            workdir_note = wd.note().map(str::to_owned);
+            st.db().assign_workspace(id, &wd, now())?;
             missing
         }
         Err(e) => missing.or(Some(format!("couldn't set up a separate copy of the project: {e:#}"))),
@@ -511,7 +495,6 @@ pub fn start(
     Ok(st.db().thread(id)?)
 }
 
-
 pub fn reset_project_ask_counters(st: &State, project: i64) {
     if let Ok(list) = st.db().threads(project) {
         for t in list {
@@ -524,21 +507,10 @@ pub fn reset_project_ask_counters(st: &State, project: i64) {
 
 /// True if thread `id` is currently waiting for an answer to `ask_coordinator`.
 pub fn is_awaiting_coordinator(st: &State, id: i64) -> bool {
-    if st
-        .threads
-        .slots
-        .lock()
-        .unwrap()
-        .get(&id)
-        .is_some_and(|s| s.awaiting_coordinator.lock().unwrap().is_some())
-    {
+    if st.threads.slots.lock().unwrap().get(&id).is_some_and(|s| s.awaiting_coordinator.lock().unwrap().is_some()) {
         return true;
     }
-    st.db()
-        .thread(id)
-        .ok()
-        .and_then(|t| t.error)
-        .is_some_and(|e| e.starts_with(WAITING_COORDINATOR))
+    st.db().thread(id).ok().and_then(|t| t.error).is_some_and(|e| e.starts_with(WAITING_COORDINATOR))
 }
 
 /// A short title made from the first words of a task.
@@ -552,7 +524,6 @@ pub fn title_from(task: &str) -> String {
         None => "New thread".to_string(),
     }
 }
-
 
 const HANDOFF_PROMPT: &str = "Prepare a crisp, complete handoff summary so a fresh session can continue this \
     thread seamlessly without losing any details. Cover:\n\
@@ -583,24 +554,13 @@ pub fn handoff(st: &Arc<State>, id: i64) -> Result<String> {
     enqueue_item(
         st,
         id,
-        QueuedTurn {
-            text: HANDOFF_PROMPT.to_string(),
-            from: Role::System,
-            recorded: true,
-            handoff: true,
-        },
+        QueuedTurn { text: HANDOFF_PROMPT.to_string(), from: Role::System, recorded: true, handoff: true },
     );
     Ok(format!("Preparing handoff for thread #{} \"{}\"…", t.number, t.title))
 }
 
-
 pub fn active_mods(st: &State, project: i64) -> Vec<crate::mods::ModId> {
-    let raw = st
-        .db()
-        .project(project)
-        .ok()
-        .and_then(|p| p.mods)
-        .unwrap_or_else(|| st.cfg().mods.clone());
+    let raw = st.db().project(project).ok().and_then(|p| p.mods).unwrap_or_else(|| st.cfg().mods.clone());
     raw.iter().filter_map(|s| crate::mods::ModId::parse(s)).collect()
 }
 
@@ -616,10 +576,8 @@ pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
         if t.model.as_deref() == resolved.as_deref() {
             return Ok(());
         }
-        db.conn.execute(
-            "UPDATE threads SET model = ?1, updated_at = ?2 WHERE id = ?3",
-            params![resolved, now(), id],
-        )?;
+        db.conn
+            .execute("UPDATE threads SET model = ?1, updated_at = ?2 WHERE id = ?3", params![resolved, now(), id])?;
         (t.project_id, resolved)
     };
     changed(st, id);
@@ -633,20 +591,15 @@ pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
 
 /// Change the reasoning/thinking effort of thread `id` (`None` = provider default). Takes effect on its next turn.
 pub fn set_effort(st: &State, id: i64, effort: Option<&str>) -> Result<()> {
-    let effort = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
-        .map(str::to_lowercase);
+    let effort =
+        effort.map(str::trim).filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default")).map(str::to_lowercase);
     let project_id = {
         let db = st.db();
         let t = db.thread(id).map_err(|_| anyhow!("no thread {id}"))?;
         if t.effort.as_deref() == effort.as_deref() {
             return Ok(());
         }
-        db.conn.execute(
-            "UPDATE threads SET effort = ?1, updated_at = ?2 WHERE id = ?3",
-            params![effort, now(), id],
-        )?;
+        db.conn.execute("UPDATE threads SET effort = ?1, updated_at = ?2 WHERE id = ?3", params![effort, now(), id])?;
         t.project_id
     };
     changed(st, id);
@@ -658,7 +611,7 @@ pub fn set_effort(st: &State, id: i64, effort: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub const ASKS: &str = "Asks for your OK: ";
+use crate::protocol::PERMISSION_ERROR_PREFIX as ASKS;
 
 /// The user answered thread `id`'s waiting permission request.
 pub fn answer_permission(st: &State, id: i64, allow: bool) -> Result<()> {
@@ -750,7 +703,11 @@ fn transcript_digest(st: &State, id: i64, max_chars: usize) -> String {
             Role::System => "·",
         };
         let body: String = m.body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = if body.chars().count() > 600 { format!("{}…", body.chars().take(600).collect::<String>()) } else { body };
+        let body = if body.chars().count() > 600 {
+            format!("{}…", body.chars().take(600).collect::<String>())
+        } else {
+            body
+        };
         lines.push(format!("{who}: {body}"));
         if lines.iter().map(|l| l.len() + 1).sum::<usize>() > max_chars {
             lines.pop();
@@ -815,7 +772,11 @@ pub async fn switch(
         None => t.model.clone(),
     };
     if !harness_changed && new_model == t.model {
-        return Ok(format!("Thread #{} already runs on {new_name}{}.", t.number, new_model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()));
+        return Ok(format!(
+            "Thread #{} already runs on {new_name}{}.",
+            t.number,
+            new_model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
+        ));
     }
     let slot = st.threads.slot(id);
     let running = slot.inbox.lock().unwrap().running;
@@ -831,7 +792,10 @@ pub async fn switch(
     let from = format!("{old_name}{}", t.model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default());
     let to = format!("{new_name}{}", new_model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default());
     let why = reason.map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(" — {r}")).unwrap_or_default();
-    let note = format!("⇄ Thread #{} \"{}\" switched in place from {from} to {to}{why} (same branch & worktree).", t.number, t.title);
+    let note = format!(
+        "⇄ Thread #{} \"{}\" switched in place from {from} to {to}{why} (same branch & worktree).",
+        t.number, t.title
+    );
     coordinator::store_thread_message(st, t.project_id, id, Role::System, &note);
     coordinator::post(st, t.project_id, Some(id), Role::System, &note);
 
@@ -855,7 +819,12 @@ pub async fn switch(
         };
         {
             let mut inbox = slot.inbox.lock().unwrap();
-            inbox.queue.push_front(QueuedTurn { text: prompt, from: Role::Coordinator, recorded: true, handoff: false });
+            inbox.queue.push_front(QueuedTurn {
+                text: prompt,
+                from: Role::Coordinator,
+                recorded: true,
+                handoff: false,
+            });
         }
         if running {
             let agent = slot.agent.lock().unwrap().clone();
@@ -1109,7 +1078,10 @@ pub fn set_plan_mode(st: &State, id: i64, on: bool) -> Result<String> {
     )?;
     changed(st, id);
     let note = if on {
-        format!("📝 Thread #{} is in plan mode: it researches read-only and proposes a plan for approval before editing.", t.number)
+        format!(
+            "📝 Thread #{} is in plan mode: it researches read-only and proposes a plan for approval before editing.",
+            t.number
+        )
     } else {
         format!("Thread #{} left plan mode: it can edit files again from its next message.", t.number)
     };
@@ -1128,9 +1100,16 @@ pub fn approve_plan(st: &Arc<State>, id: i64, note: Option<&str>, by: &str) -> R
         params![now(), id],
     )?;
     changed(st, id);
-    let extra = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(" Note from {by}: {n}")).unwrap_or_default();
+    let extra =
+        note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(" Note from {by}: {n}")).unwrap_or_default();
     let msg = format!("✅ Plan approved by {by}.{extra}");
-    coordinator::post(st, t.project_id, Some(id), Role::System, &format!("✅ Thread #{} \"{}\": plan approved by {by}.", t.number, t.title));
+    coordinator::post(
+        st,
+        t.project_id,
+        Some(id),
+        Role::System,
+        &format!("✅ Thread #{} \"{}\": plan approved by {by}.", t.number, t.title),
+    );
     coordinator::store_thread_message(st, t.project_id, id, Role::System, &msg);
     let prompt = format!(
         "Your plan is approved — you may edit files now.{extra} Implement it, verify it, and end with your usual short summary."
@@ -1154,8 +1133,15 @@ pub async fn revise_plan(st: &Arc<State>, id: i64, feedback: &str, by: &str) -> 
         params![now(), id],
     )?;
     changed(st, id);
-    coordinator::post(st, t.project_id, Some(id), Role::System, &format!("↩ Thread #{} \"{}\": plan sent back by {by} for revision.", t.number, t.title));
-    let text = format!("Revise your plan ({by}'s feedback): {feedback}\n\nStay read-only and end with the revised plan.");
+    coordinator::post(
+        st,
+        t.project_id,
+        Some(id),
+        Role::System,
+        &format!("↩ Thread #{} \"{}\": plan sent back by {by} for revision.", t.number, t.title),
+    );
+    let text =
+        format!("Revise your plan ({by}'s feedback): {feedback}\n\nStay read-only and end with the revised plan.");
     let from = if by == "you" { Role::User } else { Role::Coordinator };
     runner::deliver_pub(st, t.project_id, id, &t.title, text, from).await;
     Ok(format!("Plan sent back to #{} for revision.", t.number))
@@ -1184,14 +1170,8 @@ pub fn run_board_task(st: &Arc<State>, id: i64, prompt: String) {
 }
 
 /// Where thread `t` works (None for threads without a folder yet).
-pub fn workdir_of_thread(t: &Thread) -> Option<worktree::Workdir> {
+pub fn workdir_of_thread(t: &Thread) -> Result<Option<worktree::Workdir>> {
     workspace::workdir_of(t)
-}
-
-/// True when the thread has changes that were never applied to the project folder.
-pub fn has_unapplied_changes(t: &Thread) -> bool {
-    let edits = worktree::Kind::parse(t.kind.as_deref()) != worktree::Kind::Direct;
-    edits && t.changes.as_deref().is_some_and(|c| !c.trim().is_empty()) && t.finish.as_deref() != Some("applied")
 }
 
 /// Delete thread `id` (internal id): stop it, remove its worktree and branch, and drop its
@@ -1202,7 +1182,7 @@ pub async fn delete(st: &Arc<State>, id: i64, force: bool) -> Result<String> {
     if t.archived == 2 {
         return Ok(format!("Thread #{} was already deleted.", t.number));
     }
-    if has_unapplied_changes(&t) && !force {
+    if t.has_unapplied_changes() && !force {
         bail!(
             "thread #{} \"{}\" has changes that were never applied ({} file(s)) — Apply them first, or delete \
              with force to throw them away",
@@ -1214,14 +1194,10 @@ pub async fn delete(st: &Arc<State>, id: i64, force: bool) -> Result<String> {
     halt(st, id).await;
     let folder = st.db().project(t.project_id)?.folder;
     let mut freed = 0;
-    if let Some(wd) = workspace::workdir_of(&t) {
-        if wd.kind != worktree::Kind::Direct {
-            let f = folder.clone();
-            freed = tokio::task::spawn_blocking(move || worktree::remove(&wd, &f, true))
-                .await
-                .map_err(|e| anyhow!("{e}"))?
-                .unwrap_or(0);
-        }
+    if let Some(wd) = workspace::workdir_of(&t)?.and_then(worktree::Workdir::writable) {
+        freed = tokio::task::spawn_blocking(move || worktree::remove(&wd, &folder, true))
+            .await
+            .map_err(|e| anyhow!("{e}"))??;
     }
     {
         let db = st.db();
@@ -1252,7 +1228,9 @@ pub async fn archive_finished(st: &Arc<State>, project: i64, include_stale: bool
         }
         let stale = t.status == ThreadStatus::NeedsYou
             && t.error.as_deref().is_some_and(|e| {
-                e.starts_with("interrupted") || e.starts_with("Interrupted") || !e.starts_with(ASKS) && !e.starts_with(WAITING_COORDINATOR)
+                e.starts_with("interrupted")
+                    || e.starts_with("Interrupted")
+                    || !e.starts_with(ASKS) && !e.starts_with(WAITING_COORDINATOR)
             });
         if t.status == ThreadStatus::Done || (include_stale && stale) {
             archive(st, t.id).await?;
@@ -1276,7 +1254,13 @@ pub fn mark_needs_you(st: &State, project: i64, number: i64, question: &str) -> 
     set_status(st, t.id, ThreadStatus::NeedsYou, Some(&summary));
     coordinator::store_thread_message(st, project, t.id, Role::System, &format!("Needs you: {question}"));
     // a system note, not a `Role::Thread` report: `last_report` must not return it
-    coordinator::post(st, project, Some(t.id), Role::System, &format!("Thread #{number} \"{}\" needs you: {question}", t.title));
+    coordinator::post(
+        st,
+        project,
+        Some(t.id),
+        Role::System,
+        &format!("Thread #{number} \"{}\" needs you: {question}", t.title),
+    );
     Ok(())
 }
 
@@ -1299,7 +1283,9 @@ pub fn mark_interrupted(st: &State) -> Vec<i64> {
                 return Vec::new();
             }
         };
-        stmt.query_map([ThreadStatus::Working.as_str()], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+        stmt.query_map([ThreadStatus::Working.as_str()], |r| r.get(0))
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
     };
     let r = st.db().conn.execute(
         "UPDATE threads SET status = ?1, error = ?2, updated_at = ?3 WHERE status = ?4",
@@ -1319,7 +1305,11 @@ pub fn resume(st: &Arc<State>, id: i64) -> Result<String> {
         bail!("thread #{} is already working", t.number);
     }
     coordinator::store_thread_message(st, t.project_id, id, Role::System, "↻ Resuming after the swarm restart…");
-    enqueue_item(st, id, QueuedTurn { text: RESUME_PROMPT.to_string(), from: Role::Coordinator, recorded: true, handoff: false });
+    enqueue_item(
+        st,
+        id,
+        QueuedTurn { text: RESUME_PROMPT.to_string(), from: Role::Coordinator, recorded: true, handoff: false },
+    );
     Ok(format!("Resumed thread #{} \"{}\".", t.number, t.title))
 }
 
@@ -1355,11 +1345,16 @@ pub fn resume_interrupted(st: &Arc<State>, ids: &[i64]) {
         }
         for (p, ns) in by_project {
             let list = ns.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
-            coordinator::post(st, p, None, Role::System, &format!("↻ swarm restarted — resumed {list} where they left off."));
+            coordinator::post(
+                st,
+                p,
+                None,
+                Role::System,
+                &format!("↻ swarm restarted — resumed {list} where they left off."),
+            );
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1368,11 +1363,40 @@ mod tests {
     #[test]
     fn preamble_forbids_attribution() {
         let t = crate::store::Thread {
-            id: 1, project_id: 1, number: 1, title: "x".into(), harness: "codex".into(), model: None, effort: None,
-            status: crate::store::ThreadStatus::Working, workdir: Some("/tmp".into()), acp_session_id: None,
-            error: None, created_at: 0, updated_at: 0, branch: None, kind: Some("git".into()), base: None,
-            finish: None, changes: None, tokens_total: 0, tokens_cached: 0, tokens_out: 0, cost_usd: 0.0, context_tokens: 0, context_window: 0, archived: 0, role: None, plan_mode: false, plan_state: None,
-            pr_url: None, task_id: None, budget_state: 0, budget_base: 0, agent_pid: None,
+            id: 1,
+            project_id: 1,
+            number: 1,
+            title: "x".into(),
+            harness: "codex".into(),
+            model: None,
+            effort: None,
+            status: crate::store::ThreadStatus::Working,
+            workdir: Some("/tmp".into()),
+            acp_session_id: None,
+            error: None,
+            permission: None,
+            created_at: 0,
+            updated_at: 0,
+            branch: None,
+            kind: Some("git".into()),
+            base: None,
+            finish: None,
+            changes: None,
+            tokens_total: 0,
+            tokens_cached: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            context_tokens: 0,
+            context_window: 0,
+            archived: 0,
+            role: None,
+            plan_mode: false,
+            plan_state: None,
+            pr_url: None,
+            task_id: None,
+            budget_state: 0,
+            budget_base: 0,
+            agent_pid: None,
         };
         let p = super::preamble(&t, "p", &[]);
         assert!(p.contains("no Co-authored-by"));

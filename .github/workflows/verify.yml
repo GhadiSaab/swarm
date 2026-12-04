@@ -1,0 +1,70 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Verify / smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y tmux jq ripgrep
+      - run: bash scripts/verify.sh
+        env:
+          SWARM_VERIFY_ARTIFACTS: target/verify-artifacts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-artifacts
+          path: target/verify-artifacts
+
+  fake-agent:
+    name: Verify / fake-agent E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y tmux jq ripgrep
+      - run: cargo build --locked --bin swarm
+      - run: bash scripts/run-e2e.sh --full "$PWD" "$PWD/target/debug/swarm" "$PWD/target/e2e-artifacts"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fake-agent-artifacts
+          path: target/e2e-artifacts
+
+  holdout:
+    name: Verify / base-branch holdouts
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y tmux jq ripgrep
+      - run: cargo build --locked --bin swarm
+      - run: bash scripts/verify-holdouts.sh "$SWARM_HOLDOUT_BASE"
+        env:
+          SWARM_HOLDOUT_BASE: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: holdout-artifacts
+          path: target/holdout-artifacts

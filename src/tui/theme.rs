@@ -33,11 +33,8 @@ pub const BLUE: Color = Color::Rgb(0x6f, 0xa8, 0xff);
 pub const PINK: Color = Color::Rgb(0xf0, 0x71, 0x8a);
 
 /// Star brightness levels for Home's quiet night sky.
-pub const STARS: [Color; 3] = [
-    Color::Rgb(0x24, 0x29, 0x36),
-    Color::Rgb(0x3c, 0x44, 0x57),
-    Color::Rgb(0x73, 0x7c, 0x92),
-];
+pub const STARS: [Color; 3] =
+    [Color::Rgb(0x24, 0x29, 0x36), Color::Rgb(0x3c, 0x44, 0x57), Color::Rgb(0x73, 0x7c, 0x92)];
 /// Peak color of a twinkling star (warm silver-ivory).
 pub const STAR_PEAK: Color = Color::Rgb(0xf3, 0xea, 0xd8);
 
@@ -77,7 +74,13 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
             let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
             Color::Rgb(l(r1, r2), l(g1, g2), l(b1, b2))
         }
-        _ => if t < 0.5 { a } else { b },
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
     }
 }
 

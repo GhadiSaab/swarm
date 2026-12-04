@@ -9,8 +9,8 @@ use super::widgets::{
     SlashMenu, TextInput,
 };
 use crate::ipc::{Event, HarnessChoice, MessageView, ProjectSummary, ProjectView};
+use crate::protocol::{PeerThread, Role, Thread, ThreadStatus};
 use crate::share::ShareStatus;
-use crate::store::{PeerThread, Role, Thread, ThreadStatus};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
@@ -41,13 +41,28 @@ pub(super) const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "coordinator", arg_hint: None, desc: "Switch coordinator harness", takes_arg: false },
     SlashCommand { name: "model", arg_hint: None, desc: "Switch coordinator model", takes_arg: false },
     SlashCommand { name: "effort", arg_hint: None, desc: "Switch coordinator reasoning effort", takes_arg: false },
-    SlashCommand { name: "mods", arg_hint: None, desc: "Configure Token Saver mods (RTK, Serena, …)", takes_arg: false },
+    SlashCommand {
+        name: "mods",
+        arg_hint: None,
+        desc: "Configure Token Saver mods (RTK, Serena, …)",
+        takes_arg: false,
+    },
     SlashCommand { name: "accounts", arg_hint: None, desc: "Manage multi-account profiles", takes_arg: false },
     SlashCommand { name: "remotes", arg_hint: None, desc: "Manage remote SSH / homelab harnesses", takes_arg: false },
     SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the lead's current turn", takes_arg: false },
-    SlashCommand { name: "lead", arg_hint: None, desc: "Toggle Active Lead / Delegate mode (Shift+Tab)", takes_arg: false },
+    SlashCommand {
+        name: "lead",
+        arg_hint: None,
+        desc: "Toggle Active Lead / Delegate mode (Shift+Tab)",
+        takes_arg: false,
+    },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
-    SlashCommand { name: "handoff", arg_hint: None, desc: "Hand the lead off to a fresh, light session", takes_arg: false },
+    SlashCommand {
+        name: "handoff",
+        arg_hint: None,
+        desc: "Hand the lead off to a fresh, light session",
+        takes_arg: false,
+    },
     SlashCommand { name: "mail", arg_hint: None, desc: "Open the team mailbox", takes_arg: false },
     SlashCommand { name: "archive-done", arg_hint: None, desc: "Archive every finished thread", takes_arg: false },
     SlashCommand { name: "archived", arg_hint: None, desc: "Show archived threads (unarchive)", takes_arg: false },
@@ -73,7 +88,12 @@ pub enum Action {
     OpenShare,
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
-    NewThread { harness: String, task: String, model: Option<String>, effort: Option<String> },
+    NewThread {
+        harness: String,
+        task: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
     /// Shift+Tab: flip the lead between Active Lead and Delegate mode
     ToggleLeadMode,
     /// Esc while the lead works: interrupt its turn
@@ -232,7 +252,9 @@ impl ProjectScreen {
 
     /// A second press of `key` on the same thread within 3 s confirms; the first one asks.
     fn confirmed(&mut self, key: char, id: i64, ask: String) -> bool {
-        let ok = self.confirm.is_some_and(|(k, t, at)| k == key && t == id && at.elapsed() < std::time::Duration::from_secs(3));
+        let ok = self
+            .confirm
+            .is_some_and(|(k, t, at)| k == key && t == id && at.elapsed() < std::time::Duration::from_secs(3));
         if ok {
             self.confirm = None;
         } else {
@@ -254,7 +276,13 @@ impl ProjectScreen {
 
     /// The harness's color from config (cards).
     pub fn harness_color(&self, id: &str) -> ratatui::style::Color {
-        let c = self.names.iter().chain(&self.harnesses).chain(&self.coordinators).find(|h| h.id == id).map(|h| h.color.as_str());
+        let c = self
+            .names
+            .iter()
+            .chain(&self.harnesses)
+            .chain(&self.coordinators)
+            .find(|h| h.id == id)
+            .map(|h| h.color.as_str());
         theme::hex(c.unwrap_or(""), theme::MUTE)
     }
 
@@ -275,11 +303,7 @@ impl ProjectScreen {
 
     /// Raw text of the most recent coordinator or thread message (for Ctrl+Y copy).
     pub fn last_reply(&self) -> Option<String> {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, Role::Coordinator | Role::Thread))
-            .map(|m| m.body.clone())
+        self.messages.iter().rev().find(|m| matches!(m.role, Role::Coordinator | Role::Thread)).map(|m| m.body.clone())
     }
 
     /// Clean plain-text transcript of the project chat.
@@ -345,7 +369,11 @@ impl ProjectScreen {
     }
 
     fn tab_of(t: &Thread) -> SidebarTab {
-        if t.status == ThreadStatus::Done { SidebarTab::Done } else { SidebarTab::Active }
+        if t.status == ThreadStatus::Done {
+            SidebarTab::Done
+        } else {
+            SidebarTab::Active
+        }
     }
 
     fn active_tab(&self) -> SidebarTab {
@@ -354,18 +382,18 @@ impl ProjectScreen {
             None => {
                 let has_active = self.threads.iter().any(|t| Self::tab_of(t) == SidebarTab::Active);
                 let has_done = self.threads.iter().any(|t| Self::tab_of(t) == SidebarTab::Done);
-                if !has_active && has_done { SidebarTab::Done } else { SidebarTab::Active }
+                if !has_active && has_done {
+                    SidebarTab::Done
+                } else {
+                    SidebarTab::Active
+                }
             }
         }
     }
 
     fn visible_indices(&self) -> Vec<usize> {
         let want = self.active_tab();
-        self.threads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| (Self::tab_of(t) == want).then_some(i))
-            .collect()
+        self.threads.iter().enumerate().filter_map(|(i, t)| (Self::tab_of(t) == want).then_some(i)).collect()
     }
 
     fn switch_tab(&mut self, tab: SidebarTab) {
@@ -434,7 +462,12 @@ impl ProjectScreen {
 
     /// Active `@query` mention matches `(at_char_idx, thread_indices)` when the composer is focused.
     fn mention_matches(&self) -> Option<(usize, Vec<usize>)> {
-        if self.dropdown || self.model_menu.open || self.effort_menu.open || self.form.is_some() || self.threads.is_empty() {
+        if self.dropdown
+            || self.model_menu.open
+            || self.effort_menu.open
+            || self.form.is_some()
+            || self.threads.is_empty()
+        {
             return None;
         }
         let (at, query) = self.input.active_mention()?;
@@ -543,7 +576,7 @@ impl ProjectScreen {
         match ev {
             // only project-chat messages are published (thread reports included)
             Event::Message(m) if m.project_id == self.id => self.upsert(m),
-            Event::Thread(t) if t.project_id == self.id => self.upsert_thread(t),
+            Event::Thread(t) if t.project_id == self.id => self.upsert_thread(*t),
             Event::ProjectRenamed { project, name } if project == self.id => {
                 if let Some(s) = self.summary.as_mut() {
                     s.name = name;
@@ -571,8 +604,7 @@ impl ProjectScreen {
                     Some(x) => *x = pt,
                     None => self.peer_threads.push(pt),
                 }
-                self.peer_threads
-                    .sort_by(|a, b| b.online.cmp(&a.online).then(b.updated_at.cmp(&a.updated_at)));
+                self.peer_threads.sort_by(|a, b| b.online.cmp(&a.online).then(b.updated_at.cmp(&a.updated_at)));
             }
             _ => {}
         }
@@ -702,7 +734,8 @@ impl ProjectScreen {
         }
         if let Some((at, matches)) = self.mention_matches() {
             let n = matches.len();
-            let plain_enter = k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+            let plain_enter =
+                k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
             match k.code {
                 KeyCode::Esc => {
                     self.mention_dismissed = Some(at);
@@ -741,14 +774,22 @@ impl ProjectScreen {
             if let Some(t) = self.selected_thread().cloned() {
                 match k.code {
                     KeyCode::Char('x') if t.status != ThreadStatus::Done => {
-                        if self.confirmed('x', t.id, format!("Press x again to stop thread #{} \"{}\"", t.number, t.title)) {
+                        if self.confirmed(
+                            'x',
+                            t.id,
+                            format!("Press x again to stop thread #{} \"{}\"", t.number, t.title),
+                        ) {
                             return Action::StopThread(t.id);
                         }
                         return Action::None;
                     }
                     KeyCode::Delete => {
                         if t.status == ThreadStatus::Done
-                            || self.confirmed('d', t.id, format!("#{} is still active — press Delete again to stop and archive it", t.number))
+                            || self.confirmed(
+                                'd',
+                                t.id,
+                                format!("#{} is still active — press Delete again to stop and archive it", t.number),
+                            )
                         {
                             return Action::ArchiveThread(t.id);
                         }
@@ -910,7 +951,11 @@ impl ProjectScreen {
                     return Action::None;
                 }
                 // the wheel over the cards scrolls the cards
-                if self.hits.iter().any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread | Hit::Tab(_)) && r.contains(pos)) {
+                if self
+                    .hits
+                    .iter()
+                    .any(|(r, h)| matches!(h, Hit::Card(_) | Hit::NewThread | Hit::Tab(_)) && r.contains(pos))
+                {
                     self.card_top = if up { self.card_top.saturating_sub(1) } else { self.card_top + 1 };
                 } else {
                     self.log.wheel(up);
@@ -928,15 +973,10 @@ impl ProjectScreen {
     fn thread(&self, id: Option<i64>) -> Option<&Thread> {
         id.and_then(|id| self.threads.iter().find(|t| t.id == id))
     }
-
 }
 
-
 pub(super) fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// "README.md\t+1\t-0\tM" → "README.md (+1 −0)"; "x\t+0\t-0\tD" → "x (deleted)"

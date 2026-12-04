@@ -34,6 +34,12 @@ cleanup() {
       cat "$E2E_TMP/bob_tui.err" >&2
     fi
   fi
+  if [ -n "${E2E_ARTIFACT_DIR:-}" ]; then
+    tmux capture-pane -t "$E2E_SESSION" -e -p >"$E2E_ARTIFACT_DIR/terminal.ansi" 2>/dev/null || true
+    for log in "$E2E_TMP"/*/data/swarm/daemon.log; do
+      [ -f "$log" ] && cp "$log" "$E2E_ARTIFACT_DIR/$(basename "$(dirname "$(dirname "$(dirname "$log")")")").daemon.log"
+    done
+  fi
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null
   for who in alice bob; do
@@ -48,7 +54,7 @@ trap cleanup EXIT
 if [ -z "${E2E_SKIP_BUILD:-}" ]; then
   (cd "$E2E_ROOT" && cargo build --quiet) || fail "cargo build failed"
 fi
-export PATH="$E2E_ROOT/target/debug:$PATH"
+export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 
 # Set up two isolated user environments (Alice & Bob)

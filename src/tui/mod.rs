@@ -4,8 +4,8 @@ mod accounts_modal;
 mod board;
 mod clipboard;
 mod commands;
-mod modals;
 mod home;
+mod modals;
 mod mods_modal;
 mod palette;
 mod peer_thread;
@@ -86,7 +86,7 @@ enum Msg {
     /// disk used by a project's worktrees: (project, bytes, worktrees)
     Usage(i64, u64, u32),
     /// task board + mailbox contents for the Ctrl+T overlay
-    BoardLoaded(i64, Result<(Vec<crate::daemon::tasks::Task>, Vec<crate::daemon::team::Mail>), String>),
+    BoardLoaded(i64, Result<(Vec<crate::protocol::Task>, Vec<crate::protocol::Mail>), String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -164,9 +164,14 @@ fn found_line() -> Option<String> {
     let (mut found, mut missing) = (Vec::new(), Vec::new());
     for h in v["harnesses"].as_array()? {
         let name = h["name"].as_str().or(h["id"].as_str())?.to_string();
-        if h["available"].as_bool() == Some(true) { found.push(name) } else { missing.push(name) }
+        if h["available"].as_bool() == Some(true) {
+            found.push(name)
+        } else {
+            missing.push(name)
+        }
     }
-    let mut line = if found.is_empty() { "Found: no agent CLIs yet".to_string() } else { format!("Found: {}", found.join(", ")) };
+    let mut line =
+        if found.is_empty() { "Found: no agent CLIs yet".to_string() } else { format!("Found: {}", found.join(", ")) };
     if !missing.is_empty() {
         line.push_str(&format!(" · Missing: {}", missing.join(", ")));
     }
@@ -201,10 +206,7 @@ pub fn run(force_setup: bool) -> Result<()> {
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 impl App {
@@ -305,7 +307,7 @@ impl App {
                 .peer_thread
                 .as_ref()
                 .and_then(|pt| pt.thread.as_ref())
-                .is_some_and(|t| t.online && t.status == crate::store::ThreadStatus::Working),
+                .is_some_and(|t| t.online && t.status == crate::protocol::ThreadStatus::Working),
         }
     }
 
@@ -353,7 +355,9 @@ impl App {
                 self.on_msg(m);
                 dirty = true;
             }
-            if self.screen() == Screen::Home && !self.refreshing && self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH)
+            if self.screen() == Screen::Home
+                && !self.refreshing
+                && self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH)
             {
                 self.refresh();
             }
@@ -695,7 +699,7 @@ impl App {
                 if let ipc::Event::Thread(t) = &ev {
                     let pid = self.project.as_ref().map(|p| p.id);
                     if pid == Some(t.project_id)
-                        && t.status != crate::store::ThreadStatus::Working
+                        && t.status != crate::protocol::ThreadStatus::Working
                         && self.usage_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
                     {
                         self.usage_at = Some(Instant::now());
@@ -822,7 +826,6 @@ impl App {
         });
     }
 
-
     fn back(&mut self) {
         if self.stack.len() > 1 {
             let left = self.stack.pop();
@@ -845,7 +848,6 @@ impl App {
             }
         }
     }
-
 
     fn draw(&mut self, f: &mut Frame, tick: u64) {
         match self.screen() {
@@ -978,10 +980,7 @@ impl App {
         if let Some(hid) = open_h {
             if self.probed_models.insert(hid.clone()) {
                 std::thread::spawn(move || {
-                    let _ = ipc::call_with_timeout(
-                        &Request::DiscoverModels { harness: hid },
-                        Duration::from_secs(30),
-                    );
+                    let _ = ipc::call_with_timeout(&Request::DiscoverModels { harness: hid }, Duration::from_secs(30));
                 });
             }
         }

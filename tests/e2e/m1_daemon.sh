@@ -25,6 +25,13 @@ out="$(ctl status)" || fail "ctl status exited non-zero"
 [ -S "$XDG_RUNTIME_DIR/swarm/swarm.sock" ] || fail "socket missing after auto-spawn"
 [ -d "$XDG_DATA_HOME/swarm" ] && [ -f "$XDG_DATA_HOME/swarm/swarm.db" ] || fail "swarm.db not created in data dir"
 
+# Daemon errors remain machine-readable and produce a failing exit status.
+if ctl send 999999 test >"$E2E_TMP/daemon-error.json" 2>"$E2E_TMP/daemon-error.stderr"; then
+  fail "ctl --json returned success for a daemon error"
+fi
+jq -e '.error | type == "string" and length > 0' "$E2E_TMP/daemon-error.json" >/dev/null \
+  || fail "ctl --json did not preserve the daemon error payload"
+
 # 2. harnesses: 5 ids, available flag, reason for unavailable
 h="$(ctl harnesses)" || fail "ctl harnesses failed"
 for id in claude codex copilot agy opencode; do

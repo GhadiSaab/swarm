@@ -23,13 +23,7 @@ pub enum ModId {
     OutputFilter,
 }
 
-pub const ALL_MODS: &[ModId] = &[
-    ModId::Rtk,
-    ModId::OutputFilter,
-    ModId::Serena,
-    ModId::ContextMode,
-    ModId::Context7,
-];
+pub const ALL_MODS: &[ModId] = &[ModId::Rtk, ModId::OutputFilter, ModId::Serena, ModId::ContextMode, ModId::Context7];
 
 /// Zero-MCP-overhead lean bundle (default "Token Saver" tier): 100% net positive on every project
 /// type with zero extra tool-schema tokens injected into the prompt.
@@ -99,7 +93,9 @@ impl ModId {
 
     pub fn install_cmd(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Rtk => Some(&["cargo", "install", "--git", "https://github.com/rtk-ai/rtk", "--branch", "master", "rtk"]),
+            Self::Rtk => {
+                Some(&["cargo", "install", "--git", "https://github.com/rtk-ai/rtk", "--branch", "master", "rtk"])
+            }
             _ => None,
         }
     }
@@ -329,11 +325,7 @@ pub fn mcp_servers_for(active: &[ModId], workdir: &Path, is_remote: bool) -> Vec
                 if let Some(npx) = find_bin("npx") {
                     out.push(McpServerSpec {
                         name: "context7".into(),
-                        command: vec![
-                            npx.to_string_lossy().into_owned(),
-                            "-y".into(),
-                            "@upstash/context7-mcp".into(),
-                        ],
+                        command: vec![npx.to_string_lossy().into_owned(), "-y".into(), "@upstash/context7-mcp".into()],
                         env: vec![],
                     });
                 }
@@ -647,7 +639,10 @@ pub fn install_mod(id: ModId) -> Result<String> {
         }
         if find_bin("curl").is_some() {
             let _ = std::process::Command::new("sh")
-                .args(["-c", "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh"])
+                .args([
+                    "-c",
+                    "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh",
+                ])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -663,13 +658,12 @@ pub fn install_mod(id: ModId) -> Result<String> {
         bail!("mod `{}` does not need a separate install ({:?})", id.as_str(), check_status(id));
     };
     let (prog, args) = cmd.split_first().expect("non-empty install_cmd");
-    let out = std::process::Command::new(prog)
-        .args(args)
-        .output()
-        .with_context(|| format!("running {}", cmd.join(" ")))?;
+    let out =
+        std::process::Command::new(prog).args(args).output().with_context(|| format!("running {}", cmd.join(" ")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail: String = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        let tail: String =
+            stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
         bail!("installing {} failed ({}):\n{tail}", id.as_str(), out.status);
     }
     Ok(format!("Installed {} ({}).", id.name(), id.as_str()))
@@ -837,10 +831,8 @@ pub fn compact_run(cmd: &[String]) -> Result<i32> {
     let Some((prog, args)) = cmd.split_first() else {
         bail!("usage: swarm compact-run -- <command> [args...]");
     };
-    let out = std::process::Command::new(prog)
-        .args(args)
-        .output()
-        .with_context(|| format!("running {}", cmd.join(" ")))?;
+    let out =
+        std::process::Command::new(prog).args(args).output().with_context(|| format!("running {}", cmd.join(" ")))?;
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.stderr.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
@@ -853,10 +845,7 @@ pub fn compact_run(cmd: &[String]) -> Result<i32> {
         println!("{compacted}");
     }
     if trimmed {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let log_path = std::env::temp_dir().join(format!("swarm-compact-{}-{ts}.log", std::process::id()));
         if std::fs::write(&log_path, &combined).is_ok() {
             println!("[full raw log ({} lines): {}]", combined.lines().count(), log_path.display());
@@ -875,10 +864,7 @@ mod tests {
         assert_eq!(ModId::parse("CONTEXT_MODE"), Some(ModId::ContextMode));
         assert_eq!(ModId::parse("output-filter"), Some(ModId::OutputFilter));
         assert_eq!(ModId::parse("bogus"), None);
-        assert_eq!(
-            normalize_ids(&["rtk".into(), "RTK".into(), "serena".into(), "bad".into()]),
-            vec!["rtk", "serena"]
-        );
+        assert_eq!(normalize_ids(&["rtk".into(), "RTK".into(), "serena".into(), "bad".into()]), vec!["rtk", "serena"]);
     }
 
     #[test]

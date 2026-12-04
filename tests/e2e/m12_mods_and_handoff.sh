@@ -71,8 +71,9 @@ wait_cmd 20 '[ "$(ctl threads $pid | jq -r ".threads[0].status")" = done ]' || f
 
 # Open Ctrl+K -> Token-saver mode…
 press C-k
-wait_for 'Token-saver mode' 5 || fail "Token-saver mode missing from Ctrl+K palette"
+wait_for 'Command Palette' 5 || fail "Ctrl+K palette did not open"
 type_text 'Token-saver mode'
+wait_for 'Token-saver mode.*Switch between Normal' 5 || fail "Token-saver mode missing from Ctrl+K palette"
 press Enter
 wait_for 'Mode  Normal' 5 || fail "Mods modal did not open in Normal mode"
 wait_for 'Token Saver' 5 || fail "Token Saver bundle toggle missing"

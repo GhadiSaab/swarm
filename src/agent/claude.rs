@@ -192,27 +192,13 @@ impl ClaudeDriver {
                 "Agent".into(),
             ]);
         } else {
-            args.extend([
-                "--permission-mode".into(),
-                "default".into(),
-                "--disallowedTools".into(),
-                "Agent".into(),
-            ]);
+            args.extend(["--permission-mode".into(), "default".into(), "--disallowedTools".into(), "Agent".into()]);
         }
 
         let empty_env = std::collections::BTreeMap::new();
-        let mut cmd = build_spawn_command(
-            def,
-            cwd,
-            prog,
-            &args,
-            &empty_env,
-            &["ANTHROPIC_API_KEY"],
-            remote_mcp_sock.as_deref(),
-        );
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
+        let mut cmd =
+            build_spawn_command(def, cwd, prog, &args, &empty_env, &["ANTHROPIC_API_KEY"], remote_mcp_sock.as_deref());
+        let mut child = cmd.spawn().with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
         let pid = child.id().ok_or_else(|| anyhow!("claude exited immediately"))? as i32;
         let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
@@ -270,8 +256,7 @@ impl ClaudeDriver {
             sh.emit_exited(error);
         });
 
-        let ctrl_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let ctrl_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let cp_read = ctrl_pending.clone();
         let sh_read = shared.clone();
         let stdin_read = stdin.clone();
@@ -406,15 +391,12 @@ impl ClaudeDriver {
         let _guard = TurnGuard(&self.shared);
         self.shared.touch();
 
-        if let Err(e) = write_ndjson(
-            &self.stdin,
-            &json!({ "type": "user", "message": { "role": "user", "content": text } }),
-        )
-        .await
+        if let Err(e) =
+            write_ndjson(&self.stdin, &json!({ "type": "user", "message": { "role": "user", "content": text } })).await
         {
             let msg = format!("writing prompt to claude: {e:#}");
             self.shared.emit(AgentEvent::Error(msg.clone()));
-            self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::Failed });
             return Err(anyhow!(msg));
         }
 
@@ -426,13 +408,13 @@ impl ClaudeDriver {
                 res = &mut done_rx => {
                     return match res {
                         Ok((stop_reason, None)) => {
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::from_provider(stop_reason) });
                             Ok(())
                         }
                         Ok((_, Some(err))) if is_auth_text(&err) => Err(self.fatal(anyhow!(err))),
                         Ok((_, Some(err))) => {
                             self.shared.emit(AgentEvent::Error(err.clone()));
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::Failed });
                             Err(anyhow!(err))
                         }
                         Err(_) => {
@@ -455,7 +437,7 @@ impl ClaudeDriver {
                         self.cancel();
                         let msg = format!("no activity from {} for {}s, turn ended", self.def.id, idle.as_secs());
                         self.shared.emit(AgentEvent::Error(msg.clone()));
-                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::TimedOut });
                         bail!(msg);
                     }
                 }
@@ -471,12 +453,9 @@ impl ClaudeDriver {
         if !self.shared.in_turn.load(Ordering::SeqCst) || self.has_exited() {
             bail!("no active turn to steer");
         }
-        write_ndjson(
-            &self.stdin,
-            &json!({ "type": "user", "message": { "role": "user", "content": text } }),
-        )
-        .await
-        .context("steering active claude turn")?;
+        write_ndjson(&self.stdin, &json!({ "type": "user", "message": { "role": "user", "content": text } }))
+            .await
+            .context("steering active claude turn")?;
         self.shared.touch();
         Ok(())
     }
@@ -522,11 +501,7 @@ impl ClaudeDriver {
         let rid = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.ctrl_pending.lock().unwrap().insert(rid.clone(), tx);
-        write_ndjson(
-            &self.stdin,
-            &json!({ "type": "control_request", "request_id": rid, "request": req }),
-        )
-        .await?;
+        write_ndjson(&self.stdin, &json!({ "type": "control_request", "request_id": rid, "request": req })).await?;
         let mut exited = self.exited.clone();
         tokio::select! {
             r = tokio::time::timeout(timeout, rx) => match r {
@@ -557,10 +532,7 @@ impl Drop for ClaudeDriver {
 
 /// Read-only built-in Claude tools safe for coordinators.
 fn is_claude_readonly_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "ToolSearch" | "LSP"
-    )
+    matches!(tool_name, "Read" | "Glob" | "Grep" | "LS" | "WebFetch" | "WebSearch" | "ToolSearch" | "LSP")
 }
 
 fn claude_tool_title(tool_name: &str, input: &Value) -> String {
@@ -569,7 +541,11 @@ fn claude_tool_title(tool_name: &str, input: &Value) -> String {
             .as_str()
             .map(|c| {
                 let s = c.trim();
-                if s.len() > 72 { format!("{}…", &s[..72]) } else { s.to_string() }
+                if s.len() > 72 {
+                    format!("{}…", &s[..72])
+                } else {
+                    s.to_string()
+                }
             })
             .unwrap_or_else(|| "Bash".into()),
         "Edit" | "Write" | "Read" => match input["file_path"].as_str() {
@@ -750,10 +726,7 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                     }
                     let title = sh.tool_titles.lock().unwrap().remove(id).unwrap_or_default();
                     let is_err = block["is_error"].as_bool().unwrap_or(false);
-                    sh.emit(AgentEvent::ToolCall {
-                        title,
-                        status: if is_err { "failed" } else { "completed" }.into(),
-                    });
+                    sh.emit(AgentEvent::ToolCall { title, status: if is_err { "failed" } else { "completed" }.into() });
                     if let Some((path, added, removed)) = sh.pending_edits.lock().unwrap().remove(id) {
                         if !is_err {
                             sh.emit(AgentEvent::FileEdit { path, added, removed });

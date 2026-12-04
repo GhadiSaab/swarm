@@ -3,7 +3,7 @@
 //! - Toggle what teammates see (**Status, changed files & reports** vs **+ Live tool activity**).
 //! - One-click Copy Invite Link, Revoke (rotates 256-bit key), Stop sharing, and live peer presence.
 use super::theme;
-use super::widgets::{fit, put, width, TextInput};
+use super::widgets::{fit, key_hints, put, width, KeyHints, TextInput};
 use crate::share::ShareStatus;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -15,25 +15,12 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 pub enum ShareAction {
     None,
     Close,
-    Start {
-        project: i64,
-        mode: String,
-        endpoint: Option<String>,
-        handle: Option<String>,
-        share_activity: bool,
-    },
-    SetActivity {
-        project: i64,
-        share_activity: bool,
-    },
+    Start { project: i64, mode: String, endpoint: Option<String>, handle: Option<String>, share_activity: bool },
+    SetActivity { project: i64, share_activity: bool },
     CopyInvite(String),
     Revoke(i64),
     Stop(i64),
-    Join {
-        invite: String,
-        handle: Option<String>,
-        project: Option<i64>,
-    },
+    Join { invite: String, handle: Option<String>, project: Option<i64> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,11 +84,7 @@ impl ShareModal {
         self.relay_mode = status.mode == "relay";
         self.share_activity = status.share_activity;
         self.handle_input.clear();
-        let h = if status.handle.is_empty() {
-            crate::share::default_handle()
-        } else {
-            status.handle.clone()
-        };
+        let h = if status.handle.is_empty() { crate::share::default_handle() } else { status.handle.clone() };
         self.handle_input.insert_str(&h);
         self.endpoint_input.clear();
         if status.mode == "relay" && !status.endpoint.is_empty() {
@@ -245,11 +228,8 @@ impl ShareModal {
                         }
                     }
                     Tab::Join => {
-                        self.focus = if self.focus == FocusField::Invite {
-                            FocusField::Handle
-                        } else {
-                            FocusField::Invite
-                        };
+                        self.focus =
+                            if self.focus == FocusField::Invite { FocusField::Handle } else { FocusField::Invite };
                     }
                 }
                 return ShareAction::None;
@@ -424,19 +404,11 @@ impl ShareModal {
         self.hits.clear();
         let w = area.width.saturating_sub(6).clamp(56, 86);
         let h = area.height.saturating_sub(4).clamp(19, 25);
-        let r = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
+        let r = Rect::new(area.x + area.width.saturating_sub(w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
         self.rect = r;
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::BORDER))
-            .render(r, buf);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::BORDER)).render(r, buf);
 
         let ix = r.x + 2;
         let right = r.right().saturating_sub(2);
@@ -509,13 +481,12 @@ impl ShareModal {
             put(buf, ix, foot_y.saturating_sub(1), right, &vec![(w.as_str(), theme::fg(theme::GOLD))]);
         }
 
-        let hint = match (self.tab, self.status.active) {
-            (Tab::Share, true) => "c copy invite · v visibility · r revoke key · x stop · esc close",
-            (Tab::Share, false) => "←/→ mode · tab field · enter start sharing · esc close",
-            (Tab::Join, _) => "paste invite · tab handle · enter join · esc close",
+        let hints: KeyHints<'_> = match (self.tab, self.status.active) {
+            (Tab::Share, true) => (&[("c", "copy invite"), ("v", "visibility"), ("esc", "close")]).into(),
+            (Tab::Share, false) => (&[("←/→", "mode"), ("tab", "field"), ("⏎", "start sharing")]).into(),
+            (Tab::Join, _) => (&[("tab", "handle"), ("⏎", "join"), ("esc", "close")]).into(),
         };
-        let hint = fit(hint, inner_w);
-        put(buf, ix, foot_y, right, &vec![(hint.as_str(), theme::faint())]);
+        key_hints(buf, r, foot_y, hints);
     }
 
     fn draw_share_body(&mut self, buf: &mut Buffer, r: Rect, ix: u16, right: u16, inner_w: u16, mut y: u16) {
@@ -533,7 +504,10 @@ impl ShareModal {
                 right,
                 &vec![
                     (d_mark, d_st),
-                    ("Direct from this laptop  ", if !self.relay_mode { theme::bold(theme::FG) } else { theme::mute() }),
+                    (
+                        "Direct from this laptop  ",
+                        if !self.relay_mode { theme::bold(theme::FG) } else { theme::mute() },
+                    ),
                     ("(zero VPS · Tailscale / LAN · pauses on sleep)", theme::faint()),
                 ],
             );
@@ -625,7 +599,16 @@ impl ShareModal {
         y += 2;
 
         // Invite link box
-        put(buf, ix, y, right, &vec![("Invite link  ", theme::bold(theme::FG)), ("(256-bit E2EE key — paste into `swarm join`)", theme::faint())]);
+        put(
+            buf,
+            ix,
+            y,
+            right,
+            &vec![
+                ("Invite link  ", theme::bold(theme::FG)),
+                ("(256-bit E2EE key — paste into `swarm join`)", theme::faint()),
+            ],
+        );
         y += 1;
         let link_fit = fit(&self.status.invite_link, inner_w.saturating_sub(2));
         let lrow = Rect::new(ix, y, inner_w, 1);

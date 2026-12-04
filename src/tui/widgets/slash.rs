@@ -178,11 +178,7 @@ impl SlashMenu {
 
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        let title_str = if w >= 54 {
-            " Commands  (↑↓ · Tab complete · ⏎ run · Esc) "
-        } else {
-            " Commands "
-        };
+        let title_str = if w >= 54 { " Commands  (↑↓ · Tab complete · ⏎ run) " } else { " Commands " };
         Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme::fg(theme::BORDER))
@@ -241,8 +237,5 @@ pub fn match_exact_slash(text: &str, commands: &[SlashCommand]) -> Option<&'stat
     if rest.is_empty() || rest.contains(char::is_whitespace) || rest.contains('/') {
         return None;
     }
-    commands
-        .iter()
-        .find(|c| !c.takes_arg && c.name.eq_ignore_ascii_case(rest))
-        .map(|c| c.name)
+    commands.iter().find(|c| !c.takes_arg && c.name.eq_ignore_ascii_case(rest)).map(|c| c.name)
 }

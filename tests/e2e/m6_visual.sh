@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M6 scenario: the four main screens look like the approved mockups. Captures them with
-# colors into tests/e2e/snapshots/ (.ansi + .png for the user's sign-off), and checks the
+# colors into an artifact directory and checks the
 # copy, the ≤3 key hints, markdown-lite in the chat, and per-harness colors from config.
 # Fake agents only (no tokens).
 set -u
@@ -10,7 +10,7 @@ e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 cfg="$XDG_CONFIG_HOME/swarm/config.toml"
-snap="$E2E_ROOT/tests/e2e/snapshots"; mkdir -p "$snap"
+snap="${E2E_SNAPSHOT_DIR:-$E2E_TMP/snapshots}"; mkdir -p "$snap"
 wait_cmd() { # <timeout_s> <shell condition>
   local t="$1" i=0; shift
   while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done
@@ -83,6 +83,14 @@ wait_for 'Running tests' 10 || fail "no activity line"
 tmux capture-pane -t "$E2E_SESSION" -e -p | grep '◆ Fake Dev' | grep -q '38;2;170;187;204' || fail "thread label not in the harness color"
 shot thread
 
-press Escape; press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
-ls "$snap"/*.ansi >/dev/null || fail "no snapshots"
+click_back || fail "thread back link not clickable"
+wait_for '← Projects' 5 || fail "thread back link did not return to the project"
+click_back || fail "project back link not clickable"
+wait_for 'your projects' 10 || fail "project back link did not go Home"
+for name in home project-empty project-busy thread; do
+  [ -s "$snap/$name.ansi" ] || fail "missing terminal capture for $name"
+done
+# Timing, terminal versions, and model metadata make the old committed captures
+# unsuitable as byte-for-byte goldens. Compare the stable cells this scenario owns.
+python3 "$E2E_ROOT/tests/e2e/check-visual.py" "$snap" || fail "terminal capture did not match the visual contract"
 echo "PASS m6_visual"

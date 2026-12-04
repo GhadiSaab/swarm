@@ -23,7 +23,11 @@ impl Selection {
     fn ordered(&self) -> ((u16, u16), (u16, u16)) {
         let a = (self.anchor.1, self.anchor.0); // (row, col)
         let b = (self.head.1, self.head.0);
-        if a <= b { (a, b) } else { (b, a) }
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 }
 
@@ -66,7 +70,11 @@ fn pane_bounds(buf: &Buffer, row: u16, col: u16) -> (u16, u16) {
 fn row_span(r: u16, r1: u16, c1: u16, r2: u16, c2: u16, left: u16, right: u16) -> (u16, u16) {
     let start = if r == r1 { c1.clamp(left, right) } else { left };
     let end = if r == r2 { c2.clamp(left, right) } else { right };
-    if start <= end { (start, end) } else { (end, start) }
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
 }
 
 /// Highlight the active mouse drag selection directly on the rendered Ratatui buffer.
@@ -133,7 +141,10 @@ fn starts_new_block(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    for p in ["- ", "* ", "+ ", "• ", "▸ ", "› ", "● ", "○ ", "✔ ", "✗ ", "◉ ", "❓ ", "✎ ", "↺ ", "# ", "## ", "### ", "```", "┌", "├", "└", "│", "─", "╭", "╰", "|"] {
+    for p in [
+        "- ", "* ", "+ ", "• ", "▸ ", "› ", "● ", "○ ", "✔ ", "✗ ", "◉ ", "❓ ", "✎ ", "↺ ", "# ", "## ", "### ",
+        "```", "┌", "├", "└", "│", "─", "╭", "╰", "|",
+    ] {
         if trimmed.starts_with(p) {
             return true;
         }
@@ -193,12 +204,7 @@ pub fn extract_selection(buf: &Buffer, sel: Selection) -> String {
             (r, cs, ce, be)
         })
         .collect();
-    let common_margin = meta
-        .iter()
-        .filter(|(_, _, ce, _)| ce.is_some())
-        .map(|(_, cs, _, _)| *cs)
-        .min()
-        .unwrap_or(left);
+    let common_margin = meta.iter().filter(|(_, _, ce, _)| ce.is_some()).map(|(_, cs, _, _)| *cs).min().unwrap_or(left);
 
     let mut rows = Vec::with_capacity(meta.len());
     for (r, cs, ce, be) in meta {
@@ -294,12 +300,8 @@ fn try_native_clipboard(text: &str) -> bool {
         ("pbcopy", &[]),
     ];
     for (prog, args) in CANDIDATES {
-        let Ok(mut child) = Command::new(prog)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        let Ok(mut child) =
+            Command::new(prog).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         else {
             continue;
         };
@@ -371,20 +373,12 @@ mod tests {
             buf.set_string(76, y, "SIDEBAR", Style::default());
         }
         // 3-space chat margin, soft-wrapped right near col 71
-        buf.set_string(
-            3,
-            2,
-            "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best",
-            Style::default(),
-        );
+        buf.set_string(3, 2, "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best", Style::default());
         buf.set_string(3, 3, "model is locked.”", Style::default());
 
         let sel = Selection { anchor: (3, 2), head: (22, 3), dragging: false };
         let text = extract_selection(&buf, sel);
-        assert_eq!(
-            text,
-            "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best model is locked.”"
-        );
+        assert_eq!(text, "Topic: “Gemini 4 Carbon: Google owns the whole AI stack, but the best model is locked.”");
     }
 
     #[test]

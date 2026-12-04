@@ -254,20 +254,15 @@ pub fn check_auth(base: &HarnessDef, account: &AccountDef) -> (AccountStatus, Op
             c.env(k, v);
         }
         if let Ok(out) = c.output() {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let combined =
+                format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let lower = combined.to_lowercase();
             if lower.contains("not logged in") {
                 return (AccountStatus::NeedsLogin, Some("not signed in".into()));
             }
             if out.status.success() || lower.contains("logged in") {
-                let line = combined
-                    .lines()
-                    .find(|l| l.to_lowercase().contains("logged in"))
-                    .map(|s| s.trim().to_string());
+                let line =
+                    combined.lines().find(|l| l.to_lowercase().contains("logged in")).map(|s| s.trim().to_string());
                 return (AccountStatus::Ready, line);
             }
         }
@@ -372,9 +367,7 @@ pub fn add_account(
     make_default: bool,
     env: BTreeMap<String, String>,
 ) -> Result<AccountDef> {
-    let base = cfg
-        .base_harness(harness)
-        .ok_or_else(|| anyhow!("unknown base harness `{harness}`"))?;
+    let base = cfg.base_harness(harness).ok_or_else(|| anyhow!("unknown base harness `{harness}`"))?;
     let id = match explicit_id {
         Some(raw) => {
             let s = slugify(raw);

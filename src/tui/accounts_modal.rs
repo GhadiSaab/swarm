@@ -14,11 +14,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 pub enum AccountsAction {
     None,
     Close,
-    Add {
-        harness: String,
-        label: String,
-        make_default: bool,
-    },
+    Add { harness: String, label: String, make_default: bool },
     Login(String),
     Probe(String),
     ToggleDefault(String),
@@ -291,12 +287,8 @@ impl AccountsModal {
     fn draw_list(&mut self, buf: &mut Buffer, area: Rect) {
         let w = area.width.saturating_sub(6).clamp(36.min(area.width.saturating_sub(2)), 76);
         let h = area.height.saturating_sub(4).clamp(12, 22);
-        let r = Rect::new(
-            area.x + (area.width.saturating_sub(w)) / 2,
-            area.y + (area.height.saturating_sub(h)) / 2,
-            w,
-            h,
-        );
+        let r =
+            Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
         self.rect = r;
 
         Clear.render(r, buf);
@@ -335,7 +327,10 @@ impl AccountsModal {
                         ix,
                         list_top + 2,
                         iw,
-                        &vec![("Press A (or click + Add account) to create e.g. codex-work or claude-perso.", theme::faint())],
+                        &vec![(
+                            "Press A (or click + Add account) to create e.g. codex-work or claude-perso.",
+                            theme::faint(),
+                        )],
                     );
                 }
             }
@@ -369,15 +364,18 @@ impl AccountsModal {
                 let def_tag = if acct.default { "  default" } else { "" };
                 let name_room = block.width.saturating_sub(sw + width(def_tag) + 6);
                 let name = fit(&acct.name, name_room);
-                let mut left: Spans = vec![
-                    ("● ", theme::fg(dot_color)),
-                    (name.as_str(), theme::bold(theme::FG)),
-                ];
+                let mut left: Spans = vec![("● ", theme::fg(dot_color)), (name.as_str(), theme::bold(theme::FG))];
                 if !def_tag.is_empty() {
                     left.push((def_tag, theme::fg(theme::GOLD)));
                 }
                 put(buf, block.x + 2, y, block.right().saturating_sub(sw + 1), &left);
-                put(buf, block.right().saturating_sub(sw + 1), y, block.right(), &vec![(status_text.as_str(), theme::fg(st_color))]);
+                put(
+                    buf,
+                    block.right().saturating_sub(sw + 1),
+                    y,
+                    block.right(),
+                    &vec![(status_text.as_str(), theme::fg(st_color))],
+                );
 
                 let home_s = tilde(&acct.home);
                 let sub = match &acct.detail {
@@ -432,12 +430,8 @@ impl AccountsModal {
         let n = self.base_harnesses.len() as u16;
         let w = area.width.saturating_sub(8).clamp(36.min(area.width.saturating_sub(2)), 68);
         let h = (n + 12).min(area.height.saturating_sub(4)).max(12);
-        let r = Rect::new(
-            area.x + (area.width.saturating_sub(w)) / 2,
-            area.y + (area.height.saturating_sub(h)) / 2,
-            w,
-            h,
-        );
+        let r =
+            Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
         self.rect = r;
 
         Clear.render(r, buf);

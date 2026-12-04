@@ -27,11 +27,7 @@ pub async fn gc(
         let db = st.db();
         let proj_ids: Vec<i64> = match project_filter {
             Some(pid) => vec![pid],
-            None => {
-                let mut stmt = db.conn.prepare("SELECT id FROM projects")?;
-                let rows = stmt.query_map([], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            }
+            None => db.project_ids()?,
         };
         let mut out = Vec::new();
         for pid in proj_ids {
@@ -44,12 +40,7 @@ pub async fn gc(
     };
 
     // Snapshot all known workdir paths across ALL projects so orphan detection never removes another project's live worktree.
-    let known_workdirs: Vec<std::path::PathBuf> = {
-        let db = st.db();
-        let mut stmt = db.conn.prepare("SELECT workdir FROM threads WHERE workdir IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.flatten().map(std::path::PathBuf::from).collect()
-    };
+    let known_workdirs = st.db().workspace_paths()?;
 
     let busy_ids: std::collections::HashSet<i64> = {
         let slots = st.threads.slots.lock().unwrap();
@@ -97,14 +88,10 @@ pub async fn gc(
                     for e in entries.flatten() {
                         let path = e.path();
                         // Match either exact workdir, workdir inside subdirectory of `path`, or sibling `.manifest` of a live copy.
-                        let base_for_manifest = path
-                            .to_str()
-                            .and_then(|s| s.strip_suffix(".manifest"))
-                            .map(std::path::PathBuf::from);
+                        let base_for_manifest =
+                            path.to_str().and_then(|s| s.strip_suffix(".manifest")).map(std::path::PathBuf::from);
                         let owned = known.iter().any(|k| {
-                            k == &path
-                                || k.starts_with(&path)
-                                || base_for_manifest.as_ref().is_some_and(|b| k == b)
+                            k == &path || k.starts_with(&path) || base_for_manifest.as_ref().is_some_and(|b| k == b)
                         });
                         if !owned {
                             let sz = worktree::dir_size(&path);
@@ -127,15 +114,7 @@ pub async fn gc(
                 worktree::format_bytes(sz)
             ));
             if !dry_run {
-                let p = path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                })
-                .await;
+                tokio::task::spawn_blocking(move || worktree::remove_orphan(&path)).await??;
             }
         }
     }
@@ -151,10 +130,10 @@ pub async fn gc(
             if t.status == ThreadStatus::Working || busy_ids.contains(&t.id) {
                 continue;
             }
-            let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct) else {
+            let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct) else {
                 continue;
             };
-            if !wd.path.exists() {
+            if !wd.path().exists() {
                 continue;
             }
             let applied = matches!(t.finish.as_deref(), Some("applied" | "merged")) && t.changes.is_none();
@@ -162,14 +141,10 @@ pub async fn gc(
                 continue;
             }
             let sz = {
-                let p = wd.path.clone();
+                let p = wd.path().to_path_buf();
                 tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0)
             };
-            let freed = if dry_run {
-                sz
-            } else {
-                prune_worktree_for(st, t.id, false).await.unwrap_or(0)
-            };
+            let freed = if dry_run { sz } else { prune_worktree_for(st, t.id, false).await.unwrap_or(0) };
             pruned_ids.insert(t.id);
             report.pruned_applied += 1;
             report.freed_bytes = report.freed_bytes.saturating_add(freed);
@@ -189,10 +164,10 @@ pub async fn gc(
         if pruned_ids.contains(&t.id) || t.status != ThreadStatus::Done || busy_ids.contains(&t.id) {
             continue;
         }
-        let Some(wd) = workdir_of(t).filter(|w| w.kind == worktree::Kind::Git) else {
+        let Some(wd) = workdir_of(t)?.filter(|w| w.kind() == worktree::Kind::Git) else {
             continue;
         };
-        if !wd.path.exists() {
+        if !wd.path().exists() {
             continue;
         }
         let old_enough = strip_age_secs > 0 && now_ts.saturating_sub(t.updated_at) >= strip_age_secs;
@@ -241,7 +216,7 @@ pub async fn gc(
             if stripped_ids.contains(&t.id) {
                 continue;
             }
-            let Some(wd) = workdir_of(t).filter(|w| w.kind == worktree::Kind::Git && w.path.exists()) else {
+            let Some(wd) = workdir_of(t)?.filter(|w| w.kind() == worktree::Kind::Git && w.path().exists()) else {
                 continue;
             };
             let title = t.title.clone();
@@ -277,27 +252,22 @@ pub async fn gc(
             if t.changes.is_some() {
                 continue;
             }
-            let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct && w.path.exists()) else {
+            let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct && w.path().exists()) else {
                 continue;
             };
             let wd_chk = wd.clone();
-            let has_edits = tokio::task::spawn_blocking(move || {
-                worktree::diff(&wd_chk).map(|v| !v.is_empty()).unwrap_or(true)
-            })
-            .await
-            .unwrap_or(true);
+            let has_edits =
+                tokio::task::spawn_blocking(move || worktree::diff(&wd_chk).map(|v| !v.is_empty()).unwrap_or(true))
+                    .await
+                    .unwrap_or(true);
             if has_edits {
                 continue;
             }
             let sz = {
-                let p = wd.path.clone();
+                let p = wd.path().to_path_buf();
                 tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0)
             };
-            let freed = if dry_run {
-                sz
-            } else {
-                prune_worktree_for(st, t.id, true).await.unwrap_or(0)
-            };
+            let freed = if dry_run { sz } else { prune_worktree_for(st, t.id, true).await.unwrap_or(0) };
             pruned_ids.insert(t.id);
             est_remaining = est_remaining.saturating_sub(freed);
             report.pruned_empty_done += 1;
@@ -317,8 +287,8 @@ pub async fn gc(
         if pruned_ids.contains(&t.id) || t.changes.is_none() {
             continue;
         }
-        if let Some(wd) = workdir_of(t).filter(|w| w.kind != worktree::Kind::Direct && w.path.exists()) {
-            let p = wd.path.clone();
+        if let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct && w.path().exists()) {
+            let p = wd.path().to_path_buf();
             let sz = tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0);
             report.kept_unapplied += 1;
             report.kept_unapplied_bytes = report.kept_unapplied_bytes.saturating_add(sz);
@@ -333,4 +303,3 @@ pub async fn gc(
     };
     Ok(report)
 }
-

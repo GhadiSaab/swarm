@@ -97,7 +97,12 @@ pub struct CodexDriver {
 }
 
 impl CodexDriver {
-    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<CodexDriver> {
+    pub async fn spawn_with(
+        def: &HarnessDef,
+        cwd: &Path,
+        mcp: Vec<McpServerSpec>,
+        opts: AgentOptions,
+    ) -> Result<CodexDriver> {
         let (prog, base_args) =
             def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
         let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
@@ -118,9 +123,7 @@ impl CodexDriver {
 
         let empty_env = std::collections::BTreeMap::new();
         let mut cmd = build_spawn_command(def, cwd, prog, &args, &empty_env, &[], remote_mcp_sock.as_deref());
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
+        let mut child = cmd.spawn().with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
         let pid = child.id().ok_or_else(|| anyhow!("codex exited immediately"))? as i32;
         let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
@@ -212,10 +215,8 @@ impl CodexDriver {
                         if let Some(id) = v["id"].as_u64() {
                             if let Some(tx) = p_read.lock().unwrap().remove(&id) {
                                 if let Some(err) = v.get("error") {
-                                    let msg = err["message"]
-                                        .as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| err.to_string());
+                                    let msg =
+                                        err["message"].as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
                                     let _ = tx.send(Err(anyhow!("{msg}")));
                                 } else {
                                     let _ = tx.send(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
@@ -319,19 +320,13 @@ impl CodexDriver {
         if let Some(m) = &self.def.model {
             params["model"] = json!(m);
         }
-        let resp = self
-            .call("thread/start", params, self.opts.startup_timeout)
-            .await
-            .map_err(|e| self.fatal(e))?;
+        let resp = self.call("thread/start", params, self.opts.startup_timeout).await.map_err(|e| self.fatal(e))?;
         let sid = resp["thread"]["id"]
             .as_str()
             .ok_or_else(|| self.fatal(anyhow!("codex thread/start returned no thread.id")))?
             .to_string();
-        if let Some(m) = resp["model"]
-            .as_str()
-            .or_else(|| resp["thread"]["model"].as_str())
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
+        if let Some(m) =
+            resp["model"].as_str().or_else(|| resp["thread"]["model"].as_str()).map(str::trim).filter(|m| !m.is_empty())
         {
             *self.active_model.lock().unwrap() = Some(m.to_string());
         }
@@ -354,11 +349,8 @@ impl CodexDriver {
             params["effort"] = json!(e);
         }
         let resp = self.call("thread/resume", params, self.opts.startup_timeout).await?;
-        if let Some(m) = resp["model"]
-            .as_str()
-            .or_else(|| resp["thread"]["model"].as_str())
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
+        if let Some(m) =
+            resp["model"].as_str().or_else(|| resp["thread"]["model"].as_str()).map(str::trim).filter(|m| !m.is_empty())
         {
             *self.active_model.lock().unwrap() = Some(m.to_string());
         }
@@ -367,9 +359,7 @@ impl CodexDriver {
     }
 
     pub async fn prompt(&self, text: String) -> Result<()> {
-        let tid = self
-            .session_id()
-            .ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
+        let tid = self.session_id().ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
         self.shared.open_tools.lock().unwrap().clear();
         self.shared.tool_titles.lock().unwrap().clear();
         self.shared.had_agent_msg.store(false, Ordering::SeqCst);
@@ -404,7 +394,7 @@ impl CodexDriver {
                     return Err(self.fatal(anyhow!(msg)));
                 }
                 self.shared.emit(AgentEvent::Error(msg.clone()));
-                self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::Failed });
                 return Err(anyhow!(msg));
             }
         }
@@ -417,13 +407,13 @@ impl CodexDriver {
                 res = &mut done_rx => {
                     return match res {
                         Ok((status, None)) => {
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: status });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::from_provider(status) });
                             Ok(())
                         }
                         Ok((_, Some(err))) if is_auth_text(&err) => Err(self.fatal(anyhow!(err))),
                         Ok((_, Some(err))) => {
                             self.shared.emit(AgentEvent::Error(err.clone()));
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::Failed });
                             Err(anyhow!(err))
                         }
                         Err(_) => {
@@ -446,7 +436,7 @@ impl CodexDriver {
                         self.cancel();
                         let msg = format!("no activity from {} for {}s, turn ended", self.def.id, idle.as_secs());
                         self.shared.emit(AgentEvent::Error(msg.clone()));
-                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::TimedOut });
                         bail!(msg);
                     }
                 }
@@ -463,13 +453,7 @@ impl CodexDriver {
             bail!("no active turn to steer");
         }
         let tid = self.session_id().ok_or_else(|| anyhow!("no active session"))?;
-        let turn_id = self
-            .shared
-            .active_turn_id
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow!("no active turn id"))?;
+        let turn_id = self.shared.active_turn_id.lock().unwrap().clone().ok_or_else(|| anyhow!("no active turn id"))?;
         self.call(
             "turn/steer",
             json!({
@@ -548,11 +532,8 @@ impl CodexDriver {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let msg = if params.is_null() {
-            json!({ "method": method })
-        } else {
-            json!({ "method": method, "params": params })
-        };
+        let msg =
+            if params.is_null() { json!({ "method": method }) } else { json!({ "method": method, "params": params }) };
         write_ndjson(&self.stdin, &msg).await
     }
 
@@ -569,7 +550,10 @@ impl Drop for CodexDriver {
 
 fn sandbox_and_approval_for(opts: &AgentOptions) -> (&'static str, &'static str) {
     if opts.read_only
-        || matches!(opts.permissions, Permissions::Coordinator | Permissions::Lead | Permissions::ReadOnly | Permissions::Deny)
+        || matches!(
+            opts.permissions,
+            Permissions::Coordinator | Permissions::Lead | Permissions::ReadOnly | Permissions::Deny
+        )
     {
         ("read-only", "untrusted")
     } else if opts.permissions == Permissions::Ask {
@@ -659,7 +643,11 @@ fn handle_server_request(
         }
         Some(d) => {
             if sh.permissions != Permissions::Allow {
-                eprintln!("swarm: codex {:?} {method} ({title}) → {}", sh.permissions, if d.allow { "allow" } else { "reject" });
+                eprintln!(
+                    "swarm: codex {:?} {method} ({title}) → {}",
+                    sh.permissions,
+                    if d.allow { "allow" } else { "reject" }
+                );
             }
             if !d.allow {
                 // codex tells the model the call was "rejected"; the daemon steers the reason in
@@ -738,17 +726,10 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
                     if !id.is_empty() {
                         sh.open_tools.lock().unwrap().remove(id);
                     }
-                    let title = sh
-                        .tool_titles
-                        .lock()
-                        .unwrap()
-                        .remove(id)
-                        .unwrap_or_else(|| item_title(kind, item));
-                    let failed = item["status"].as_str() == Some("failed") || item.get("error").is_some_and(|e| !e.is_null());
-                    sh.emit(AgentEvent::ToolCall {
-                        title,
-                        status: if failed { "failed" } else { "completed" }.into(),
-                    });
+                    let title = sh.tool_titles.lock().unwrap().remove(id).unwrap_or_else(|| item_title(kind, item));
+                    let failed =
+                        item["status"].as_str() == Some("failed") || item.get("error").is_some_and(|e| !e.is_null());
+                    sh.emit(AgentEvent::ToolCall { title, status: if failed { "failed" } else { "completed" }.into() });
                     if kind == "fileChange" {
                         emit_file_changes(sh, item);
                     }
@@ -766,10 +747,7 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
             }
             let tot = &params["tokenUsage"]["total"];
             let total = tot["totalTokens"].as_u64().unwrap_or(0);
-            let cached = tot["cachedInputTokens"]
-                .as_u64()
-                .or_else(|| tot["cachedReadTokens"].as_u64())
-                .unwrap_or(0);
+            let cached = tot["cachedInputTokens"].as_u64().or_else(|| tot["cachedReadTokens"].as_u64()).unwrap_or(0);
             let out = tot["outputTokens"].as_u64().unwrap_or(0);
             if total > 0 {
                 sh.emit(AgentEvent::Usage {
@@ -783,14 +761,11 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
         }
         "turn/completed" => {
             let status = params["turn"]["status"].as_str().unwrap_or("completed").to_string();
-            let err = params["turn"].get("error").filter(|e| !e.is_null()).map(|e| {
-                e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())
-            });
-            let err = if status == "failed" && err.is_none() {
-                Some("codex turn failed".to_string())
-            } else {
-                err
-            };
+            let err = params["turn"]
+                .get("error")
+                .filter(|e| !e.is_null())
+                .map(|e| e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string()));
+            let err = if status == "failed" && err.is_none() { Some("codex turn failed".to_string()) } else { err };
             if let Some(tx) = sh.turn_done.lock().unwrap().take() {
                 let _ = tx.send((status, err));
             }
@@ -838,7 +813,8 @@ fn strip_shell_wrapper(cmd: &str) -> &str {
         return c;
     }
     let rest = rest.trim_start();
-    let Some(inner) = ["-lc", "-c", "-l -c"].iter().find_map(|f| rest.strip_prefix(f).filter(|r| r.starts_with(char::is_whitespace)))
+    let Some(inner) =
+        ["-lc", "-c", "-l -c"].iter().find_map(|f| rest.strip_prefix(f).filter(|r| r.starts_with(char::is_whitespace)))
     else {
         return c;
     };
@@ -873,8 +849,8 @@ fn emit_file_changes(sh: &Shared, item: &Value) {
 mod tests {
     use super::super::*;
     use super::item_title;
-    use serde_json::json;
     use crate::config::{HarnessDef, Protocol};
+    use serde_json::json;
 
     /// Deterministic fake `codex app-server` mid-turn `turn/steer` contract test.
     #[tokio::test(flavor = "multi_thread")]
@@ -921,7 +897,8 @@ for line in sys.stdin:
             remote_path: None,
             gated_writes: None,
         };
-        let (h, _) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], AgentOptions::default(), None).await.unwrap();
+        let (h, _) =
+            AgentHandle::open(&def, &std::env::temp_dir(), vec![], AgentOptions::default(), None).await.unwrap();
         let h = std::sync::Arc::new(h);
         assert!(h.supports_steer());
         let mut rx = h.events();
@@ -973,30 +950,30 @@ for line in sys.stdin:
             ("workspace-write", "untrusted")
         );
         assert_eq!(
-            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::ReadOnly, read_only: true, ..Default::default() }),
+            super::sandbox_and_approval_for(&AgentOptions {
+                permissions: Permissions::ReadOnly,
+                read_only: true,
+                ..Default::default()
+            }),
             ("read-only", "untrusted")
         );
         assert_eq!(
-            super::sandbox_and_approval_for(&AgentOptions { permissions: Permissions::Coordinator, ..Default::default() }),
+            super::sandbox_and_approval_for(&AgentOptions {
+                permissions: Permissions::Coordinator,
+                ..Default::default()
+            }),
             ("read-only", "untrusted")
         );
     }
 
     #[test]
     fn swarm_mcp_override_auto_approves_tools() {
-        let swarm = McpServerSpec {
-            name: "swarm".into(),
-            command: vec!["swarm".into(), "mcp-shim".into()],
-            env: vec![],
-        };
+        let swarm =
+            McpServerSpec { name: "swarm".into(), command: vec!["swarm".into(), "mcp-shim".into()], env: vec![] };
         let toml = super::format_mcp_toml_override(&swarm).unwrap();
         assert!(toml.contains("default_tools_approval_mode=\"approve\""), "got {toml}");
 
-        let other = McpServerSpec {
-            name: "external".into(),
-            command: vec!["ext".into()],
-            env: vec![],
-        };
+        let other = McpServerSpec { name: "external".into(), command: vec!["ext".into()], env: vec![] };
         let other_toml = super::format_mcp_toml_override(&other).unwrap();
         assert!(!other_toml.contains("default_tools_approval_mode"), "got {other_toml}");
     }

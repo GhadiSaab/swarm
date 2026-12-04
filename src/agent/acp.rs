@@ -51,12 +51,7 @@ fn kind_of(def: &HarnessDef) -> Kind {
         "opencode" => Some(Kind::OpenCode),
         _ => None,
     };
-    let bin = def
-        .command
-        .first()
-        .and_then(|c| Path::new(c).file_name())
-        .and_then(|f| f.to_str())
-        .unwrap_or("");
+    let bin = def.command.first().and_then(|c| Path::new(c).file_name()).and_then(|f| f.to_str()).unwrap_or("");
     by(bin).or_else(|| by(&def.id)).unwrap_or(Kind::Other)
 }
 
@@ -232,9 +227,15 @@ impl Drop for TurnGuard<'_> {
 }
 
 impl AcpDriver {
-    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<AcpDriver> {
+    pub async fn spawn_with(
+        def: &HarnessDef,
+        cwd: &Path,
+        mcp: Vec<McpServerSpec>,
+        opts: AgentOptions,
+    ) -> Result<AcpDriver> {
         let kind = kind_of(def);
-        let (prog, base_args) = def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
+        let (prog, base_args) =
+            def.command.split_first().ok_or_else(|| anyhow!("harness {} has an empty command", def.id))?;
         let mut args: Vec<String> = base_args.to_vec();
         if let Some(m) = &def.model {
             match kind {
@@ -414,14 +415,13 @@ impl AcpDriver {
                             }
                         }
                         let command = req.tool_call.fields.raw_input.as_ref().and_then(|v| {
-                            v.get("command")
-                                .and_then(|c| match c {
-                                    Value::String(s) => Some(s.clone()),
-                                    Value::Array(a) => Some(
-                                        a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
-                                    ),
-                                    _ => None,
-                                })
+                            v.get("command").and_then(|c| match c {
+                                Value::String(s) => Some(s.clone()),
+                                Value::Array(a) => {
+                                    Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                                }
+                                _ => None,
+                            })
                         });
                         let preq = PermRequest { kind: kind.clone(), title: title.clone(), command, paths };
                         match decide(sh_p.permissions, &preq, sh_p.owner.as_ref()) {
@@ -544,7 +544,9 @@ impl AcpDriver {
             .filter_map(|m| {
                 let (cmd, args) = m.command.split_first()?;
                 let env = m.env.iter().map(|(k, v)| EnvVariable::new(k.clone(), v.clone())).collect();
-                let s = McpServer::Stdio(McpServerStdio::new(m.name.clone(), PathBuf::from(cmd)).args(args.to_vec()).env(env));
+                let s = McpServer::Stdio(
+                    McpServerStdio::new(m.name.clone(), PathBuf::from(cmd)).args(args.to_vec()).env(env),
+                );
                 serde_json::to_value(s).ok()
             })
             .collect()
@@ -553,20 +555,25 @@ impl AcpDriver {
     pub async fn new_session(&self) -> Result<SessionId> {
         let resp = self.session_new().await?;
         self.record_models(&resp);
-        let mut sid = resp["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
+        let mut sid =
+            resp["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
         if let Some(m) = self.def.model.clone() {
             match self.apply_model(&sid, &m, &resp).await {
                 Ok(()) => {}
                 Err(e) if self.kind == Kind::Claude && resp.get("models").is_none_or(Value::is_null) => {
                     if !self.cwd_is_owned() {
-                        return Err(self.fatal(anyhow!("{e}; cannot set the model for {} outside swarm's data dir", self.def.id)));
+                        return Err(self
+                            .fatal(anyhow!("{e}; cannot set the model for {} outside swarm's data dir", self.def.id)));
                     }
                     eprintln!("swarm: {} model -> `{m}` via <cwd>/.claude/settings.json ({e:#})", self.def.id);
                     let dir = self.cwd.join(".claude");
                     std::fs::create_dir_all(&dir)?;
                     std::fs::write(dir.join("settings.json"), json!({ "model": m }).to_string())?;
                     let resp = self.session_new().await?;
-                    sid = resp["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
+                    sid = resp["sessionId"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("session/new returned no sessionId"))?
+                        .to_string();
                 }
                 Err(e) => return Err(self.fatal(e)),
             }
@@ -622,7 +629,8 @@ impl AcpDriver {
             return Ok(());
         }
         eprintln!("swarm: {} session -> mode `{mode}`", self.def.id);
-        let req = UntypedMessage::new("session/set_mode", json!({ "sessionId": sid, "modeId": mode })).map_err(|e| anyhow!("{e:?}"))?;
+        let req = UntypedMessage::new("session/set_mode", json!({ "sessionId": sid, "modeId": mode }))
+            .map_err(|e| anyhow!("{e:?}"))?;
         self.call_typed(req, Some(self.opts.startup_timeout), "session/set_mode").await.map_err(|e| self.fatal(e))?;
         Ok(())
     }
@@ -720,15 +728,15 @@ impl AcpDriver {
                     json!({ "sessionId": sid, "configId": "model", "value": pick }),
                 )
                 .map_err(|e| anyhow!("{e:?}"))?;
-                self.call_typed(req, Some(self.opts.startup_timeout), "session/set_config_option")
-                    .await
-                    .with_context(|| {
+                self.call_typed(req, Some(self.opts.startup_timeout), "session/set_config_option").await.with_context(
+                    || {
                         if avail.is_empty() {
                             format!("setting model `{pick}` on {}", self.def.id)
                         } else {
                             format!("setting model `{pick}` on {} (available: {})", self.def.id, avail.join(", "))
                         }
-                    })?;
+                    },
+                )?;
                 *self.active_model.lock().unwrap() = Some(pick);
                 Ok(())
             }
@@ -737,7 +745,10 @@ impl AcpDriver {
 
     pub async fn prompt(&self, text: String) -> Result<()> {
         let sid = self.session_id().ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
-        let req = PromptRequest::new(agent_client_protocol::v1::schema::SessionId::from(sid), vec![ContentBlock::Text(TextContent::new(text))]);
+        let req = PromptRequest::new(
+            agent_client_protocol::v1::schema::SessionId::from(sid),
+            vec![ContentBlock::Text(TextContent::new(text))],
+        );
         self.shared.open_tools.lock().unwrap().clear();
         *self.shared.last_usage_update.lock().unwrap() = None;
         let stale = self.stale_turn.lock().unwrap().take();
@@ -800,14 +811,14 @@ impl AcpDriver {
                                     }
                                 }
                             }
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: enum_str(&resp.stop_reason) });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::from_provider(enum_str(&resp.stop_reason)) });
                             Ok(())
                         }
                         Err(e) if is_auth_error(&e) => Err(self.fatal(anyhow!("{}", rpc_err_text(&e)))),
                         Err(e) => {
                             let msg = rpc_err_text(&e);
                             self.shared.emit(AgentEvent::Error(msg.clone()));
-                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                            self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::Failed });
                             Err(anyhow!(msg))
                         }
                     };
@@ -829,7 +840,7 @@ impl AcpDriver {
                         }));
                         let msg = format!("no activity from {} for {}s, turn ended", self.def.id, idle.as_secs());
                         self.shared.emit(AgentEvent::Error(msg.clone()));
-                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: "error".into() });
+                        self.shared.emit(AgentEvent::TurnEnded { stop_reason: super::TransportStop::TimedOut });
                         bail!(msg);
                     }
                 }
@@ -847,12 +858,20 @@ impl AcpDriver {
 
     pub fn cancel(&self) {
         if let Some(sid) = self.session_id() {
-            let _ = self.conn.send_notification(CancelNotification::new(agent_client_protocol::v1::schema::SessionId::from(sid)));
+            let _ = self
+                .conn
+                .send_notification(CancelNotification::new(agent_client_protocol::v1::schema::SessionId::from(sid)));
         }
     }
 
     pub fn respond_permission(&self, id: &str, allow: bool) -> Result<()> {
-        let f = self.shared.pending_perms.lock().unwrap().remove(id).ok_or_else(|| anyhow!("no pending permission {id}"))?;
+        let f = self
+            .shared
+            .pending_perms
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or_else(|| anyhow!("no pending permission {id}"))?;
         f(allow);
         Ok(())
     }
@@ -869,7 +888,12 @@ impl AcpDriver {
         }
     }
 
-    async fn call_typed<R: JsonRpcRequest>(&self, req: R, timeout: Option<Duration>, what: &str) -> Result<R::Response> {
+    async fn call_typed<R: JsonRpcRequest>(
+        &self,
+        req: R,
+        timeout: Option<Duration>,
+        what: &str,
+    ) -> Result<R::Response> {
         let fut = self.conn.send_request(req).block_task();
         let mut exited = self.exited.clone();
         let limit = timeout.unwrap_or(Duration::MAX);

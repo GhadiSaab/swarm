@@ -4,7 +4,7 @@
 use super::theme;
 use super::widgets::{barred_md, fit, put, spinner, width, ChatLine};
 use crate::ipc::{Event, PeerThreadView};
-use crate::store::{PeerThread, PeerThreadMessage, Role, ThreadStatus};
+use crate::protocol::{PeerThread, PeerThreadMessage, Role, ThreadStatus};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -168,7 +168,13 @@ impl PeerThreadScreen {
             let badge = format!(" 👁 Read-only · @{} ", t.owner_handle);
             let bw = width(&badge);
             if right > bw + 2 {
-                put(buf, right - bw, area.y + 1, right, &vec![(badge.as_str(), Style::new().fg(theme::GOLD).bg(theme::SELECT_BG))]);
+                put(
+                    buf,
+                    right - bw,
+                    area.y + 1,
+                    right,
+                    &vec![(badge.as_str(), Style::new().fg(theme::GOLD).bg(theme::SELECT_BG))],
+                );
             }
         } else {
             put(buf, bx_end + 3, area.y + 1, right, &vec![("Loading teammate thread…", theme::mute())]);
@@ -213,7 +219,13 @@ impl PeerThreadScreen {
 
             if let Some(report) = &t.last_report {
                 lines.push(ChatLine::new(vec![("Latest report".into(), theme::bold(theme::FG))]));
-                barred_md(&mut lines, report, content_w.saturating_sub(2), theme::fg(theme::BORDER), theme::fg(theme::FG));
+                barred_md(
+                    &mut lines,
+                    report,
+                    content_w.saturating_sub(2),
+                    theme::fg(theme::BORDER),
+                    theme::fg(theme::FG),
+                );
                 lines.push(ChatLine::blank());
             }
 
@@ -235,7 +247,10 @@ impl PeerThreadScreen {
                     lines.push(ChatLine::blank());
                 }
                 None if t.changes.as_deref().is_some_and(|c| !c.trim().is_empty()) => {
-                    lines.push(ChatLine::new(vec![("Press d to fetch its read-only diff from your teammate.".into(), theme::faint())]));
+                    lines.push(ChatLine::new(vec![(
+                        "Press d to fetch its read-only diff from your teammate.".into(),
+                        theme::faint(),
+                    )]));
                     lines.push(ChatLine::blank());
                 }
                 None => {}
@@ -275,7 +290,8 @@ impl PeerThreadScreen {
         let fy = area.bottom().saturating_sub(2);
         buf.set_string(area.x, fy.saturating_sub(1), "─".repeat(area.width as usize), theme::fg(theme::BORDER));
         let owner = self.thread.as_ref().map(|t| t.owner_handle.as_str()).unwrap_or("teammate");
-        let foot = format!("👁 Watching @{owner}'s thread (read-only · runs on @{owner}'s machine & subscription)   esc back");
+        let foot =
+            format!("👁 Watching @{owner}'s thread (read-only · runs on @{owner}'s machine & subscription)   esc back");
         let foot = fit(&foot, area.width.saturating_sub(4));
         put(buf, area.x + 2, fy, right, &vec![(foot.as_str(), theme::faint())]);
     }

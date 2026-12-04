@@ -47,7 +47,7 @@ id = "fake-dev"
 name = "Fake Dev"
 command = ["$fake"]
 color = "#aaaaaa"
-env = { FAKE_MODE = "tools", FAKE_NAME = "fake-dev", FAKE_ON = "Rebase=>git rebase master || { printf '# demo\\\nhello\\\nlocal\\\nbye\\\n' > README.md; git add README.md; GIT_EDITOR=true git rebase --continue; }" }
+env = { FAKE_MODE = "tools", FAKE_NAME = "fake-dev", FAKE_ON = "Rebase=>while [ ! -f '$E2E_TMP/rebase.go' ]; do sleep 0.1; done; git rebase master || { printf '# demo\\\nhello\\\nlocal\\\nbye\\\n' > README.md; git add README.md; GIT_EDITOR=true git rebase --continue; }" }
 CFG
 
 tui_start 120 45 "$work"
@@ -86,6 +86,7 @@ printf 'local\n' >> "$work/README.md"; git -C "$work" commit -qam "local edit"
 wait_for '✔ Thread "Add bye" finished' 10 || fail "no second result"
 click_apply || fail "second Apply not clickable"
 wait_cmd 10 'card_col | grep -q "Resolving conflicts"' || fail "card does not say it is resolving: $(card_col)"
+touch "$E2E_TMP/rebase.go"
 wait_cmd 30 'grep -qx bye "$work/README.md"' || fail "not applied after resolving: $(cat "$work/README.md")"
 [ "$(tr '\n' ',' < "$work/README.md")" = "# demo,hello,local,bye," ] || fail "README wrong: $(cat "$work/README.md")"
 wait_cmd 5 'card_col | grep -c "✔ Applied" | grep -qx 2' || fail "second card not Applied: $(card_col)"

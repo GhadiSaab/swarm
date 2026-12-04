@@ -7,6 +7,7 @@
 //! `message_thread`, `ask_coordinator`) so threads can inspect/talk to peers and check in with
 //! the coordinator when genuinely blocked.
 use crate::ipc::Request;
+use crate::protocol::{StartThread, ToolCall, UpdateTask};
 use anyhow::{bail, Context, Result};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router, ServiceExt};
@@ -27,38 +28,6 @@ struct Shim {
 struct ThreadShim(Shim);
 
 #[derive(Serialize, Deserialize, JsonSchema)]
-struct StartThread {
-    /// 2-5 words naming the subject, e.g. "Count README words"
-    title: String,
-    /// agent id: claude, codex, copilot, agy or opencode (see your instructions)
-    harness: String,
-    /// complete, self-contained instructions for the thread
-    task: String,
-    /// optional model id for that agent; omit to use its default
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    /// optional reasoning/thinking effort (low, medium, high, xhigh, max); omit to use provider default
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-    /// true for threads that only read and report (research, questions): they work in the
-    /// project folder itself. Omit for anything that may change files: those get their own
-    /// copy, and the user applies the changes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    readonly: Option<bool>,
-    /// short team name for it, e.g. "backend" or "researcher" (addressable as @backend); omit to
-    /// derive one from the title
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    /// true for risky or complex changes: it researches read-only and proposes a plan first;
-    /// you (or the user) approve it with approve_plan or send feedback with reject_plan
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    plan: Option<bool>,
-    /// board task number it starts on (it claims that task)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    task_id: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
 struct AddTask {
     /// short task title
     title: String,
@@ -71,30 +40,6 @@ struct AddTask {
     /// thread to assign it to: number or @name (omit to leave it for any teammate to claim)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignee: Option<Value>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-struct UpdateTask {
-    /// task number (T<n>)
-    task_id: i64,
-    /// pending, in_progress, blocked, or done
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
-    /// replace the dependency list
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    depends_on: Option<Vec<i64>>,
-    /// thread number or @name; "none" unassigns
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    assignee: Option<Value>,
-    /// short note, e.g. why it is blocked
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -221,16 +166,16 @@ struct AskCoordinator {
 
 impl Shim {
     async fn call(&self, name: &str, args: Value) -> Result<String, String> {
-        self.relay(name, args).await.map_err(|e| format!("{e:#}"))
+        let call = ToolCall::from_wire(name, args).map_err(|e| format!("{e:#}"))?;
+        self.call_typed(call).await
     }
 
-    async fn relay(&self, name: &str, args: Value) -> Result<String> {
-        let req = Request::Tool {
-            project: self.project,
-            from_thread: self.from_thread,
-            name: name.to_string(),
-            args,
-        };
+    async fn call_typed(&self, call: ToolCall) -> Result<String, String> {
+        self.relay(call).await.map_err(|e| format!("{e:#}"))
+    }
+
+    async fn relay(&self, call: ToolCall) -> Result<String> {
+        let req = Request::Tool { project: self.project, from_thread: self.from_thread, call };
         let mut s = tokio::net::UnixStream::connect(&self.socket)
             .await
             .with_context(|| format!("connecting to swarm at {}", self.socket.display()))?;
@@ -256,7 +201,7 @@ impl Shim {
     #[tool(description = "Start a new thread (a background AI agent) on a new subject. Returns {thread_id}. \
                           Its report comes back to you as a message when it finishes; do not wait or poll.")]
     async fn start_thread(&self, Parameters(a): Parameters<StartThread>) -> Result<String, String> {
-        self.call("start_thread", to_value(&a)).await
+        self.call_typed(ToolCall::StartThread(a)).await
     }
 
     #[tool(description = "Send more work or a question to an existing thread. Returns {queued}: true when \
@@ -339,7 +284,7 @@ impl Shim {
     #[tool(description = "Change a board task: status (pending, in_progress, blocked, done), title, detail, \
                           dependencies, assignee, or note.")]
     async fn update_task(&self, Parameters(a): Parameters<UpdateTask>) -> Result<String, String> {
-        self.call("update_task", to_value(&a)).await
+        self.call_typed(ToolCall::UpdateTask(a)).await
     }
 
     #[tool(
@@ -459,7 +404,7 @@ impl ThreadShim {
 
     #[tool(description = "Update your own board task: status (e.g. \"blocked\"), note, or result.")]
     async fn update_task(&self, Parameters(a): Parameters<UpdateTask>) -> Result<String, String> {
-        self.0.call("update_task", to_value(&a)).await
+        self.0.call_typed(ToolCall::UpdateTask(a)).await
     }
 
     #[tool(description = "Message the lead (@lead), a teammate by name (@backend) or number (#3), or broadcast to \
@@ -490,4 +435,49 @@ pub fn run(project: i64, thread: Option<i64>, socket: Option<PathBuf>) -> Result
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Caller;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn advertised_tools_match_dispatch_permissions() {
+        let lead = Shim::tool_router().list_all();
+        let worker = ThreadShim::tool_router().list_all();
+        for (tools, caller) in [(lead, Caller::Lead), (worker, Caller::Worker)] {
+            let names: BTreeSet<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            assert_eq!(names, ToolCall::advertised(caller));
+        }
+    }
+
+    #[test]
+    fn typed_tool_calls_keep_the_socket_shape_and_validate_arguments() -> Result<()> {
+        let request = serde_json::json!({
+            "cmd": "tool", "project": 3, "from_thread": null, "name": "update_task",
+            "args": {"task_id": "T2", "depends_on": ["T1", 3], "assignee": null, "status": "in_progress"}
+        });
+        let decoded: Request = serde_json::from_value(request)?;
+        let Request::Tool { project: 3, from_thread: None, call: ToolCall::UpdateTask(ref task) } = decoded else {
+            panic!("expected an update_task call");
+        };
+        assert_eq!(task.task_id.0, 2);
+        assert_eq!(task.depends_on.as_ref().map(|deps| deps.0.as_slice()), Some(&[1, 3][..]));
+        assert!(matches!(task.assignee, Some(None)));
+        let encoded = serde_json::to_value(decoded)?;
+        assert_eq!(encoded["name"], "update_task");
+        assert_eq!(encoded["args"]["status"], "in_progress");
+        assert!(encoded["args"].as_object().is_some_and(|args| args.contains_key("assignee")));
+        let _: Request = serde_json::from_value(serde_json::json!({
+            "cmd": "tool", "project": 3, "name": "list_tasks"
+        }))?;
+        assert!(serde_json::from_value::<Request>(serde_json::json!({
+            "cmd": "tool", "project": 3, "name": "start_thread",
+            "args": {"title": "a", "task": "b", "harness": "fake", "readonly": "true"}
+        }))
+        .is_err());
+        Ok(())
+    }
 }

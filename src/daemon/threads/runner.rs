@@ -2,9 +2,9 @@
 use super::super::{projects, share};
 use super::workspace::{apply, auto_finish, ensure_workdir, record_changes};
 use super::{
-    active_mods, changed, coordinator, ensure_working, get, now, publish, set_status, worktree,
-    Delivery, QueuedTurn, Slot, State, ASKS, MAX_COORDINATOR_ASKS, MAX_PEER_HOPS,
-    REPORT_TO_COORDINATOR, STEERED_NOTE, WAITING_COORDINATOR, INTERRUPTED,
+    active_mods, changed, coordinator, ensure_working, get, now, publish, set_status, worktree, Delivery, QueuedTurn,
+    Slot, State, ASKS, INTERRUPTED, MAX_COORDINATOR_ASKS, MAX_PEER_HOPS, REPORT_TO_COORDINATOR, STEERED_NOTE,
+    WAITING_COORDINATOR,
 };
 use crate::agent::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
 use crate::ipc::Event;
@@ -120,13 +120,7 @@ pub fn ask_coordinator(
     }
     slot.asked_this_turn.store(true, Ordering::SeqCst);
     *slot.awaiting_coordinator.lock().unwrap() = Some(question.to_string());
-    coordinator::store_thread_message(
-        st,
-        project,
-        src.id,
-        Role::System,
-        &format!("❓ Asked coordinator: {question}"),
-    );
+    coordinator::store_thread_message(st, project, src.id, Role::System, &format!("❓ Asked coordinator: {question}"));
     let chat_line = format!("❓ Thread #{} \"{}\" asks coordinator: {question}", src.number, src.title);
     if let Some(m) = coordinator::post(st, project, Some(src.id), Role::System, &chat_line) {
         let for_coord = format!(
@@ -144,7 +138,6 @@ pub fn ask_coordinator(
         "instruction": "Your question has been sent to the coordinator. Stop your current turn now and wait — you will be resumed automatically with the answer."
     }))
 }
-
 
 /// The user talks to thread `id` (internal id) from its screen.
 pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<Delivery> {
@@ -169,7 +162,11 @@ pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<D
 /// stays one `read_thread` away).
 fn report_budget(st: &State) -> usize {
     let n = st.cfg().defaults.report_chars;
-    if n == 0 { REPORT_TO_COORDINATOR } else { n }
+    if n == 0 {
+        REPORT_TO_COORDINATOR
+    } else {
+        n
+    }
 }
 
 /// Keep the coordinator's copy of a report within `max_chars`. When a huge report exceeds the
@@ -194,9 +191,12 @@ pub(super) fn user_steering_summary(text: &str) -> String {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
     let head: String = chars.by_ref().take(MAX).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
-
 
 /// Deliver a message to thread `id`:
 /// - Always writes the message into the thread's transcript immediately so it is visible right away.
@@ -245,14 +245,20 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
     }
 }
 
-pub(super) async fn deliver_pub(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: String, from: Role) -> Delivery {
+pub(super) async fn deliver_pub(
+    st: &Arc<State>,
+    project_id: i64,
+    id: i64,
+    title: &str,
+    text: String,
+    from: Role,
+) -> Delivery {
     deliver(st, project_id, id, title, text, from).await
 }
 
 pub(super) fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> bool {
     enqueue_item(st, id, QueuedTurn { text, from, recorded: false, handoff: false })
 }
-
 
 pub(super) fn enqueue_item(st: &Arc<State>, id: i64, item: QueuedTurn) -> bool {
     let slot = st.threads.slot(id);
@@ -307,7 +313,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         let mut reconnect_attempts: u32 = 0;
         const RECONNECT_BACKOFF_SECS: [u64; 2] = [3, 8];
         let result = loop {
-            if let Err(e) = ensure_workdir(st, id) {
+            if let Err(e) = ensure_workdir(st, id).await {
                 break Err(e);
             }
             let cur_harness = st.db().thread(id).map(|t| t.harness).unwrap_or_default();
@@ -324,15 +330,16 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     }
                     let local_dir = std::path::PathBuf::from(t.workdir.clone()?);
                     let rdir = crate::remote::thread_remote_dir(def, t.project_id, t.number, &t.title);
-                    let edits = worktree::Kind::parse(t.kind.as_deref()) != worktree::Kind::Direct;
+                    let edits = worktree::Kind::is_writable(t.kind.as_deref());
                     Some((host, local_dir, rdir, edits))
                 })
             };
             if let Some((host, local_dir, rdir, _)) = sync_target.clone() {
-                if let Err(e) = tokio::task::spawn_blocking(move || crate::remote::sync_to_remote(&host, &local_dir, &rdir))
-                    .await
-                    .map_err(|e| anyhow!("{e}"))
-                    .and_then(|r| r)
+                if let Err(e) =
+                    tokio::task::spawn_blocking(move || crate::remote::sync_to_remote(&host, &local_dir, &rdir))
+                        .await
+                        .map_err(|e| anyhow!("{e}"))
+                        .and_then(|r| r)
                 {
                     break Err(anyhow!("syncing workspace to remote host failed: {e:#}"));
                 }
@@ -340,7 +347,9 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             let msg_count_before: i64 = st
                 .db()
                 .conn
-                .query_row("SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'", [id], |r| r.get(0))
+                .query_row("SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'", [id], |r| {
+                    r.get(0)
+                })
                 .unwrap_or(0);
             let r = turn(st, slot, id, turn_prompt.clone(), from, first_attempt).await;
             first_attempt = false;
@@ -396,7 +405,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     let delay = RECONNECT_BACKOFF_SECS[reconnect_attempts as usize];
                     reconnect_attempts += 1;
                     // Save any partial worktree edits already on disk before reconnecting.
-                    record_changes(st, id);
+                    record_changes(st, id).await;
                     let old_agent = slot.agent.lock().unwrap().take();
                     if let Some(a) = old_agent {
                         a.shutdown().await;
@@ -404,9 +413,11 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     let msg_count_after: i64 = st
                         .db()
                         .conn
-                        .query_row("SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'", [id], |r| {
-                            r.get(0)
-                        })
+                        .query_row(
+                            "SELECT count(*) FROM messages WHERE thread_id = ?1 AND scope = 'thread'",
+                            [id],
+                            |r| r.get(0),
+                        )
                         .unwrap_or(0);
                     let had_progress = msg_count_after > msg_count_before + 1;
                     if had_progress && !handoff {
@@ -445,7 +456,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             continue; // stopped meanwhile: no report
         }
         // Always capture worktree changes on disk (even after an error/disconnect) so partial edits stay visible.
-        record_changes(st, id);
+        record_changes(st, id).await;
         let Ok(t) = st.db().thread(id) else { return };
         if handoff {
             match result {
@@ -482,7 +493,13 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                 }
                 Err(e) => {
                     let e = format!("{e:#}");
-                    coordinator::store_thread_message(st, t.project_id, id, Role::System, &format!("Handoff failed: {e}"));
+                    coordinator::store_thread_message(
+                        st,
+                        t.project_id,
+                        id,
+                        Role::System,
+                        &format!("Handoff failed: {e}"),
+                    );
                     set_status(st, id, ThreadStatus::NeedsYou, Some(&e));
                 }
             }
@@ -502,14 +519,22 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
             continue;
         }
-        if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED) && slot.switching.swap(false, Ordering::SeqCst) {
+        if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED) && slot.switching.swap(false, Ordering::SeqCst)
+        {
             // an in-place switch: the handoff turn queued at the front runs next on the new agent
             continue;
         }
-        if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED) && slot.budget_paused.swap(false, Ordering::SeqCst) {
+        if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED)
+            && slot.budget_paused.swap(false, Ordering::SeqCst)
+        {
             let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
             if inbox_empty {
-                set_status(st, id, ThreadStatus::NeedsYou, Some("Paused at its token budget — send a message to continue"));
+                set_status(
+                    st,
+                    id,
+                    ThreadStatus::NeedsYou,
+                    Some("Paused at its token budget — send a message to continue"),
+                );
             }
             continue;
         }
@@ -543,7 +568,13 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             Ok(report) => (format!("Thread #{} \"{}\" finished:\n{report}", t.number, t.title), Role::Thread, None),
             Err(e) => {
                 let e = format!("{e:#}");
-                coordinator::store_thread_message(st, t.project_id, id, Role::System, &format!("Stopped with a problem: {e}"));
+                coordinator::store_thread_message(
+                    st,
+                    t.project_id,
+                    id,
+                    Role::System,
+                    &format!("Stopped with a problem: {e}"),
+                );
                 (format!("Thread #{} \"{}\" stopped with a problem: {e}", t.number, t.title), Role::System, Some(e))
             }
         };
@@ -591,10 +622,8 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
             direct_notes.extend(std::mem::take(&mut *slot.steered_user_notes.lock().unwrap()));
             for note in &direct_notes {
-                for_coordinator.push_str(&format!(
-                    "[User directly told thread #{} \"{}\": {note}]\n",
-                    t.number, t.title
-                ));
+                for_coordinator
+                    .push_str(&format!("[User directly told thread #{} \"{}\": {note}]\n", t.number, t.title));
             }
             for_coordinator.push_str(&clip_report_for_coordinator(&body, t.number, report_budget(st)));
             if planned {
@@ -628,7 +657,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                 }
             } else {
                 let policy = projects::finish_policy(&st.db(), t.project_id);
-                let edits = worktree::Kind::parse(t.kind.as_deref()) != worktree::Kind::Direct;
+                let edits = worktree::Kind::is_writable(t.kind.as_deref());
                 let pending = t.changes.is_some() || t.finish.as_deref() == Some("fixing");
                 if policy != crate::config::FinishPolicy::Manual && edits && pending {
                     let (st, slot) = (st.clone(), st.threads.slot(id));
@@ -674,7 +703,7 @@ pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModI
         },
         title = t.title,
         dir = t.workdir.as_deref().unwrap_or("."),
-        own = match worktree::Kind::parse(t.kind.as_deref()) {
+        own = match worktree::Kind::parse(t.kind.as_deref()).unwrap_or(worktree::Kind::Direct) {
             worktree::Kind::Git => format!(
                 " This folder is your own git worktree on branch {}: change files freely, the user reviews and \
                  applies your changes to the real project. Committing is optional.",
@@ -727,7 +756,7 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     // a read-only thread works in the user's real folder, and a thread in plan mode only
     // researches until its plan is approved: read-only mode + strict read-only permission rules
     // (reads, swarm peer tools, and verified read-only inspection commands), whatever the policy
-    let direct = worktree::Kind::parse(t.kind.as_deref()) == worktree::Kind::Direct;
+    let direct = worktree::Kind::parse(t.kind.as_deref())? == worktree::Kind::Direct;
     let planning = t.plan_mode && t.plan_state.as_deref() != Some("approved");
     let perms = if direct || planning {
         Permissions::ReadOnly
@@ -740,7 +769,12 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     if let Some(a) = current {
         let model_matches = a.harness().model == def.model || (def.model.is_some() && a.active_model() == def.model);
         let perms_match = slot.perms.lock().unwrap().is_none_or(|p| p == perms);
-        if !a.has_exited() && a.harness().id == t.harness && model_matches && a.harness().effort == def.effort && perms_match {
+        if !a.has_exited()
+            && a.harness().id == t.harness
+            && model_matches
+            && a.harness().effort == def.effort
+            && perms_match
+        {
             return Ok((a, false));
         }
         slot.agent.lock().unwrap().take();
@@ -765,7 +799,8 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         AgentOptions::from_settings(&acp_settings, perms)
     };
     // one cargo target dir per project: compiled dependencies are shared, not rebuilt per worktree
-    if !direct && !def.is_remote() && st.cfg().worktrees.share_cargo_target && !def.env.contains_key("CARGO_TARGET_DIR") {
+    if !direct && !def.is_remote() && st.cfg().worktrees.share_cargo_target && !def.env.contains_key("CARGO_TARGET_DIR")
+    {
         let is_cargo = dir.ancestors().take(4).any(|d| d.join("Cargo.toml").is_file());
         if is_cargo && std::env::var_os("CARGO_TARGET_DIR").is_none() {
             let target = worktree::shared_cargo_target(t.project_id);
@@ -780,31 +815,15 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     // When `rtk` mod is active locally, prepend our script-safe RTK PATH shim so noisy
     // git/cargo/pytest/gh inspection commands are auto-compacted even if the agent forgets `rtk`.
     if let Some(shim_dir) = crate::mods::ensure_rtk_shim_dir(&mods, def.is_remote()) {
-        let base_path = def
-            .env
-            .get("PATH")
-            .cloned()
-            .or_else(|| std::env::var("PATH").ok())
-            .unwrap_or_default();
+        let base_path = def.env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
         let shim_s = shim_dir.to_string_lossy();
         let already = base_path.split(':').any(|p| p == shim_s.as_ref());
         if !already {
-            let next = if base_path.is_empty() {
-                shim_s.into_owned()
-            } else {
-                format!("{shim_s}:{base_path}")
-            };
+            let next = if base_path.is_empty() { shim_s.into_owned() } else { format!("{shim_s}:{base_path}") };
             def.env.insert("PATH".into(), next);
         }
     }
-    let (agent, fresh) = AgentHandle::open(
-        &def,
-        &dir,
-        mcps,
-        opts,
-        t.acp_session_id.clone(),
-    )
-    .await?;
+    let (agent, fresh) = AgentHandle::open(&def, &dir, mcps, opts, t.acp_session_id.clone()).await?;
     if fresh {
         if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
             st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, t.id])?;
@@ -850,9 +869,11 @@ fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, cached: u64, out: 
     let cost = if cost > 0.0 {
         cost
     } else {
-        let model = st.db().thread(id).ok().and_then(|t| {
-            t.model.or_else(|| st.cfg().harness(&t.harness).and_then(|h| h.model.clone()))
-        });
+        let model = st
+            .db()
+            .thread(id)
+            .ok()
+            .and_then(|t| t.model.or_else(|| st.cfg().harness(&t.harness).and_then(|h| h.model.clone())));
         let input = dtot.saturating_sub(dcached).saturating_sub(dout);
         st.cfg().estimate_cost(model.as_deref(), input, dcached, dout).unwrap_or(0.0)
     };
@@ -986,7 +1007,8 @@ impl Segment {
         self.flushed = Some(Instant::now());
         match self.id {
             None => {
-                self.id = coordinator::store_thread_message(st, self.project, self.thread, Role::Thread, body).map(|m| m.id)
+                self.id =
+                    coordinator::store_thread_message(st, self.project, self.thread, Role::Thread, body).map(|m| m.id)
             }
             Some(mid) => coordinator::update_thread_message(st, mid, body),
         }
@@ -1030,7 +1052,14 @@ fn note_retry(st: &State, slot: &Slot, project: i64, thread: i64, attempt: u32, 
         Role::System,
         &format!("↻ Provider error — the agent is retrying (attempt {attempt}): {short}"),
     );
-    publish(st, Event::ThreadActivity { project, thread, line: Some(format!("Retrying after provider error (attempt {attempt})…")) });
+    publish(
+        st,
+        Event::ThreadActivity {
+            project,
+            thread,
+            line: Some(format!("Retrying after provider error (attempt {attempt})…")),
+        },
+    );
 }
 
 fn set_activity(st: &State, slot: &Slot, project: i64, thread: i64, line: Option<String>) {
@@ -1083,7 +1112,8 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     // Text emitted after the last tool call / file edit: the thread's actual final report
     // without intermediate step-by-step tool narration ("Reading X... Now checking Y...").
     let mut final_text = String::new();
-    let mut seg = Segment { project: t.project_id, thread: id, id: None, body: String::new(), flushed: None, dirty: false };
+    let mut seg =
+        Segment { project: t.project_id, thread: id, id: None, body: String::new(), flushed: None, dirty: false };
     let mut edits: Vec<(std::path::PathBuf, u32, u32)> = Vec::new();
     let mut last_tool: Option<String> = None;
     // a finished tool call's line waits for the next event: when that is the file
@@ -1097,6 +1127,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     let mut problems: Vec<String> = Vec::new();
     let mut failed_tools: Vec<String> = Vec::new();
     let mut exited = false;
+    use super::super::denials::{self, TurnOutcome};
     let mut denials = super::super::denials::Denials::default();
     let mut continuations: u32 = 0;
     slot.interrupted.store(false, Ordering::SeqCst);
@@ -1107,192 +1138,204 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     }
     let mut next_prompt = Some(prompt);
     'prompt: while let Some(prompt) = next_prompt.take() {
-    let mut stop_reason: Option<String> = None;
-    let mut prompt_text = String::new();
-    let turn = agent.prompt(prompt);
-    tokio::pin!(turn);
-    let mut turn_result: Option<Result<()>> = None;
-    loop {
-        tokio::select! {
-            ev = rx.recv() => { if ev.is_ok() { touch_live(st, slot, t.project_id, id); } match ev {
-                Ok(AgentEvent::Text(x)) => {
-                    flush_tool(&mut pending_tool);
-                    prompt_text.push_str(&x);
-                    all.push_str(&x);
-                    final_text.push_str(&x);
-                    seg.push(st, &x);
-                    slot.live.lock().unwrap().text(&x);
-                    if x.trim_start().starts_with("Info: Response was interrupted") {
-                        // copilot's own retry after a transient provider error
-                        let attempt = slot.live.lock().unwrap().retries.len() as u32 + 1;
-                        note_retry(st, slot, t.project_id, id, attempt, x.trim());
-                    }
-                }
-                Ok(AgentEvent::ToolCall { title, status }) => {
-                    // keep narration from running into the next sentence: a paragraph break,
-                    // the same spacing the lead's replies use around tool calls
-                    if !all.trim().is_empty() {
-                        while !all.ends_with("\n\n") {
-                            all.push('\n');
+        let mut stop_reason = None;
+        let mut prompt_text = String::new();
+        let turn = agent.prompt(prompt);
+        tokio::pin!(turn);
+        let mut turn_result: Option<Result<()>> = None;
+        loop {
+            tokio::select! {
+                ev = rx.recv() => { if ev.is_ok() { touch_live(st, slot, t.project_id, id); } match ev {
+                    Ok(AgentEvent::Text(x)) => {
+                        flush_tool(&mut pending_tool);
+                        prompt_text.push_str(&x);
+                        all.push_str(&x);
+                        final_text.push_str(&x);
+                        seg.push(st, &x);
+                        slot.live.lock().unwrap().text(&x);
+                        if x.trim_start().starts_with("Info: Response was interrupted") {
+                            // copilot's own retry after a transient provider error
+                            let attempt = slot.live.lock().unwrap().retries.len() as u32 + 1;
+                            note_retry(st, slot, t.project_id, id, attempt, x.trim());
                         }
                     }
-                    final_text.clear();
-                    seg.end(st);
-                    flush_tool(&mut pending_tool);
-                    let title = title.trim().to_string();
-                    match status.as_str() {
-                        "completed" | "failed" => {
-                            set_activity(st, slot, t.project_id, id, None);
+                    Ok(AgentEvent::ToolCall { title, status }) => {
+                        // keep narration from running into the next sentence: a paragraph break,
+                        // the same spacing the lead's replies use around tool calls
+                        if !all.trim().is_empty() {
+                            while !all.ends_with("\n\n") {
+                                all.push('\n');
+                            }
+                        }
+                        final_text.clear();
+                        seg.end(st);
+                        flush_tool(&mut pending_tool);
+                        let title = title.trim().to_string();
+                        match status.as_str() {
+                            "completed" | "failed" => {
+                                set_activity(st, slot, t.project_id, id, None);
+                                {
+                                    let mut live = slot.live.lock().unwrap();
+                                    live.end_text();
+                                    let mark = if status == "failed" { "✗" } else { "•" };
+                                    live.line(format!("{mark} {title}"));
+                                    if status == "failed" && !title.is_empty() && !live.failed_tools.contains(&title) {
+                                        live.failed_tools.push(title.clone());
+                                    }
+                                }
+                                if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
+                                    failed_tools.push(title.clone());
+                                }
+                                if !title.is_empty() && last_tool.as_deref() != Some(title.as_str()) {
+                                    let mark = if status == "failed" { "✗" } else { "•" };
+                                    pending_tool = Some(format!("{mark} {title}"));
+                                    last_tool = Some(title);
+                                }
+                            }
+                            _ if !title.is_empty() => set_activity(st, slot, t.project_id, id, Some(title)),
+                            _ => {}
+                        }
+                    }
+                    Ok(AgentEvent::FileEdit { path, added, removed }) => {
+                        let e = (path, added, removed);
+                        pending_tool = None;
+                        final_text.clear();
+                        if !edits.contains(&e) {
+                            seg.end(st);
+                            let shown = e.0.strip_prefix(t.workdir.as_deref().unwrap_or("/nonexistent")).unwrap_or(&e.0);
                             {
                                 let mut live = slot.live.lock().unwrap();
                                 live.end_text();
-                                let mark = if status == "failed" { "✗" } else { "•" };
-                                live.line(format!("{mark} {title}"));
-                                if status == "failed" && !title.is_empty() && !live.failed_tools.contains(&title) {
-                                    live.failed_tools.push(title.clone());
-                                }
+                                live.line(format!("✎ {} +{} −{}", shown.display(), e.1, e.2));
                             }
-                            if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
-                                failed_tools.push(title.clone());
-                            }
-                            if !title.is_empty() && last_tool.as_deref() != Some(title.as_str()) {
-                                let mark = if status == "failed" { "✗" } else { "•" };
-                                pending_tool = Some(format!("{mark} {title}"));
-                                last_tool = Some(title);
-                            }
+                            coordinator::store_thread_message(
+                                st, t.project_id, id, Role::System,
+                                &format!("✎ {} +{} −{}", shown.display(), e.1, e.2),
+                            );
+                            edits.push(e);
                         }
-                        _ if !title.is_empty() => set_activity(st, slot, t.project_id, id, Some(title)),
-                        _ => {}
                     }
-                }
-                Ok(AgentEvent::FileEdit { path, added, removed }) => {
-                    let e = (path, added, removed);
-                    pending_tool = None;
-                    final_text.clear();
-                    if !edits.contains(&e) {
+                    Ok(AgentEvent::Permission { id: perm_id, title }) => {
+                        // "ask" policy: the thread waits until the user answers on its screen
                         seg.end(st);
-                        let shown = e.0.strip_prefix(t.workdir.as_deref().unwrap_or("/nonexistent")).unwrap_or(&e.0);
+                        flush_tool(&mut pending_tool);
+                        let ask = format!("{ASKS}{}", title.trim());
+                        // shown live on the thread screen with Allow / Deny; the answer is recorded
+                        *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
+                        set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
+                    }
+                    Ok(AgentEvent::PolicyDenied { title, reason }) => {
+                        seg.end(st);
+                        flush_tool(&mut pending_tool);
+                        coordinator::store_thread_message(
+                            st, t.project_id, id, Role::System,
+                            &super::super::denials::Denials::note(&title, &reason),
+                        );
+                        if agent.denial_needs_steer() {
+                            let (a, r) = (agent.clone(), format!("[swarm] {reason}"));
+                            tokio::spawn(async move {
+                                let _ = a.steer(&r).await;
+                            });
+                        }
                         {
                             let mut live = slot.live.lock().unwrap();
                             live.end_text();
-                            live.line(format!("✎ {} +{} −{}", shown.display(), e.1, e.2));
+                            live.line(format!("⊘ blocked {title}"));
+                            live.denials.push(format!("{title}: {reason}"));
                         }
-                        coordinator::store_thread_message(
-                            st, t.project_id, id, Role::System,
-                            &format!("✎ {} +{} −{}", shown.display(), e.1, e.2),
+                        denials.push(title, reason);
+                    }
+                    Ok(AgentEvent::Retrying { attempt, message }) => {
+                        note_retry(st, slot, t.project_id, id, attempt, &message);
+                    }
+                    Ok(AgentEvent::Usage { total_tokens, cached_tokens, output_tokens, cost_usd, cumulative }) => {
+                        record_usage(st, slot, id, total_tokens, cached_tokens, output_tokens, cost_usd, cumulative);
+                    }
+                    Ok(AgentEvent::Context { used, window }) => {
+                        // keep a known window when a harness (e.g. claude) reports only the size
+                        let _ = st.db().conn.execute(
+                            "UPDATE threads SET context_tokens = ?1, context_window = CASE WHEN ?2 > 0 THEN ?2 ELSE context_window END WHERE id = ?3",
+                            params![used as i64, window.unwrap_or(0) as i64, id],
                         );
-                        edits.push(e);
-                    }
-                }
-                Ok(AgentEvent::Permission { id: perm_id, title }) => {
-                    // "ask" policy: the thread waits until the user answers on its screen
-                    seg.end(st);
-                    flush_tool(&mut pending_tool);
-                    let ask = format!("{ASKS}{}", title.trim());
-                    // shown live on the thread screen with Allow / Deny; the answer is recorded
-                    *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
-                    set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
-                }
-                Ok(AgentEvent::PolicyDenied { title, reason }) => {
-                    seg.end(st);
-                    flush_tool(&mut pending_tool);
-                    coordinator::store_thread_message(
-                        st, t.project_id, id, Role::System,
-                        &super::super::denials::Denials::note(&title, &reason),
-                    );
-                    if agent.denial_needs_steer() {
-                        let (a, r) = (agent.clone(), format!("[swarm] {reason}"));
-                        tokio::spawn(async move {
-                            let _ = a.steer(&r).await;
-                        });
-                    }
-                    {
-                        let mut live = slot.live.lock().unwrap();
-                        live.end_text();
-                        live.line(format!("⊘ blocked {title}"));
-                        live.denials.push(format!("{title}: {reason}"));
-                    }
-                    denials.push(title, reason);
-                }
-                Ok(AgentEvent::Retrying { attempt, message }) => {
-                    note_retry(st, slot, t.project_id, id, attempt, &message);
-                }
-                Ok(AgentEvent::Usage { total_tokens, cached_tokens, output_tokens, cost_usd, cumulative }) => {
-                    record_usage(st, slot, id, total_tokens, cached_tokens, output_tokens, cost_usd, cumulative);
-                }
-                Ok(AgentEvent::Context { used, window }) => {
-                    // keep a known window when a harness (e.g. claude) reports only the size
-                    let _ = st.db().conn.execute(
-                        "UPDATE threads SET context_tokens = ?1, context_window = CASE WHEN ?2 > 0 THEN ?2 ELSE context_window END WHERE id = ?3",
-                        params![used as i64, window.unwrap_or(0) as i64, id],
-                    );
-                    changed(st, id);
-                }
-                Ok(AgentEvent::ModelResolved(live)) => {
-                    let cur = st.db().thread(id).ok().and_then(|t| t.model);
-                    if !live.is_empty() && cur.as_deref() != Some(live.as_str()) {
-                        let _ = st.db().conn.execute("UPDATE threads SET model = ?1 WHERE id = ?2", params![live, id]);
                         changed(st, id);
                     }
-                }
-                Ok(AgentEvent::Error(e)) => problems.push(e),
-                Ok(AgentEvent::TurnEnded { stop_reason: r }) => {
-                    stop_reason = Some(r);
-                    break;
-                }
-                Ok(AgentEvent::Exited { error }) => {
-                    exited = true;
-                    problems.extend(error);
-                    break;
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            }},
-            r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
-            _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+                    Ok(AgentEvent::ModelResolved(live)) => {
+                        let cur = st.db().thread(id).ok().and_then(|t| t.model);
+                        if !live.is_empty() && cur.as_deref() != Some(live.as_str()) {
+                            let _ = st.db().conn.execute("UPDATE threads SET model = ?1 WHERE id = ?2", params![live, id]);
+                            changed(st, id);
+                        }
+                    }
+                    Ok(AgentEvent::Error(e)) => problems.push(e),
+                    Ok(AgentEvent::TurnEnded { stop_reason: r }) => {
+                        stop_reason = Some(r);
+                        break;
+                    }
+                    Ok(AgentEvent::Exited { error }) => {
+                        exited = true;
+                        problems.extend(error);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }},
+                r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
+                _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+            }
         }
-    }
-    if turn_result.is_none() && !exited {
-        // let the prompt call settle so the next prompt starts on a clean turn
-        if let Ok(r) = tokio::time::timeout(Duration::from_secs(2), &mut turn).await {
-            turn_result = Some(r);
+        if turn_result.is_none() && !exited {
+            // let the prompt call settle so the next prompt starts on a clean turn
+            if let Ok(r) = tokio::time::timeout(Duration::from_secs(2), &mut turn).await {
+                turn_result = Some(r);
+            }
         }
-    }
-    if let Some(Err(e)) = &turn_result {
-        let e = format!("{e:#}");
-        if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
-            problems.push(e);
+        if let Some(Err(e)) = &turn_result {
+            let e = format!("{e:#}");
+            if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
+                problems.push(e);
+            }
         }
-    }
-    let interrupted = slot.interrupted.load(Ordering::SeqCst);
-    if !exited
-        && !agent.has_exited()
-        && super::super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, &prompt_text, continuations)
-    {
-        continuations += 1;
-        problems.clear();
-        super::super::denials::strip_trailing_cancel(&mut all);
-        super::super::denials::strip_trailing_cancel(&mut final_text);
-        seg.end(st);
-        flush_tool(&mut pending_tool);
-        coordinator::store_thread_message(
-            st,
-            t.project_id,
-            id,
-            Role::System,
-            "↻ The harness ended the turn after a blocked call — telling it why and continuing…",
-        );
-        next_prompt = Some(denials.continue_prompt());
-        continue 'prompt;
-    }
-    if interrupted && problems.iter().any(|p| super::super::denials::is_false_cancel(None, std::slice::from_ref(p))) {
-        problems.clear();
-        problems.push(INTERRUPTED.to_string());
-    } else if interrupted && stop_reason.as_deref() == Some("cancelled") && problems.is_empty() {
-        problems.push(INTERRUPTED.to_string());
-    }
-    break 'prompt;
+        let interrupted = slot.interrupted.load(Ordering::SeqCst);
+        let outcome = TurnOutcome::classify(&denials, interrupted, stop_reason.as_ref(), &problems, &prompt_text);
+        if !exited && !agent.has_exited() && outcome.can_resume(&denials, continuations) {
+            continuations += 1;
+            problems.clear();
+            super::super::denials::strip_trailing_cancel(&mut all);
+            super::super::denials::strip_trailing_cancel(&mut final_text);
+            seg.end(st);
+            flush_tool(&mut pending_tool);
+            coordinator::store_thread_message(
+                st,
+                t.project_id,
+                id,
+                Role::System,
+                "↻ The harness ended the turn after a blocked call — telling it why and continuing…",
+            );
+            next_prompt = Some(denials.continue_prompt());
+            continue 'prompt;
+        }
+        match outcome {
+            TurnOutcome::UserCancelled => {
+                denials::remove_cancellation_messages(&mut problems);
+                if problems.is_empty() {
+                    problems.push(INTERRUPTED.to_owned());
+                }
+            }
+            TurnOutcome::PolicyDenied | TurnOutcome::UnexpectedCancellation => {
+                denials::remove_cancellation_messages(&mut problems);
+                denials::strip_trailing_cancel(&mut all);
+                denials::strip_trailing_cancel(&mut final_text);
+                problems.push(match outcome {
+                    TurnOutcome::PolicyDenied => {
+                        "The thread stopped after a tool call was blocked by the permission policy.".into()
+                    }
+                    _ => "The thread's harness stopped the turn unexpectedly.".into(),
+                });
+            }
+            TurnOutcome::Completed | TurnOutcome::TimedOut | TurnOutcome::Failed => {}
+        }
+        break 'prompt;
     }
     seg.end(st);
     flush_tool(&mut pending_tool);

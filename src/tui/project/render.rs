@@ -1,14 +1,12 @@
 //! Pure Ratatui rendering for `ProjectScreen` (chat log, threads sidebar, popovers, new-thread modal).
 use super::super::theme;
-use super::super::widgets::{
-    self, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ModelHit, Spans,
-};
+use super::super::widgets::{self, fit, key_hints, put, tilde, width, wrap, Btn, ChatLine, ModelHit, Spans};
 use super::{
-    change_label, now, Hit, ProjectScreen, SidebarTab, CARDS_MIN_WIDTH, CARD_H, EXPLAINER,
-    MAX_MEASURE, PREVIEW_LINES, PROJECT_SLASH_COMMANDS,
+    change_label, now, Hit, ProjectScreen, SidebarTab, CARDS_MIN_WIDTH, CARD_H, EXPLAINER, MAX_MEASURE, PREVIEW_LINES,
+    PROJECT_SLASH_COMMANDS,
 };
 use crate::ipc::MessageView;
-use crate::store::{Role, ThreadStatus};
+use crate::protocol::{Role, ThreadStatus};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -43,23 +41,34 @@ impl ProjectScreen {
             if let Some(tid) = m.thread_id.filter(|_| self.thread_message(&mut out, m, text_w)) {
                 let bar = if m.role == Role::Thread { theme::fg(theme::BLUE) } else { theme::fg(theme::PINK) };
                 let mut buttons = ChatLine::new(vec![("▎ ".into(), bar)]).with_bg(theme::SURFACE);
-                let changes = self.thread(Some(tid)).filter(|t| t.finish.as_deref() != Some("applied")).and_then(|t| t.changes.clone());
+                let changes = self
+                    .thread(Some(tid))
+                    .filter(|t| t.finish.as_deref() != Some("applied"))
+                    .and_then(|t| t.changes.clone());
                 if let Some(c) = changes.filter(|_| latest.get(&tid) == Some(&m.id)) {
                     let files: Vec<String> = c.lines().filter_map(change_label).collect();
                     let text = format!("Changed: {}", files.join(", "));
                     for l in wrap(&text, text_w) {
-                        out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, theme::fg(theme::GREEN))]).with_bg(theme::SURFACE));
+                        out.push(
+                            ChatLine::new(vec![("▎ ".into(), bar), (l, theme::fg(theme::GREEN))])
+                                .with_bg(theme::SURFACE),
+                        );
                     }
                     buttons = buttons.with_button("Apply", Btn::Apply(tid));
-                    let git = self.thread(Some(tid)).is_some_and(|t| t.kind.as_deref() == Some("git") && t.branch.is_some());
+                    let git =
+                        self.thread(Some(tid)).is_some_and(|t| t.kind.as_deref() == Some("git") && t.branch.is_some());
                     if git {
-                        let lbl = if self.thread(Some(tid)).is_some_and(|t| t.pr_url.is_some()) { "Update PR" } else { "Push & PR" };
+                        let lbl = if self.thread(Some(tid)).is_some_and(|t| t.pr_url.is_some()) {
+                            "Update PR"
+                        } else {
+                            "Push & PR"
+                        };
                         buttons = buttons.with_button(lbl, Btn::Pr(tid));
                     }
                 }
-                let merged_pr = self
-                    .thread(Some(tid))
-                    .is_some_and(|t| t.pr_url.is_some() && t.workdir.is_some() && t.finish.as_deref() != Some("merged"));
+                let merged_pr = self.thread(Some(tid)).is_some_and(|t| {
+                    t.pr_url.is_some() && t.workdir.is_some() && t.finish.as_deref() != Some("merged")
+                });
                 if merged_pr && latest.get(&tid).is_none_or(|l| *l <= m.id) {
                     buttons = buttons.with_button("Clean up after merge", Btn::Cleanup(tid));
                 }
@@ -68,7 +77,8 @@ impl ProjectScreen {
             }
             match m.role {
                 Role::User => {
-                    let is_remote = m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
+                    let is_remote =
+                        m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
                     let lbl = match &m.author {
                         Some(a) if is_remote => format!("  ◉ @{a}"),
                         Some(a) if self.share.active => format!("  You (@{a})"),
@@ -79,16 +89,14 @@ impl ProjectScreen {
                     widgets::surface_lines(&mut out, m.body.trim_end(), w, theme::SURFACE, theme::fg(theme::FG));
                 }
                 Role::Coordinator => {
-                    let is_remote = m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
+                    let is_remote =
+                        m.author.as_deref().is_some_and(|a| !self.share.handle.is_empty() && a != self.share.handle);
                     let hdr = match &m.author {
                         Some(a) if is_remote => format!("@{a}'s Coordinator"),
                         _ => "Coordinator".into(),
                     };
                     let c = if is_remote { theme::GREEN } else { theme::GOLD };
-                    out.push(ChatLine::new(vec![
-                        ("◉ ".into(), theme::fg(c)),
-                        (hdr, theme::bold(c)),
-                    ]));
+                    out.push(ChatLine::new(vec![("◉ ".into(), theme::fg(c)), (hdr, theme::bold(c))]));
                     widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
                 Role::Thread => {
@@ -131,7 +139,9 @@ impl ProjectScreen {
                 let bar = theme::fg(theme::BLUE);
                 let head = format!("✔ Thread \"{title}\" finished");
                 for l in wrap(&head, w) {
-                    out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, theme::bold(theme::BLUE))]).with_bg(theme::SURFACE));
+                    out.push(
+                        ChatLine::new(vec![("▎ ".into(), bar), (l, theme::bold(theme::BLUE))]).with_bg(theme::SURFACE),
+                    );
                 }
                 let report = m.body.split_once('\n').map(|x| x.1).unwrap_or("").trim();
                 // the first lines, with markdown-lite like the rest of the chat
@@ -205,9 +215,7 @@ impl ProjectScreen {
         let controls_right = if can_sidebar { right.saturating_sub(3) } else { right };
         let show_model = controls_right >= x + 20 + pw + mw + 6;
         let show_effort = show_model && controls_right >= x + 22 + pw + mw + ew + 10;
-        let total_right = pw
-            + if show_model { 2 + mw } else { 0 }
-            + if show_effort { 2 + ew } else { 0 };
+        let total_right = pw + if show_model { 2 + mw } else { 0 } + if show_effort { 2 + ew } else { 0 };
         let px = controls_right.saturating_sub(total_right);
         let mpx = px + pw + 2;
         let epx = mpx + mw + 2;
@@ -225,7 +233,13 @@ impl ProjectScreen {
         let name = self.summary.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "…".into());
         let name_room = px_names.saturating_sub(x + 6);
         let name = fit(&name, name_room);
-        let nx = put(buf, x + 3, 1, px.saturating_sub(2), &vec![("✦ ", theme::fg(theme::GOLD)), (name.as_str(), theme::bold(theme::FG))]);
+        let nx = put(
+            buf,
+            x + 3,
+            1,
+            px.saturating_sub(2),
+            &vec![("✦ ", theme::fg(theme::GOLD)), (name.as_str(), theme::bold(theme::FG))],
+        );
         let mut cur_x = nx;
         if self.share.active {
             let online = self.share.peers.iter().filter(|p| p.online).count().max(1);
@@ -254,22 +268,42 @@ impl ProjectScreen {
         }
         if show_mode {
             let st = match self.lead_mode {
-                crate::config::LeadMode::Active => Style::new().fg(theme::GOLD).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD),
+                crate::config::LeadMode::Active => {
+                    Style::new().fg(theme::GOLD).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD)
+                }
                 crate::config::LeadMode::Delegate => Style::new().fg(theme::MUTE).bg(theme::SELECT_BG),
             };
             put(buf, mode_x, 1, px, &vec![(mode_text, st)]);
             self.hits.push((Rect::new(mode_x, 1, mode_w, 1), Hit::LeadMode));
         }
-        put(buf, px, 1, controls_right + 1, &vec![("coordinator: ", theme::faint()), (&picker_text["coordinator: ".len()..], theme::fg(theme::FG))]);
+        put(
+            buf,
+            px,
+            1,
+            controls_right + 1,
+            &vec![("coordinator: ", theme::faint()), (&picker_text["coordinator: ".len()..], theme::fg(theme::FG))],
+        );
         self.hits.push((Rect::new(px, 1, pw, 1), Hit::Picker));
         if show_model {
             let m_style = if self.coordinator_model.is_some() { theme::fg(theme::GOLD) } else { theme::mute() };
-            put(buf, mpx, 1, controls_right + 1, &vec![("model: ", theme::faint()), (&model_text["model: ".len()..], m_style)]);
+            put(
+                buf,
+                mpx,
+                1,
+                controls_right + 1,
+                &vec![("model: ", theme::faint()), (&model_text["model: ".len()..], m_style)],
+            );
             self.hits.push((Rect::new(mpx, 1, mw, 1), Hit::ModelPicker));
         }
         if show_effort {
             let e_style = if self.coordinator_effort.is_some() { theme::fg(theme::GOLD) } else { theme::mute() };
-            put(buf, epx, 1, controls_right + 1, &vec![("effort: ", theme::faint()), (&effort_text["effort: ".len()..], e_style)]);
+            put(
+                buf,
+                epx,
+                1,
+                controls_right + 1,
+                &vec![("effort: ", theme::faint()), (&effort_text["effort: ".len()..], e_style)],
+            );
             self.hits.push((Rect::new(epx, 1, ew, 1), Hit::EffortPicker));
         }
         if can_sidebar {
@@ -308,7 +342,12 @@ impl ProjectScreen {
         widgets::draw_composer(buf, boxr, &self.input, focus, theme::GOLD, placeholder);
         if let Some(n) = &self.notice {
             let msg = fit(n, pane_w.saturating_sub(4));
-            widgets::put_centered(buf, pane_area, y_keys.saturating_sub(1), &vec![(msg.as_str(), theme::fg(theme::PINK))]);
+            widgets::put_centered(
+                buf,
+                pane_area,
+                y_keys.saturating_sub(1),
+                &vec![(msg.as_str(), theme::fg(theme::PINK))],
+            );
         }
         if self.form.is_some() {
             key_hints(buf, pane_area, y_keys, &[("⏎", "start thread"), ("tab", "other AI"), ("esc", "cancel")]);
@@ -458,7 +497,13 @@ impl ProjectScreen {
             );
             let mx = row.right().saturating_sub(mw + 1);
             if mx > row.x + 4 {
-                put(buf, mx, y, row.right(), &vec![(glyph, theme::fg(gcolor)), (" ", Style::default()), (hname.as_str(), theme::fg(hcolor))]);
+                put(
+                    buf,
+                    mx,
+                    y,
+                    row.right(),
+                    &vec![(glyph, theme::fg(gcolor)), (" ", Style::default()), (hname.as_str(), theme::fg(hcolor))],
+                );
             }
             self.hits.push((row, Hit::Mention(ti)));
         }
@@ -500,7 +545,11 @@ impl ProjectScreen {
                 x += 2;
                 break;
             }
-            let style = if self.selected == Some(i) { theme::fg(theme::GOLD).bg(theme::SELECT_BG) } else { theme::fg(color).bg(theme::SELECT_BG) };
+            let style = if self.selected == Some(i) {
+                theme::fg(theme::GOLD).bg(theme::SELECT_BG)
+            } else {
+                theme::fg(color).bg(theme::SELECT_BG)
+            };
             put(buf, x, row.y, end, &vec![(label.as_str(), style)]);
             self.hits.push((Rect::new(x, row.y, w, 1), Hit::Card(i)));
             x += w + 1;
@@ -544,12 +593,24 @@ impl ProjectScreen {
         };
         let ax = ix.saturating_sub(1);
         let aw = width(&active_lbl);
-        put(buf, ax, tabs_y, col.right(), &vec![(active_lbl.as_str(), tab_style(cur_tab == SidebarTab::Active, n_active))]);
+        put(
+            buf,
+            ax,
+            tabs_y,
+            col.right(),
+            &vec![(active_lbl.as_str(), tab_style(cur_tab == SidebarTab::Active, n_active))],
+        );
         self.hits.push((Rect::new(ax, tabs_y, aw, 1), Hit::Tab(SidebarTab::Active)));
         let dx = ax + aw + 1;
         let dw = width(&done_lbl);
         if dx + dw <= col.right() {
-            put(buf, dx, tabs_y, col.right(), &vec![(done_lbl.as_str(), tab_style(cur_tab == SidebarTab::Done, n_done))]);
+            put(
+                buf,
+                dx,
+                tabs_y,
+                col.right(),
+                &vec![(done_lbl.as_str(), tab_style(cur_tab == SidebarTab::Done, n_done))],
+            );
             self.hits.push((Rect::new(dx, tabs_y, dw, 1), Hit::Tab(SidebarTab::Done)));
         }
 
@@ -581,7 +642,13 @@ impl ProjectScreen {
         }
         if self.card_top > 0 {
             let more = format!("↑ {} more", self.card_top);
-            put(buf, col.right().saturating_sub(width(&more) + 2), head_y, col.right(), &vec![(more.as_str(), theme::faint())]);
+            put(
+                buf,
+                col.right().saturating_sub(width(&more) + 2),
+                head_y,
+                col.right(),
+                &vec![(more.as_str(), theme::faint())],
+            );
         }
         for i in self.card_top..n.min(self.card_top + fit_n) {
             let t = &self.threads[vis[i]];
@@ -688,9 +755,15 @@ impl ProjectScreen {
         // worktree disk usage with a one-click cleanup
         if let Some((bytes, count)) = self.usage.filter(|(b, _)| *b > 0) {
             if y + 1 < col.bottom() {
-                let fmt = crate::daemon::worktree::format_bytes(bytes);
+                let fmt = crate::protocol::format_bytes(bytes);
                 let lbl = format!("⛁ {fmt} · {count} worktree{}", if count == 1 { "" } else { "s" });
-                let x = put(buf, ix, y, iw, &vec![(lbl.as_str(), if bytes > 2 << 30 { theme::fg(theme::GOLD) } else { theme::faint() })]);
+                let x = put(
+                    buf,
+                    ix,
+                    y,
+                    iw,
+                    &vec![(lbl.as_str(), if bytes > 2 << 30 { theme::fg(theme::GOLD) } else { theme::faint() })],
+                );
                 let clean = "clean up";
                 if x + 3 + width(clean) <= iw {
                     let cx = iw - width(clean);
@@ -754,23 +827,15 @@ impl ProjectScreen {
     }
 
     fn draw_menu(&mut self, buf: &mut Buffer, area: Rect, px: u16) {
-        let inner_w = self
-            .coordinators
-            .iter()
-            .map(|c| width(&c.name) + 2 + width(&c.id) + 10)
-            .max()
-            .unwrap_or(10)
-            .max(24);
+        let inner_w =
+            self.coordinators.iter().map(|c| width(&c.name) + 2 + width(&c.id) + 10).max().unwrap_or(10).max(24);
         let w = (inner_w + 4).min(area.width.saturating_sub(2));
         let h = (self.coordinators.len() as u16 + 2).min(area.height.saturating_sub(3));
         let x = px.min(area.right().saturating_sub(w + 1));
         let r = Rect::new(x, 2, w, h);
         Clear.render(r, buf);
         buf.set_style(r, theme::surface());
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::fg(theme::BORDER))
-            .render(r, buf);
+        Block::bordered().border_type(BorderType::Rounded).border_style(theme::fg(theme::BORDER)).render(r, buf);
         for (i, c) in self.coordinators.iter().enumerate() {
             let y = r.y + 1 + i as u16;
             if y + 1 >= r.bottom() {
@@ -878,7 +943,15 @@ impl ProjectScreen {
             buf.set_string(br.x, br.y + dy, "▎", Style::new().fg(theme::GREEN).bg(theme::SELECT_BG));
         }
         buf.set_string(br.x + 2, br.y + 1, "›", Style::new().fg(theme::GREEN).bg(theme::SELECT_BG));
-        f.input.draw_accent(buf, br.x + 4, br.y + 1, br.width.saturating_sub(6), true, theme::GREEN, "Describe the task…");
+        f.input.draw_accent(
+            buf,
+            br.x + 4,
+            br.y + 1,
+            br.width.saturating_sub(6),
+            true,
+            theme::GREEN,
+            "Describe the task…",
+        );
         self.hits.extend(hits);
     }
 }

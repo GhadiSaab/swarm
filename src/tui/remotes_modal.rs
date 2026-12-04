@@ -14,11 +14,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 pub enum RemotesAction {
     None,
     Close,
-    Add {
-        host: String,
-        harness: String,
-        remote_path: Option<String>,
-    },
+    Add { host: String, harness: String, remote_path: Option<String> },
     Probe(String),
     Remove(String),
 }
@@ -50,12 +46,7 @@ struct AddForm {
 
 impl Default for AddForm {
     fn default() -> Self {
-        AddForm {
-            harness: 0,
-            field: FormField::Host,
-            host: TextInput::default(),
-            remote_path: TextInput::default(),
-        }
+        AddForm { harness: 0, field: FormField::Host, host: TextInput::default(), remote_path: TextInput::default() }
     }
 }
 
@@ -308,12 +299,8 @@ impl RemotesModal {
     fn draw_list(&mut self, buf: &mut Buffer, area: Rect) {
         let w = area.width.saturating_sub(6).clamp(36.min(area.width.saturating_sub(2)), 76);
         let h = area.height.saturating_sub(4).clamp(12, 22);
-        let r = Rect::new(
-            area.x + (area.width.saturating_sub(w)) / 2,
-            area.y + (area.height.saturating_sub(h)) / 2,
-            w,
-            h,
-        );
+        let r =
+            Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
         self.rect = r;
 
         Clear.render(r, buf);
@@ -334,7 +321,10 @@ impl RemotesModal {
             ix,
             r.y + 1,
             iw,
-            &vec![("Run harnesses on homelab / cloud servers over SSH · full daemon: swarm --remote <host>", theme::faint())],
+            &vec![(
+                "Run harnesses on homelab / cloud servers over SSH · full daemon: swarm --remote <host>",
+                theme::faint(),
+            )],
         );
         buf.set_string(r.x + 1, r.y + 2, "─".repeat(r.width.saturating_sub(2) as usize), theme::fg(theme::BORDER));
 
@@ -352,7 +342,10 @@ impl RemotesModal {
                         ix,
                         list_top + 2,
                         iw,
-                        &vec![("Press A (or click + Add remote) to connect an SSH host like homelab-vpn.", theme::faint())],
+                        &vec![(
+                            "Press A (or click + Add remote) to connect an SSH host like homelab-vpn.",
+                            theme::faint(),
+                        )],
                     );
                 }
             }
@@ -391,7 +384,13 @@ impl RemotesModal {
                     (host_tag.as_str(), theme::fg(theme::BLUE)),
                 ];
                 put(buf, block.x + 2, y, block.right().saturating_sub(sw + 1), &left);
-                put(buf, block.right().saturating_sub(sw + 1), y, block.right(), &vec![(status_text.as_str(), theme::fg(st_color))]);
+                put(
+                    buf,
+                    block.right().saturating_sub(sw + 1),
+                    y,
+                    block.right(),
+                    &vec![(status_text.as_str(), theme::fg(st_color))],
+                );
 
                 let mode = match &rem.remote_path {
                     Some(p) => format!("remote path: {p}"),
@@ -446,12 +445,8 @@ impl RemotesModal {
         let n = self.base_harnesses.len() as u16;
         let w = area.width.saturating_sub(8).clamp(40.min(area.width.saturating_sub(2)), 70);
         let h = (n + 14).min(area.height.saturating_sub(2)).max(14);
-        let r = Rect::new(
-            area.x + (area.width.saturating_sub(w)) / 2,
-            area.y + (area.height.saturating_sub(h)) / 2,
-            w,
-            h,
-        );
+        let r =
+            Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
         self.rect = r;
 
         Clear.render(r, buf);
@@ -496,7 +491,13 @@ impl RemotesModal {
         self.hits.push((hr, Hit::HostField));
 
         let path_y = host_y + 4;
-        put(buf, ix, path_y, iw, &vec![("Fixed remote repo path (optional — leave blank to sync from laptop)", theme::mute())]);
+        put(
+            buf,
+            ix,
+            path_y,
+            iw,
+            &vec![("Fixed remote repo path (optional — leave blank to sync from laptop)", theme::mute())],
+        );
         let pr = Rect::new(ix, path_y + 1, iw.saturating_sub(ix), 3);
         let path_focus = f.field == FormField::Path;
         buf.set_style(pr, Style::new().bg(theme::SELECT_BG));

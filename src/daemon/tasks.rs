@@ -4,96 +4,9 @@
 //! claim is atomic: two teammates can never take the same task.
 use super::State;
 use crate::ipc::Event;
+pub(super) use crate::protocol::{fmt_nums, Task, TaskPatch, TaskStatus};
 use anyhow::{anyhow, bail, Result};
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Pending,
-    InProgress,
-    Blocked,
-    Done,
-}
-
-impl TaskStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TaskStatus::Pending => "pending",
-            TaskStatus::InProgress => "in_progress",
-            TaskStatus::Blocked => "blocked",
-            TaskStatus::Done => "done",
-        }
-    }
-    pub fn parse(s: &str) -> Option<TaskStatus> {
-        match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
-            "pending" | "todo" | "open" => Some(TaskStatus::Pending),
-            "in_progress" | "inprogress" | "doing" | "active" | "working" => Some(TaskStatus::InProgress),
-            "blocked" => Some(TaskStatus::Blocked),
-            "done" | "complete" | "completed" | "finished" => Some(TaskStatus::Done),
-            _ => None,
-        }
-    }
-    /// UI wording.
-    pub fn label(self) -> &'static str {
-        match self {
-            TaskStatus::Pending => "pending",
-            TaskStatus::InProgress => "in progress",
-            TaskStatus::Blocked => "blocked",
-            TaskStatus::Done => "done",
-        }
-    }
-    pub fn next(self) -> TaskStatus {
-        match self {
-            TaskStatus::Pending => TaskStatus::InProgress,
-            TaskStatus::InProgress => TaskStatus::Done,
-            TaskStatus::Done => TaskStatus::Blocked,
-            TaskStatus::Blocked => TaskStatus::Pending,
-        }
-    }
-}
-
-/// One board task as the UI and agents see it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Task {
-    pub id: i64,
-    pub project_id: i64,
-    /// `T1`, `T2`, … within the project
-    pub number: i64,
-    pub title: String,
-    #[serde(default)]
-    pub detail: Option<String>,
-    pub status: TaskStatus,
-    /// task numbers this one waits for
-    #[serde(default)]
-    pub depends_on: Vec<i64>,
-    /// internal id of the thread it is assigned to / claimed by
-    #[serde(default)]
-    pub assignee: Option<i64>,
-    /// "#3 @backend" for display
-    #[serde(default)]
-    pub assignee_label: Option<String>,
-    #[serde(default)]
-    pub created_by: Option<String>,
-    #[serde(default)]
-    pub result: Option<String>,
-    /// why it is blocked, or any short note
-    #[serde(default)]
-    pub note: Option<String>,
-    /// dependency numbers that are not done yet
-    #[serde(default)]
-    pub waiting_on: Vec<i64>,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-impl Task {
-    /// Pending with every dependency done: claimable.
-    pub fn ready(&self) -> bool {
-        self.status == TaskStatus::Pending && self.waiting_on.is_empty()
-    }
-}
 
 fn now() -> i64 {
     super::projects::now()
@@ -212,7 +125,9 @@ pub fn add(
         let t = now();
         let tx = db.conn.unchecked_transaction()?;
         let number: i64 =
-            tx.query_row("SELECT coalesce(max(number), 0) + 1 FROM tasks WHERE project_id = ?1", [project], |r| r.get(0))?;
+            tx.query_row("SELECT coalesce(max(number), 0) + 1 FROM tasks WHERE project_id = ?1", [project], |r| {
+                r.get(0)
+            })?;
         tx.execute(
             "INSERT INTO tasks(project_id, number, title, detail, status, depends_on, assignee, created_by, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?8)",
@@ -235,26 +150,6 @@ pub fn add(
     get(st, project, number)
 }
 
-/// A change to a task; `None` fields stay as they are.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct TaskPatch {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub status: Option<TaskStatus>,
-    #[serde(default)]
-    pub depends_on: Option<Vec<i64>>,
-    /// `Some(None)` unassigns
-    #[serde(default)]
-    pub assignee: Option<Option<i64>>,
-    #[serde(default)]
-    pub note: Option<String>,
-    #[serde(default)]
-    pub result: Option<String>,
-}
-
 pub fn update(st: &std::sync::Arc<State>, project: i64, number: i64, p: TaskPatch) -> Result<Task> {
     let cur = get(st, project, number)?;
     if let Some(deps) = &p.depends_on {
@@ -270,7 +165,10 @@ pub fn update(st: &std::sync::Arc<State>, project: i64, number: i64, p: TaskPatc
             db.conn.execute("UPDATE tasks SET detail = ?1 WHERE id = ?2", params![v.trim(), cur.id])?;
         }
         if let Some(v) = &p.depends_on {
-            db.conn.execute("UPDATE tasks SET depends_on = ?1 WHERE id = ?2", params![serde_json::to_string(v)?, cur.id])?;
+            db.conn.execute(
+                "UPDATE tasks SET depends_on = ?1 WHERE id = ?2",
+                params![serde_json::to_string(v)?, cur.id],
+            )?;
         }
         if let Some(v) = p.assignee {
             db.conn.execute("UPDATE tasks SET assignee = ?1 WHERE id = ?2", params![v, cur.id])?;
@@ -335,7 +233,8 @@ pub fn claim(st: &State, project: i64, thread: i64, want: Option<i64>) -> Result
             vec![t]
         }
         None => {
-            let mut c: Vec<&Task> = tasks.iter().filter(|t| t.ready() && t.assignee.is_none_or(|a| a == thread)).collect();
+            let mut c: Vec<&Task> =
+                tasks.iter().filter(|t| t.ready() && t.assignee.is_none_or(|a| a == thread)).collect();
             c.sort_by_key(|t| (t.assignee != Some(thread), t.number));
             c
         }
@@ -372,10 +271,6 @@ pub fn complete(st: &std::sync::Arc<State>, project: i64, number: i64, result: &
     )
 }
 
-pub fn fmt_nums(ns: &[i64]) -> String {
-    ns.iter().map(|n| format!("T{n}")).collect::<Vec<_>>().join(", ")
-}
-
 /// The turn prompt that hands task `t` to a thread.
 pub fn task_prompt(t: &Task) -> String {
     let mut p = format!("Board task T{}: {}", t.number, t.title);
@@ -406,14 +301,11 @@ pub fn after_turn(st: &std::sync::Arc<State>, thread: i64, report: &str) -> Opti
         }
     }
     // board teammates keep pulling work; other threads only take tasks assigned to them
-    let has_assigned = list(st, t.project_id)
-        .ok()?
-        .iter()
-        .any(|x| x.ready() && x.assignee == Some(thread));
+    let has_assigned = list(st, t.project_id).ok()?.iter().any(|x| x.ready() && x.assignee == Some(thread));
     if !worked_board && !has_assigned && !did_board_work(st, thread) {
         return None;
     }
-    if super::worktree::Kind::parse(t.kind.as_deref()) == super::worktree::Kind::Direct {
+    if !super::worktree::Kind::is_writable(t.kind.as_deref()) {
         return None; // read-only research threads don't take implementation tasks
     }
     let next = claim(st, t.project_id, thread, None).ok()??;
@@ -444,10 +336,13 @@ pub fn dispatch_idle(st: &std::sync::Arc<State>, project: i64) {
         return;
     }
     for t in threads {
-        if t.status != crate::store::ThreadStatus::Done || t.task_id.is_some() || t.plan_state.as_deref() == Some("awaiting_approval") {
+        if t.status != crate::store::ThreadStatus::Done
+            || t.task_id.is_some()
+            || t.plan_state.as_deref() == Some("awaiting_approval")
+        {
             continue;
         }
-        if super::worktree::Kind::parse(t.kind.as_deref()) == super::worktree::Kind::Direct {
+        if !super::worktree::Kind::is_writable(t.kind.as_deref()) {
             continue;
         }
         if super::threads::is_busy(st, t.id) {
@@ -478,7 +373,11 @@ pub fn summary(st: &State, project: i64) -> Option<String> {
         .filter(|t| t.status != TaskStatus::Done)
         .map(|t| {
             let who = t.assignee_label.as_deref().map(|a| format!(" → {a}")).unwrap_or_default();
-            let wait = if t.waiting_on.is_empty() { String::new() } else { format!(" (waits for {})", fmt_nums(&t.waiting_on)) };
+            let wait = if t.waiting_on.is_empty() {
+                String::new()
+            } else {
+                format!(" (waits for {})", fmt_nums(&t.waiting_on))
+            };
             format!("T{} [{}] {}{who}{wait}", t.number, t.status.label(), t.title)
         })
         .collect();

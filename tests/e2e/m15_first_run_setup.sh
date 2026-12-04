@@ -22,6 +22,12 @@ cleanup() {
     echo "--- last TUI screen ---" >&2
     tmux capture-pane -t "$E2E_SESSION" -p 2>/dev/null | sed 's/^/| /' >&2
   fi
+  if [ -n "${E2E_ARTIFACT_DIR:-}" ]; then
+    tmux capture-pane -t "$E2E_SESSION" -e -p >"$E2E_ARTIFACT_DIR/terminal.ansi" 2>/dev/null || true
+    for log in "$E2E_TMP"/*/data/swarm/daemon.log; do
+      [ -f "$log" ] && cp "$log" "$E2E_ARTIFACT_DIR/$(basename "$(dirname "$(dirname "$(dirname "$log")")")").daemon.log"
+    done
+  fi
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   for who in friend host; do
     pidfile="$E2E_TMP/$who/run/swarm/swarm.pid"
@@ -35,7 +41,7 @@ trap cleanup EXIT
 if [ -z "${E2E_SKIP_BUILD:-}" ]; then
   (cd "$E2E_ROOT" && cargo build --quiet) || fail "cargo build failed"
 fi
-export PATH="$E2E_ROOT/target/debug:$PATH"
+export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
 
 for who in friend host; do
   mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarm" "$E2E_TMP/$who/run" "$E2E_TMP/$who/repo"

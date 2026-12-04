@@ -1,69 +1,12 @@
 #![allow(dead_code)]
+pub use crate::protocol::{PeerThread, PeerThreadMessage, Role, Thread, ThreadStatus};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    User,
-    Coordinator,
-    Thread,
-    System,
-}
-
-impl Role {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::User => "user",
-            Role::Coordinator => "coordinator",
-            Role::Thread => "thread",
-            Role::System => "system",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "user" => Some(Self::User),
-            "coordinator" => Some(Self::Coordinator),
-            "thread" => Some(Self::Thread),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadStatus {
-    Working,
-    Done,
-    NeedsYou,
-}
-
-impl ThreadStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ThreadStatus::Working => "working",
-            ThreadStatus::Done => "done",
-            ThreadStatus::NeedsYou => "needs_you",
-        }
-    }
-    /// UI wording.
-    pub fn label(self) -> &'static str {
-        match self {
-            ThreadStatus::Working => "Working…",
-            ThreadStatus::Done => "Done",
-            ThreadStatus::NeedsYou => "Waiting for your answer",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "working" => Some(Self::Working),
-            "done" => Some(Self::Done),
-            "needs_you" => Some(Self::NeedsYou),
-            _ => None,
-        }
-    }
+pub enum WorkspaceFinish {
+    Applied,
+    Merged,
 }
 
 pub struct Store {
@@ -181,11 +124,10 @@ CREATE INDEX IF NOT EXISTS projects_recent ON projects(last_active_at DESC);
 /// Version 0 databases (milestone 1) had TEXT ids and were never written to.
 /// Replace their empty tables; refuse to touch one that holds data.
 fn migrate_v0(conn: &Connection) -> Result<()> {
-    let has_projects: bool = conn.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='projects'",
-        [],
-        |r| r.get(0),
-    )?;
+    let has_projects: bool =
+        conn.query_row("SELECT count(*) > 0 FROM sqlite_master WHERE type='table' AND name='projects'", [], |r| {
+            r.get(0)
+        })?;
     if !has_projects {
         return Ok(());
     }
@@ -219,21 +161,19 @@ impl Store {
             // v2: the coordinator's ACP session, so it can be resumed
             conn.execute_batch("ALTER TABLE projects ADD COLUMN acp_session_id TEXT;")?;
         }
-        let has_scope: bool = conn.query_row(
-            "SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = 'scope'",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_scope: bool =
+            conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = 'scope'", [], |r| {
+                r.get(0)
+            })?;
         if !has_scope {
             // v3: `scope` = 'chat' (the project chat, thread reports included) or
             // 'thread' (a thread's own transcript)
             conn.execute_batch("ALTER TABLE messages ADD COLUMN scope TEXT NOT NULL DEFAULT 'chat';")?;
         }
-        let has_number: bool = conn.query_row(
-            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'number'",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_number: bool =
+            conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'number'", [], |r| {
+                r.get(0)
+            })?;
         if !has_number {
             // v4: `number` = the thread's number within its project (#1, #2, …), shown to
             // users and coordinators; `id` stays the internal key
@@ -249,11 +189,10 @@ impl Store {
         //   finish  NULL | 'applied' | 'resolving'
         //   changes the changed files, one "path<TAB>+a<TAB>-r<TAB>status" per line
         for col in ["kind", "base", "finish", "changes"] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} TEXT;"))?;
             }
@@ -285,31 +224,28 @@ impl Store {
             ("tokens_out", "INTEGER NOT NULL DEFAULT 0"),
             ("cost_usd", "REAL NOT NULL DEFAULT 0.0"),
         ] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} {ty};"))?;
             }
         }
         // v9: optional per-project token-saver mods JSON array (NULL = inherit global)
-        let has_proj_mods: bool = conn.query_row(
-            "SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = 'mods'",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_proj_mods: bool =
+            conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = 'mods'", [], |r| {
+                r.get(0)
+            })?;
         if !has_proj_mods {
             conn.execute_batch("ALTER TABLE projects ADD COLUMN mods TEXT;")?;
         }
         // v10: project sharing (`author` + `remote_id` on messages, `project_shares`, `peer_threads`, `peer_thread_messages`)
         for col in ["author", "remote_id"] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} TEXT;"))?;
             }
@@ -326,11 +262,10 @@ impl Store {
         if !has_coord_effort {
             conn.execute_batch("ALTER TABLE projects ADD COLUMN coordinator_effort TEXT;")?;
         }
-        let has_thread_effort: bool = conn.query_row(
-            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'effort'",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_thread_effort: bool =
+            conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'effort'", [], |r| {
+                r.get(0)
+            })?;
         if !has_thread_effort {
             conn.execute_batch("ALTER TABLE threads ADD COLUMN effort TEXT;")?;
         }
@@ -348,22 +283,20 @@ impl Store {
             ("coordinator_tokens_cached", "INTEGER NOT NULL DEFAULT 0"),
             ("coordinator_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
         ] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE projects ADD COLUMN {col} {ty};"))?;
             }
         }
         // v13: live context size of a thread's agent session (latest request input + model window)
         for col in ["context_tokens", "context_window"] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"))?;
             }
@@ -378,11 +311,10 @@ impl Store {
         if !has_lead_mode {
             conn.execute_batch("ALTER TABLE projects ADD COLUMN lead_mode TEXT;")?;
         }
-        let has_archived: bool = conn.query_row(
-            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'archived'",
-            [],
-            |r| r.get(0),
-        )?;
+        let has_archived: bool =
+            conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'archived'", [], |r| {
+                r.get(0)
+            })?;
         if !has_archived {
             conn.execute_batch("ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
         }
@@ -397,16 +329,17 @@ impl Store {
             ("budget_state", "INTEGER NOT NULL DEFAULT 0"),
             ("budget_base", "INTEGER NOT NULL DEFAULT 0"),
         ] {
-            let has: bool = conn.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
-                [col],
-                |r| r.get(0),
-            )?;
+            let has: bool =
+                conn.query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} {ty};"))?;
             }
         }
-        conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;")?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;",
+        )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
     }
@@ -438,93 +371,20 @@ pub struct Project {
     pub lead_mode: Option<crate::config::LeadMode>,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Thread {
-    /// internal key (global)
-    pub id: i64,
-    pub project_id: i64,
-    /// the number users and the coordinator see: #1, #2, … within the project
-    pub number: i64,
-    pub title: String,
-    pub harness: String,
-    pub model: Option<String>,
-    /// optional reasoning/thinking effort override (None = provider default)
-    #[serde(default)]
-    pub effort: Option<String>,
-    pub status: ThreadStatus,
-    pub workdir: Option<String>,
-    pub acp_session_id: Option<String>,
-    /// last failure, if the thread stopped on an error
-    pub error: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    /// the thread's own branch (git worktrees)
-    #[serde(default)]
-    pub branch: Option<String>,
-    /// "git", "copy" or "direct" (works in the project folder itself)
-    #[serde(default)]
-    pub kind: Option<String>,
-    /// the commit its branch started from
-    #[serde(default)]
-    pub base: Option<String>,
-    /// "applied" once its changes are in the project folder, "resolving" while it fixes a conflict
-    #[serde(default)]
-    pub finish: Option<String>,
-    /// changed files, one "path<TAB>+a<TAB>-r<TAB>status" per line
-    #[serde(default)]
-    pub changes: Option<String>,
-    /// cumulative tokens processed by this thread across turns
-    #[serde(default)]
-    pub tokens_total: u64,
-    /// cumulative prompt-cached input tokens (subset of tokens_total)
-    #[serde(default)]
-    pub tokens_cached: u64,
-    /// cumulative output tokens generated by this thread
-    #[serde(default)]
-    pub tokens_out: u64,
-    /// cumulative estimated cost in USD (when reported by harness)
-    #[serde(default)]
-    pub cost_usd: f64,
-    /// input tokens of the agent's latest model request: how full its context is now (0 = unknown)
-    #[serde(default)]
-    pub context_tokens: u64,
-    /// the model's context window in tokens, when the harness reports it (0 = unknown)
-    #[serde(default)]
-    pub context_window: u64,
-    /// 0 = visible, 1 = archived (hidden from the sidebar and the lead), 2 = deleted
-    #[serde(default)]
-    pub archived: i64,
-    /// team name (`@backend`), unique among the project's visible threads
-    #[serde(default)]
-    pub role: Option<String>,
-    /// spawned (or toggled) in plan mode: researches read-only and waits for plan approval
-    #[serde(default)]
-    pub plan_mode: bool,
-    /// `planning` | `awaiting_approval` | `approved` while `plan_mode`
-    #[serde(default)]
-    pub plan_state: Option<String>,
-    /// the pull request opened for its branch, if any
-    #[serde(default)]
-    pub pr_url: Option<String>,
-    /// the board task (internal id) it is working on
-    #[serde(default)]
-    pub task_id: Option<i64>,
-    /// 0 = under budget, 1 = warned, 2 = paused by the token guardrail
-    #[serde(default)]
-    pub budget_state: i64,
-    /// tokens_total when its current budget window started (after a pause)
-    #[serde(default)]
-    pub budget_base: i64,
-    /// the running agent's pid (filled in by the daemon when listing; not stored)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_pid: Option<i32>,
-}
-
 const THREAD_COLS: &str =
     "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window, archived, role, plan_mode, plan_state, pr_url, task_id, budget_state, budget_base";
 
 fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     let status: String = r.get(5)?;
+    let error: Option<String> = r.get(8)?;
+    let permission = if status == "needs_you" {
+        error
+            .as_deref()
+            .and_then(|text| text.strip_prefix(crate::protocol::PERMISSION_ERROR_PREFIX))
+            .map(|title| crate::protocol::PendingPermission { title: title.to_owned() })
+    } else {
+        None
+    };
     Ok(Thread {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -535,7 +395,8 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         status: ThreadStatus::parse(&status).unwrap_or(ThreadStatus::Working),
         workdir: r.get(6)?,
         acp_session_id: r.get(7)?,
-        error: r.get(8)?,
+        error,
+        permission,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         number: r.get(11)?,
@@ -633,6 +494,79 @@ impl Store {
             Some(r) => Ok(Some(r?)),
             None => Ok(None),
         }
+    }
+
+    pub fn project_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM projects")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn workspace_paths(&self) -> Result<Vec<std::path::PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT workdir FROM threads WHERE workdir IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(std::path::PathBuf::from))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn assign_workspace(
+        &self,
+        id: i64,
+        workspace: &crate::daemon::worktree::Workdir,
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4,
+             acp_session_id = NULL, updated_at = max(updated_at, ?5) WHERE id = ?6",
+            rusqlite::params![
+                workspace.path().to_string_lossy(),
+                workspace.branch(),
+                workspace.kind().as_str(),
+                workspace.base(),
+                updated_at,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_workspace(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE threads SET workdir = NULL, branch = NULL, acp_session_id = NULL WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn record_workspace_changes(&self, before: &Thread, changes: Option<&str>, finish: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET changes = ?1, finish = ?2
+             WHERE id = ?3 AND workdir IS ?4 AND base IS ?5 AND finish IS ?6 AND archived < 2",
+            rusqlite::params![changes, finish, before.id, before.workdir, before.base, before.finish],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_finish(&self, id: i64, finish: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE threads SET finish = ?1 WHERE id = ?2", rusqlite::params![finish, id])?;
+        Ok(())
+    }
+
+    pub fn finish_workspace(&self, id: i64, finish: WorkspaceFinish, base: Option<&str>) -> Result<()> {
+        let finish = match finish {
+            WorkspaceFinish::Applied => "applied",
+            WorkspaceFinish::Merged => "merged",
+        };
+        self.conn.execute(
+            "UPDATE threads SET base = coalesce(?1, base), finish = ?2, changes = NULL WHERE id = ?3",
+            rusqlite::params![base, finish, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_pr(&self, id: i64, url: &str, updated_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET pr_url = CASE WHEN ?1 = '' THEN pr_url ELSE ?1 END, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![url, updated_at, id],
+        )?;
+        Ok(())
     }
 
     pub fn list_project_shares(&self) -> Result<Vec<ProjectShare>> {
@@ -861,55 +795,6 @@ pub struct ProjectShare {
 }
 
 /// Read-only snapshot of a teammate's thread running on their machine.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PeerThread {
-    pub id: i64,
-    pub project_id: i64,
-    pub owner_id: String,
-    pub owner_handle: String,
-    pub number: i64,
-    pub title: String,
-    pub harness: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    pub status: ThreadStatus,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub base_sha: Option<String>,
-    #[serde(default)]
-    pub changes: Option<String>,
-    #[serde(default)]
-    pub last_report: Option<String>,
-    #[serde(default)]
-    pub activity: Option<String>,
-    #[serde(default = "default_true")]
-    pub online: bool,
-    pub updated_at: i64,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl PeerThread {
-    /// Display reference like `@alex#1`.
-    pub fn ref_label(&self) -> String {
-        format!("@{}#{}", self.owner_handle, self.number)
-    }
-}
-
-/// One read-only transcript/activity line observed from a teammate's thread.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PeerThreadMessage {
-    pub id: i64,
-    pub peer_thread_id: i64,
-    pub remote_id: String,
-    pub role: Role,
-    pub body: String,
-    pub created_at: i64,
-}
-
 fn row_to_share(r: &rusqlite::Row) -> rusqlite::Result<ProjectShare> {
     Ok(ProjectShare {
         project_id: r.get(0)?,
@@ -978,11 +863,32 @@ mod tests {
         for col in ["author", "remote_id"] {
             let has: bool = s
                 .conn
-                .query_row("SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = ?1", [col], |r| r.get(0))
+                .query_row("SELECT count(*) > 0 FROM pragma_table_info('messages') WHERE name = ?1", [col], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             assert!(has, "messages column {col} missing");
         }
-        for col in ["kind", "base", "finish", "changes", "tokens_total", "tokens_cached", "tokens_out", "cost_usd", "context_tokens", "context_window", "archived", "role", "plan_mode", "plan_state", "pr_url", "task_id", "budget_state", "budget_base"] {
+        for col in [
+            "kind",
+            "base",
+            "finish",
+            "changes",
+            "tokens_total",
+            "tokens_cached",
+            "tokens_out",
+            "cost_usd",
+            "context_tokens",
+            "context_window",
+            "archived",
+            "role",
+            "plan_mode",
+            "plan_state",
+            "pr_url",
+            "task_id",
+            "budget_state",
+            "budget_base",
+        ] {
             let has: bool = s
                 .conn
                 .query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| r.get(0))

@@ -107,7 +107,12 @@ impl State {
     }
 
     /// Pick a ready, non-rate-limited sibling account/harness in the same harness family.
-    pub fn fallback_account(&self, failed_id: &str, tried: &HashSet<String>, coordinator_only: bool) -> Option<HarnessDef> {
+    pub fn fallback_account(
+        &self,
+        failed_id: &str,
+        tried: &HashSet<String>,
+        coordinator_only: bool,
+    ) -> Option<HarnessDef> {
         let cfg = self.cfg();
         for sib in cfg.siblings(failed_id) {
             if tried.contains(&sib.id) {
@@ -131,11 +136,8 @@ impl State {
         if models.is_empty() {
             return;
         }
-        let family = self
-            .cfg()
-            .harness(harness)
-            .map(|h| h.family_id().to_string())
-            .unwrap_or_else(|| harness.to_string());
+        let family =
+            self.cfg().harness(harness).map(|h| h.family_id().to_string()).unwrap_or_else(|| harness.to_string());
         let changed = {
             let mut map = self.discovered_models.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.entry(family.clone()).or_default();
@@ -150,13 +152,8 @@ impl State {
         };
         if changed {
             // Broadcast for every harness/account in this family so open pickers update immediately.
-            let ids: Vec<String> = self
-                .cfg()
-                .harnesses
-                .iter()
-                .filter(|h| h.family_id() == family)
-                .map(|h| h.id.clone())
-                .collect();
+            let ids: Vec<String> =
+                self.cfg().harnesses.iter().filter(|h| h.family_id() == family).map(|h| h.id.clone()).collect();
             for id in ids {
                 let all = self.models_for(&id);
                 let _ = self.bus.send(Event::ModelsDiscovered { harness: id, models: all });
@@ -229,9 +226,7 @@ pub(crate) fn which(cmd: &str) -> bool {
     if cmd.contains('/') {
         return std::path::Path::new(cmd).is_file();
     }
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
-        .unwrap_or(false)
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file())).unwrap_or(false)
 }
 
 fn harnesses(st: &State) -> Value {
@@ -281,11 +276,8 @@ fn remote_info_basic(cfg: &Config, h: &HarnessDef) -> crate::remote::RemoteInfo 
 async fn probe_remote(st: &Arc<State>, id: &str) -> Result<crate::remote::RemoteInfo> {
     let (def, acp_settings, mut info) = {
         let cfg = st.cfg();
-        let def = cfg
-            .harness(id)
-            .filter(|h| h.is_remote())
-            .cloned()
-            .ok_or_else(|| anyhow!("no remote harness `{id}`"))?;
+        let def =
+            cfg.harness(id).filter(|h| h.is_remote()).cloned().ok_or_else(|| anyhow!("no remote harness `{id}`"))?;
         let info = remote_info_basic(&cfg, &def);
         (def, cfg.acp.clone(), info)
     };
@@ -293,9 +285,8 @@ async fn probe_remote(st: &Arc<State>, id: &str) -> Result<crate::remote::Remote
     let cli = def.command.first().cloned().unwrap_or_default();
     let h2 = host.clone();
     let c2 = cli.clone();
-    let probe = tokio::task::spawn_blocking(move || crate::remote::probe_host(&h2, &c2))
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
+    let probe =
+        tokio::task::spawn_blocking(move || crate::remote::probe_host(&h2, &c2)).await.map_err(|e| anyhow!("{e}"))?;
     match probe {
         Err(e) => {
             info.status = crate::remote::RemoteStatus::Unreachable;
@@ -310,7 +301,8 @@ async fn probe_remote(st: &Arc<State>, id: &str) -> Result<crate::remote::Remote
                 return Ok(info);
             }
             // Live agent session probe on the remote host
-            let remote_tmp = format!("/tmp/swarm-probe-{}-{}", std::process::id(), st.chat_seq.fetch_add(1, Ordering::Relaxed));
+            let remote_tmp =
+                format!("/tmp/swarm-probe-{}-{}", std::process::id(), st.chat_seq.fetch_add(1, Ordering::Relaxed));
             let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
             let res = async {
                 let agent = AgentHandle::spawn_with(&def, std::path::Path::new(&remote_tmp), vec![], opts).await?;
@@ -353,11 +345,7 @@ fn account_info_for(st: &State, acct: &crate::config::AccountDef) -> AccountInfo
     let cfg = st.cfg();
     let base = cfg.base_harness(&acct.harness);
     let harness_name = base.map(|b| b.name.clone()).unwrap_or_else(|| acct.harness.clone());
-    let color = acct
-        .color
-        .clone()
-        .or_else(|| base.map(|b| b.color.clone()))
-        .unwrap_or_else(|| "#7c8392".into());
+    let color = acct.color.clone().or_else(|| base.map(|b| b.color.clone())).unwrap_or_else(|| "#7c8392".into());
     let from_config = cfg.config_account_ids.iter().any(|x| x == &acct.id)
         && !accounts::load_managed().unwrap_or_default().iter().any(|x| x.id == acct.id);
     let (mut status, mut detail) = match base {
@@ -397,16 +385,8 @@ async fn list_accounts(st: &Arc<State>) -> Vec<AccountInfo> {
 async fn probe_account(st: &Arc<State>, id: &str) -> Result<AccountInfo> {
     let (def, acp_settings, acct) = {
         let cfg = st.cfg();
-        let acct = cfg
-            .accounts
-            .iter()
-            .find(|a| a.id == id)
-            .cloned()
-            .ok_or_else(|| anyhow!("no account `{id}`"))?;
-        let def = cfg
-            .harness(id)
-            .cloned()
-            .ok_or_else(|| anyhow!("account `{id}` has no base harness"))?;
+        let acct = cfg.accounts.iter().find(|a| a.id == id).cloned().ok_or_else(|| anyhow!("no account `{id}`"))?;
+        let def = cfg.harness(id).cloned().ok_or_else(|| anyhow!("account `{id}` has no base harness"))?;
         (def, cfg.acp.clone(), acct)
     };
     accounts::ensure_account_dir(id)?;
@@ -427,9 +407,7 @@ async fn probe_account(st: &Arc<State>, id: &str) -> Result<AccountInfo> {
     let mut info = {
         let st2 = st.clone();
         let acct2 = acct.clone();
-        tokio::task::spawn_blocking(move || account_info_for(&st2, &acct2))
-            .await
-            .map_err(|e| anyhow!("{e}"))?
+        tokio::task::spawn_blocking(move || account_info_for(&st2, &acct2)).await.map_err(|e| anyhow!("{e}"))?
     };
     match res {
         Ok(()) => {
@@ -555,8 +533,9 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::set_effort(&st, thread, effort.as_deref()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
-            Request::Tool { project, from_thread, name, args } => {
-                let r = tools::call(&st, project, from_thread, &name, &args).await.map(Response::ToolResult);
+            Request::Tool { project, from_thread, call } => {
+                let name = call.name();
+                let r = tools::call(&st, project, from_thread, call).await.map(Response::ToolResult);
                 if let Err(e) = &r {
                     eprintln!("swarm: project {project}: tool {name} failed: {e:#}");
                 }
@@ -638,9 +617,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 }
             }
             Request::RemoveAccount { id, purge } => {
-                let r = accounts::remove_account(&id, purge)
-                    .and_then(|_| st.reload_config())
-                    .map(|_| Response::Ok);
+                let r = accounts::remove_account(&id, purge).and_then(|_| st.reload_config()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::SetDefaultAccount { id, toggle } => {
@@ -718,17 +695,13 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     };
                     st.reload_config()?;
                     let cfg = st.cfg();
-                    let h = cfg
-                        .harness(&def.id)
-                        .ok_or_else(|| anyhow!("failed to load added remote `{}`", def.id))?;
+                    let h = cfg.harness(&def.id).ok_or_else(|| anyhow!("failed to load added remote `{}`", def.id))?;
                     Ok(remote_info_basic(&cfg, h))
                 })();
                 send(&mut w, &reply(r.map(Response::Remote))).await
             }
             Request::RemoveRemote { id } => {
-                let r = crate::remote::remove_remote(&id)
-                    .and_then(|_| st.reload_config())
-                    .map(|_| Response::Ok);
+                let r = crate::remote::remove_remote(&id).and_then(|_| st.reload_config()).map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::ProbeRemote { id } => {
@@ -795,9 +768,8 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(Ok(Response::Ok))).await
             }
             Request::WorktreeGc { dry_run, prune_applied, strip_artifacts, project } => {
-                let r = threads::gc(&st, dry_run, prune_applied, strip_artifacts, project)
-                    .await
-                    .map(Response::GcReport);
+                let r =
+                    threads::gc(&st, dry_run, prune_applied, strip_artifacts, project).await.map(Response::GcReport);
                 send(&mut w, &reply(r)).await
             }
             Request::ShareProject { project, mode, endpoint, handle, share_activity } => {
@@ -872,9 +844,10 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::SwitchThread { thread, harness, model } => {
-                let r = threads::switch(&st, thread, harness.as_deref(), model.as_deref(), Some("switched by the user"))
-                    .await
-                    .map(Response::Note);
+                let r =
+                    threads::switch(&st, thread, harness.as_deref(), model.as_deref(), Some("switched by the user"))
+                        .await
+                        .map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
             Request::InspectThread { thread } => {
@@ -914,7 +887,8 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::AddTask { project, title, detail, depends_on, assignee } => {
-                let r = tasks::add(&st, project, &title, detail.as_deref(), &depends_on, assignee, "you").map(Response::Task);
+                let r = tasks::add(&st, project, &title, detail.as_deref(), &depends_on, assignee, "you")
+                    .map(Response::Task);
                 send(&mut w, &reply(r)).await
             }
             Request::UpdateTask { project, number, patch } => {
@@ -982,11 +956,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
             }
             Request::SaveSetup { coordinator, permission_policy, handle, token_saver } => {
                 let r = async {
-                    crate::config::Config::save_setup(
-                        coordinator.as_deref(),
-                        permission_policy,
-                        handle.as_deref(),
-                    )?;
+                    crate::config::Config::save_setup(coordinator.as_deref(), permission_policy, handle.as_deref())?;
                     if token_saver {
                         let _ = tokio::task::spawn_blocking(crate::mods::ensure_token_saver_prereqs).await;
                         let bundle = crate::mods::token_saver_bundle();
@@ -1053,47 +1023,18 @@ async fn delete_project(st: &Arc<State>, id: i64) -> Result<String> {
 
     // 2. Cancel & shut down coordinator and all running threads for this project.
     let tids: Vec<i64> = thread_list.iter().map(|t| t.id).collect();
-    tokio::join!(
-        st.coordinators.stop_project(id),
-        st.threads.stop_project_threads(&tids),
-    );
+    tokio::join!(st.coordinators.stop_project(id), st.threads.stop_project_threads(&tids),);
 
     // 3. Remove isolated thread worktrees & swarm metadata dirs (NEVER touches `project.folder`!).
-    let wt_root = crate::paths::worktrees_dir().join(id.to_string());
-    let proj_dir = crate::paths::project_dir(&id.to_string());
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<()> {
         for t in &thread_list {
-            if let (Some(wd_path), Some(kind_s)) = (&t.workdir, &t.kind) {
-                let kind = match kind_s.as_str() {
-                    "git" => worktree::Kind::Git,
-                    "copy" => worktree::Kind::Copy,
-                    _ => worktree::Kind::Direct,
-                };
-                if kind != worktree::Kind::Direct {
-                    let wd = worktree::Workdir {
-                        path: std::path::PathBuf::from(wd_path),
-                        branch: t.branch.clone(),
-                        base: t.base.clone(),
-                        kind,
-                        note: None,
-                    };
-                    let _ = worktree::remove(&wd, &folder, false);
-                }
+            if let Some(wd) = worktree::Workdir::from_thread(t)?.and_then(worktree::Workdir::writable) {
+                worktree::remove(&wd, &folder, false)?;
             }
         }
-        if wt_root.exists() {
-            let _ = std::fs::remove_dir_all(&wt_root);
-        }
-        if proj_dir.exists() {
-            let _ = std::fs::remove_dir_all(&proj_dir);
-        }
-        // shared build caches of its threads (cargo target)
-        let shared = crate::paths::data_dir().join("shared").join(id.to_string());
-        if shared.exists() {
-            let _ = std::fs::remove_dir_all(&shared);
-        }
+        worktree::remove_project_data(id)
     })
-    .await;
+    .await??;
 
     // 4. Delete project from SQLite (ON DELETE CASCADE removes threads, messages, shares, peer_threads).
     {
@@ -1116,12 +1057,7 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         (project, p, messages, threads, peer_threads)
     };
     let cfg = st.cfg();
-    let harnesses = cfg
-        .harnesses
-        .iter()
-        .filter(|h| harness_available(h))
-        .map(|h| st.harness_choice(h))
-        .collect();
+    let harnesses = cfg.harnesses.iter().filter(|h| harness_available(h)).map(|h| st.harness_choice(h)).collect();
     let names = cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect();
     drop(cfg);
     let lead_mode = coordinator::lead_mode(st, &p);
@@ -1173,19 +1109,15 @@ fn setup_info(st: &State) -> crate::ipc::SetupInfo {
             install_hint: install_hint_for(&h.id).to_string(),
         })
         .collect();
-    let default_coordinator = if harnesses.iter().any(|h| h.id == cfg.defaults.coordinator && h.available && h.coordinator) {
-        cfg.defaults.coordinator.clone()
-    } else if let Some(first) = harnesses.iter().find(|h| h.available && h.coordinator) {
-        first.id.clone()
-    } else {
-        cfg.defaults.coordinator.clone()
-    };
-    let handle = cfg
-        .share
-        .handle
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(crate::share::default_handle);
+    let default_coordinator =
+        if harnesses.iter().any(|h| h.id == cfg.defaults.coordinator && h.available && h.coordinator) {
+            cfg.defaults.coordinator.clone()
+        } else if let Some(first) = harnesses.iter().find(|h| h.available && h.coordinator) {
+            first.id.clone()
+        } else {
+            cfg.defaults.coordinator.clone()
+        };
+    let handle = cfg.share.handle.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(crate::share::default_handle);
     let token_saver = !cfg.mods.is_empty();
     crate::ipc::SetupInfo {
         harnesses,
@@ -1255,10 +1187,7 @@ async fn chat(st: &State, harness: &str, text: String, w: &mut OwnedWriteHalf) {
     }
     let n = st.chat_seq.fetch_add(1, Ordering::Relaxed);
     let (dir, cleanup_local) = if def.is_remote() {
-        let rdir = def
-            .remote_path
-            .clone()
-            .unwrap_or_else(|| format!("/tmp/swarm-chat-{}-{n}", std::process::id()));
+        let rdir = def.remote_path.clone().unwrap_or_else(|| format!("/tmp/swarm-chat-{}-{n}", std::process::id()));
         (std::path::PathBuf::from(rdir), false)
     } else {
         let dir = paths::data_dir().join("chat").join(format!("{}-{n}", std::process::id()));
@@ -1372,9 +1301,7 @@ fn set_mods(st: &State, project: Option<i64>, mods: Option<Vec<String>>) -> Resu
                 }
                 None => None,
             };
-            st.db()
-                .conn
-                .execute("UPDATE projects SET mods = ?1 WHERE id = ?2", rusqlite::params![serialized, pid])?;
+            st.db().conn.execute("UPDATE projects SET mods = ?1 WHERE id = ?2", rusqlite::params![serialized, pid])?;
         }
         None => {
             let list = mods.unwrap_or_default();
@@ -1393,11 +1320,7 @@ pub fn run() -> Result<()> {
     let rt_dir = paths::runtime_dir();
     std::fs::create_dir_all(&rt_dir)?;
     // Exclusive lock held for the daemon's lifetime: only one daemon per runtime dir.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(rt_dir.join("swarm.lock"))?;
+    let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(rt_dir.join("swarm.lock"))?;
     {
         use std::os::fd::AsRawFd;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

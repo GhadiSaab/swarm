@@ -22,7 +22,7 @@ e2e_setup() {
   if [ -z "${E2E_SKIP_BUILD:-}" ]; then
     (cd "$E2E_ROOT" && cargo build --quiet) || { echo "build failed" >&2; exit 1; }
   fi
-  export PATH="$E2E_ROOT/target/debug:$PATH"
+  export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
   trap e2e_teardown EXIT
 }
 
@@ -38,6 +38,15 @@ press() { tmux send-keys -t "$E2E_SESSION" "$@"; }
 
 click() { # <col> <row>  (1-based, SGR mouse press + release)
   tmux send-keys -t "$E2E_SESSION" -l "$(printf '\033[<0;%s;%sM\033[<0;%s;%sm' "$1" "$2" "$1" "$2")"
+}
+
+# The leading header back link occupies the same cells on project and thread screens.
+click_back() {
+  local row line prefix
+  row="$(screen | grep -n -m1 '←' | cut -d: -f1)"
+  [ -n "$row" ] || return 1
+  line="$(screen | sed -n "${row}p")"; prefix="${line%%←*}"
+  click $(( ${#prefix} + 1 )) "$row"
 }
 
 screen() { tmux capture-pane -t "$E2E_SESSION" -p 2>/dev/null; }
@@ -61,6 +70,12 @@ e2e_teardown() {
   trap - EXIT
   if [ "$E2E_FAILED" = 1 ] && tmux has-session -t "$E2E_SESSION" 2>/dev/null; then
     echo "--- last screen ---" >&2; screen >&2
+  fi
+  if [ -n "${E2E_ARTIFACT_DIR:-}" ] && tmux has-session -t "$E2E_SESSION" 2>/dev/null; then
+    tmux capture-pane -t "$E2E_SESSION" -e -p >"$E2E_ARTIFACT_DIR/terminal.ansi" 2>/dev/null || true
+  fi
+  if [ -n "${E2E_ARTIFACT_DIR:-}" ] && [ -f "${E2E_TMP:-/nonexistent}/fake.log" ]; then
+    cp "$E2E_TMP/fake.log" "$E2E_ARTIFACT_DIR/fake.log"
   fi
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   # E2E_KEEP_LOG=<file>: keep the daemon log for debugging

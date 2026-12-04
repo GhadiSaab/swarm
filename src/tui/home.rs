@@ -48,12 +48,7 @@ pub enum Action {
     None,
     Quit,
     Slash(&'static str),
-    Create {
-        text: String,
-        coordinator: Option<String>,
-        model: Option<String>,
-        effort: Option<String>,
-    },
+    Create { text: String, coordinator: Option<String>, model: Option<String>, effort: Option<String> },
     Open(i64),
     RequestDelete(i64),
 }
@@ -586,9 +581,7 @@ impl Home {
             let cw = width(&coord_text);
             let show_model = w >= cw + mw + 6;
             let show_effort = show_model && w >= cw + mw + ew + 10;
-            let total_w = cw
-                + if show_model { 2 + mw } else { 0 }
-                + if show_effort { 2 + ew } else { 0 };
+            let total_w = cw + if show_model { 2 + mw } else { 0 } + if show_effort { 2 + ew } else { 0 };
             let start_x = right.saturating_sub(total_w);
             coord_px = start_x;
             put(
@@ -596,10 +589,7 @@ impl Home {
                 start_x,
                 1,
                 right + 1,
-                &vec![
-                    ("coordinator: ", theme::faint()),
-                    (&coord_text["coordinator: ".len()..], theme::fg(theme::FG)),
-                ],
+                &vec![("coordinator: ", theme::faint()), (&coord_text["coordinator: ".len()..], theme::fg(theme::FG))],
             );
             self.hits.push((Rect::new(start_x, 1, cw, 1), Hit::CoordPicker));
             if show_model {
@@ -679,12 +669,8 @@ impl Home {
             let rows: Vec<(usize, &ProjectSummary)> = projects.iter().enumerate().skip(first).take(visible).collect();
             let name_w = rows.iter().map(|(_, p)| width(&p.name)).max().unwrap_or(0).clamp(10, 28);
             let statuses: Vec<Vec<(String, Style)>> = rows.iter().map(|(_, p)| status_words(p, now)).collect();
-            let status_w = statuses
-                .iter()
-                .map(|s| s.iter().map(|(t, _)| width(t)).sum::<u16>())
-                .max()
-                .unwrap_or(0)
-                .max(12);
+            let status_w =
+                statuses.iter().map(|s| s.iter().map(|(t, _)| width(t)).sum::<u16>()).max().unwrap_or(0).max(12);
             // as wide as the prompt, wider when folders would not fit
             let folder_w = rows.iter().map(|(_, p)| width(&tilde(&p.folder))).max().unwrap_or(0);
             let need = 4 + name_w + 3 + status_w + 3 + folder_w + 1;
@@ -793,13 +779,8 @@ impl Home {
     }
 
     fn draw_coord_menu(&mut self, buf: &mut ratatui::buffer::Buffer, area: Rect, px: u16) {
-        let inner_w = self
-            .coordinators
-            .iter()
-            .map(|c| width(&c.name) + 2 + width(&c.id) + 10)
-            .max()
-            .unwrap_or(10)
-            .max(24);
+        let inner_w =
+            self.coordinators.iter().map(|c| width(&c.name) + 2 + width(&c.id) + 10).max().unwrap_or(10).max(24);
         let w = (inner_w + 4).min(area.width.saturating_sub(2));
         let h = (self.coordinators.len() as u16 + 2).min(area.height.saturating_sub(3));
         let x = px.min(area.right().saturating_sub(w + 1));
@@ -851,7 +832,8 @@ impl Home {
             start += 1;
         }
         let mut x = tx;
-        let blink_on = tick.saturating_sub(self.last_key_tick) < widgets::FPS / 2 || (tick / (widgets::FPS / 2)).is_multiple_of(2);
+        let blink_on =
+            tick.saturating_sub(self.last_key_tick) < widgets::FPS / 2 || (tick / (widgets::FPS / 2)).is_multiple_of(2);
         for (i, c) in self.input.iter().enumerate().skip(start) {
             let w = cw(c) as u16;
             if (x - tx) as usize + w as usize > room {

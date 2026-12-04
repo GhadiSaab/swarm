@@ -5,6 +5,7 @@ mod daemon;
 mod ipc;
 mod mods;
 mod paths;
+use swarm_protocol as protocol;
 mod remote;
 mod share;
 mod shim;
@@ -119,17 +120,33 @@ enum CtlCmd {
     /// List projects, most recently active first
     Projects,
     /// Delete a project from swarm (stops threads, removes worktrees & history; never touches your actual folder)
-    Delete { project: String },
+    Delete {
+        project: String,
+    },
     /// A project's threads (project id or name)
-    Threads { project: String },
+    Threads {
+        project: String,
+    },
     /// A project's chat, oldest first (project id or name)
-    Messages { project: String },
+    Messages {
+        project: String,
+    },
     /// Send a message to a project's coordinator, as if typed in the project chat
-    Send { project: String, text: String },
+    Send {
+        project: String,
+        text: String,
+    },
     /// Send a message to thread #<number> of a project, as if typed on its screen
-    ThreadSend { project: String, number: i64, text: String },
+    ThreadSend {
+        project: String,
+        number: i64,
+        text: String,
+    },
     /// Thread #<number>'s own transcript, oldest first
-    ThreadMessages { project: String, number: i64 },
+    ThreadMessages {
+        project: String,
+        number: i64,
+    },
     /// What happens to a project's thread changes when they are done:
     /// manual (Apply button), local-check (run --command, merge when it passes) or
     /// merge-request (push, open a PR/MR, merge when CI passes)
@@ -140,7 +157,10 @@ enum CtlCmd {
         command: Option<String>,
     },
     /// Whether a project's threads ask before editing or running commands: auto | ask
-    Permissions { project: String, policy: String },
+    Permissions {
+        project: String,
+        policy: String,
+    },
     /// Change a project's coordinator harness (and optional --model)
     Coordinator {
         project: String,
@@ -149,21 +169,47 @@ enum CtlCmd {
         model: Option<String>,
     },
     /// Change a project's coordinator model (pass `default` to reset)
-    Model { project: String, model: String },
+    Model {
+        project: String,
+        model: String,
+    },
     /// Change a project's coordinator reasoning effort (`low|medium|high|xhigh|max|default`)
-    Effort { project: String, effort: String },
+    Effort {
+        project: String,
+        effort: String,
+    },
     /// Change thread #<number>'s model (pass `default` to reset)
-    ThreadModel { project: String, number: i64, model: String },
+    ThreadModel {
+        project: String,
+        number: i64,
+        model: String,
+    },
     /// Change thread #<number>'s reasoning effort (`low|medium|high|xhigh|max|default`)
-    ThreadEffort { project: String, number: i64, effort: String },
+    ThreadEffort {
+        project: String,
+        number: i64,
+        effort: String,
+    },
     /// Distill thread #<number>'s context into a crisp handoff summary and reset its session cleanly
-    Handoff { project: String, number: i64 },
+    Handoff {
+        project: String,
+        number: i64,
+    },
     /// Switch a project's lead mode: active (works in the repo, safe checks, small edits) | delegate | toggle
-    LeadMode { project: String, mode: String },
+    LeadMode {
+        project: String,
+        mode: String,
+    },
     /// Archive thread #<number> (stops it; hidden from sidebar and lead; messaging it brings it back)
-    Archive { project: String, number: i64 },
+    Archive {
+        project: String,
+        number: i64,
+    },
     /// Bring archived thread #<number> back
-    Unarchive { project: String, number: i64 },
+    Unarchive {
+        project: String,
+        number: i64,
+    },
     /// Archive every finished thread of a project (--stale: also errored/interrupted ones)
     ArchiveDone {
         project: String,
@@ -179,11 +225,19 @@ enum CtlCmd {
         force: bool,
     },
     /// Stop thread #<number> (cancel its work, drop queued messages)
-    Stop { project: String, number: i64 },
+    Stop {
+        project: String,
+        number: i64,
+    },
     /// Interrupt thread #<number>'s current turn without stopping the thread
-    Interrupt { project: String, number: i64 },
+    Interrupt {
+        project: String,
+        number: i64,
+    },
     /// Interrupt the project lead's current turn
-    InterruptLead { project: String },
+    InterruptLead {
+        project: String,
+    },
     /// Move thread #<number> to another harness and/or model in place (same branch, worktree, history)
     Switch {
         project: String,
@@ -194,9 +248,14 @@ enum CtlCmd {
         model: Option<String>,
     },
     /// What thread #<number> is doing right now (live output, current tool, idle time, retries)
-    Inspect { project: String, number: i64 },
+    Inspect {
+        project: String,
+        number: i64,
+    },
     /// The project's task board
-    Tasks { project: String },
+    Tasks {
+        project: String,
+    },
     /// Add a task to the board
     TaskAdd {
         project: String,
@@ -219,27 +278,60 @@ enum CtlCmd {
         note: Option<String>,
     },
     /// Remove a board task
-    TaskRm { project: String, number: i64 },
+    TaskRm {
+        project: String,
+        number: i64,
+    },
     /// The team mailbox (direct messages and broadcasts)
-    Mail { project: String },
+    Mail {
+        project: String,
+    },
     /// Send a team message as the user: to = @name, #N, @lead, or @all
-    MailSend { project: String, to: String, text: String },
+    MailSend {
+        project: String,
+        to: String,
+        text: String,
+    },
     /// Approve plan-mode thread #<number>'s plan
-    Approve { project: String, number: i64 },
+    Approve {
+        project: String,
+        number: i64,
+    },
     /// Send thread #<number>'s plan back with feedback
-    Revise { project: String, number: i64, feedback: String },
+    Revise {
+        project: String,
+        number: i64,
+        feedback: String,
+    },
     /// Turn plan mode on or off for thread #<number>: on | off
-    PlanMode { project: String, number: i64, mode: String },
+    PlanMode {
+        project: String,
+        number: i64,
+        mode: String,
+    },
     /// Push thread #<number>'s branch and open (or update) its pull request
-    Pr { project: String, number: i64 },
+    Pr {
+        project: String,
+        number: i64,
+    },
     /// Remove thread #<number>'s worktree and branch once its PR is merged
-    Cleanup { project: String, number: i64 },
+    Cleanup {
+        project: String,
+        number: i64,
+    },
     /// Continue thread #<number> after a daemon restart interrupted it
-    Resume { project: String, number: i64 },
+    Resume {
+        project: String,
+        number: i64,
+    },
     /// Hand the project lead off to a fresh session (summary first)
-    HandoffLead { project: String },
+    HandoffLead {
+        project: String,
+    },
     /// Disk used by a project's thread worktrees and shared caches
-    Usage { project: String },
+    Usage {
+        project: String,
+    },
     /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget)
     Gc {
         /// Report what would be freed without deleting anything
@@ -486,10 +578,7 @@ fn spawn_daemon() -> Result<()> {
     std::fs::create_dir_all(paths::data_dir())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
     let mut c = std::process::Command::new(std::env::current_exe()?);
-    c.arg("daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+    c.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
@@ -585,12 +674,19 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         CtlCmd::LeadMode { project, mode } => {
             let mode = match mode.as_str() {
                 "toggle" => None,
-                m => Some(crate::config::LeadMode::parse(m).ok_or_else(|| anyhow::anyhow!("unknown lead mode {m}: active, delegate or toggle"))?),
+                m => Some(
+                    crate::config::LeadMode::parse(m)
+                        .ok_or_else(|| anyhow::anyhow!("unknown lead mode {m}: active, delegate or toggle"))?,
+                ),
             };
             ipc::Request::SetLeadMode { project: project_id(&project)?, mode }
         }
-        CtlCmd::Archive { project, number } => ipc::Request::ArchiveThread { id: thread_id(project_id(&project)?, number)? },
-        CtlCmd::Unarchive { project, number } => ipc::Request::UnarchiveThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Archive { project, number } => {
+            ipc::Request::ArchiveThread { id: thread_id(project_id(&project)?, number)? }
+        }
+        CtlCmd::Unarchive { project, number } => {
+            ipc::Request::UnarchiveThread { id: thread_id(project_id(&project)?, number)? }
+        }
         CtlCmd::ArchiveDone { project, stale } => {
             ipc::Request::ArchiveFinished { project: project_id(&project)?, include_stale: stale }
         }
@@ -608,7 +704,9 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             }
             ipc::Request::SwitchThread { thread: thread_id(project_id(&project)?, number)?, harness, model }
         }
-        CtlCmd::Inspect { project, number } => ipc::Request::InspectThread { thread: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Inspect { project, number } => {
+            ipc::Request::InspectThread { thread: thread_id(project_id(&project)?, number)? }
+        }
         CtlCmd::Tasks { project } => ipc::Request::ListTasks { project: project_id(&project)? },
         CtlCmd::TaskAdd { project, title, detail, deps, assign } => {
             let pid = project_id(&project)?;
@@ -619,24 +717,30 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             ipc::Request::AddTask { project: pid, title, detail, depends_on: deps, assignee }
         }
         CtlCmd::TaskSet { project, number, status, note } => {
-            let status = crate::daemon::tasks::TaskStatus::parse(&status)
+            let status = crate::protocol::TaskStatus::parse(&status)
                 .ok_or_else(|| anyhow::anyhow!("unknown status {status}: pending, in_progress, blocked, done"))?;
             ipc::Request::UpdateTask {
                 project: project_id(&project)?,
                 number,
-                patch: crate::daemon::tasks::TaskPatch { status: Some(status), note, ..Default::default() },
+                patch: crate::protocol::TaskPatch { status: Some(status), note, ..Default::default() },
             }
         }
         CtlCmd::TaskRm { project, number } => ipc::Request::DeleteTask { project: project_id(&project)?, number },
         CtlCmd::Mail { project } => ipc::Request::ListMail { project: project_id(&project)? },
         CtlCmd::MailSend { project, to, text } => ipc::Request::SendMail { project: project_id(&project)?, to, text },
-        CtlCmd::Approve { project, number } => ipc::Request::ApprovePlan { thread: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Approve { project, number } => {
+            ipc::Request::ApprovePlan { thread: thread_id(project_id(&project)?, number)? }
+        }
         CtlCmd::Revise { project, number, feedback } => {
             ipc::Request::RevisePlan { thread: thread_id(project_id(&project)?, number)?, feedback }
         }
         CtlCmd::Pr { project, number } => ipc::Request::OpenPr { id: thread_id(project_id(&project)?, number)? },
-        CtlCmd::Cleanup { project, number } => ipc::Request::CleanupMerged { id: thread_id(project_id(&project)?, number)? },
-        CtlCmd::Resume { project, number } => ipc::Request::ResumeThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Cleanup { project, number } => {
+            ipc::Request::CleanupMerged { id: thread_id(project_id(&project)?, number)? }
+        }
+        CtlCmd::Resume { project, number } => {
+            ipc::Request::ResumeThread { id: thread_id(project_id(&project)?, number)? }
+        }
         CtlCmd::HandoffLead { project } => ipc::Request::HandoffLead { project: project_id(&project)? },
         CtlCmd::Usage { project } => ipc::Request::DiskUsage { project: project_id(&project)? },
         CtlCmd::PlanMode { project, number, mode } => {
@@ -660,9 +764,8 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text }
         }
         CtlCmd::ThreadMessages { project, number } => {
-            let ipc::Response::ThreadView(v) = typed(ipc::request_sync(&ipc::Request::OpenThread {
-                id: thread_id(project_id(&project)?, number)?,
-            })?)?
+            let ipc::Response::ThreadView(v) =
+                typed(ipc::request_sync(&ipc::Request::OpenThread { id: thread_id(project_id(&project)?, number)? })?)?
             else {
                 bail!("unexpected reply from the daemon");
             };
@@ -679,6 +782,9 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
     let resp = ipc::request_sync(&req)?;
     if json {
         println!("{resp}");
+        if let Some(error) = resp.get("error") {
+            anyhow::bail!("{}", error.as_str().unwrap_or("daemon request failed"));
+        }
         return Ok(());
     }
     match req {
@@ -699,7 +805,13 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             }
             if let ipc::Response::Projects(list) = serde_json::from_value(resp)? {
                 for p in list {
-                    println!("{:<28} {:>3} working {:>3} needs you  {}", p.name, p.working, p.needs_you, p.folder.display());
+                    println!(
+                        "{:<28} {:>3} working {:>3} needs you  {}",
+                        p.name,
+                        p.working,
+                        p.needs_you,
+                        p.folder.display()
+                    );
                 }
             }
         }
@@ -748,7 +860,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         }
         ipc::Request::WorktreeGc { .. } => {
             if let ipc::Response::GcReport(r) = typed(resp)? {
-                let fmt = daemon::worktree::format_bytes;
+                let fmt = protocol::format_bytes;
                 let verb = if r.dry_run { "Would free" } else { "Freed" };
                 println!(
                     "{verb} {} ({} → {}; orphans: {}, applied: {}, artifacts stripped: {}, empty done: {})",
@@ -791,7 +903,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
                     let wait = if t.waiting_on.is_empty() {
                         String::new()
                     } else {
-                        format!(" (waits for {})", crate::daemon::tasks::fmt_nums(&t.waiting_on))
+                        format!(" (waits for {})", crate::protocol::fmt_nums(&t.waiting_on))
                     };
                     println!("T{:<3} {:<12} {}{who}{wait}", t.number, t.status.label(), t.title);
                 }
@@ -811,7 +923,7 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         }
         ipc::Request::DiskUsage { .. } => {
             if let ipc::Response::DiskUsage { bytes, worktrees } = typed(resp)? {
-                println!("{} in {worktrees} worktree(s)", daemon::worktree::format_bytes(bytes));
+                println!("{} in {worktrees} worktree(s)", protocol::format_bytes(bytes));
             }
         }
         ipc::Request::DeleteTask { .. } | ipc::Request::SendMail { .. } => {
@@ -948,15 +1060,7 @@ fn parse_env_pairs(pairs: &[String]) -> Result<std::collections::BTreeMap<String
 fn print_account(a: &accounts::AccountInfo) {
     let def = if a.default { " [default]" } else { "" };
     let det = a.detail.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
-    println!(
-        "{:<18} {:<20} {:<12} {}{}{}",
-        a.id,
-        a.name,
-        a.status.label(),
-        a.home.display(),
-        def,
-        det
-    );
+    println!("{:<18} {:<20} {:<12} {}{}{}", a.id, a.name, a.status.label(), a.home.display(), def, det);
 }
 
 fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
@@ -978,34 +1082,24 @@ fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
         }
         AccountCmd::Add { harness, name, id, color, model, default, no_login, envs } => {
             let env = parse_env_pairs(&envs)?;
-            let ipc::Response::Account(mut info) = ipc::call(&ipc::Request::AddAccount {
-                harness,
-                label: name,
-                id,
-                color,
-                model,
-                default,
-                env,
-            })?
+            let ipc::Response::Account(mut info) =
+                ipc::call(&ipc::Request::AddAccount { harness, label: name, id, color, model, default, env })?
             else {
                 bail!("unexpected reply from the daemon");
             };
             if !no_login {
                 let cfg = config::Config::load()?;
-                if let (Some(base), Some(acct)) = (
-                    cfg.base_harness(&info.harness),
-                    cfg.accounts.iter().find(|a| a.id == info.id),
-                ) {
+                if let (Some(base), Some(acct)) =
+                    (cfg.base_harness(&info.harness), cfg.accounts.iter().find(|a| a.id == info.id))
+                {
                     if !json {
-                        println!(
-                            "Signing in to {} (isolated home: {})…",
-                            info.name,
-                            info.home.display()
-                        );
+                        println!("Signing in to {} (isolated home: {})…", info.name, info.home.display());
                     }
                     accounts::run_interactive_login(base, acct)?;
                     let _ = ipc::call(&ipc::Request::ReloadAccounts);
-                    if let Ok(ipc::Response::Account(probed)) = ipc::call(&ipc::Request::ProbeAccount { id: info.id.clone() }) {
+                    if let Ok(ipc::Response::Account(probed)) =
+                        ipc::call(&ipc::Request::ProbeAccount { id: info.id.clone() })
+                    {
                         info = probed;
                     }
                 }
@@ -1018,20 +1112,12 @@ fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
         }
         AccountCmd::Login { id } => {
             let cfg = config::Config::load()?;
-            let acct = cfg
-                .accounts
-                .iter()
-                .find(|a| a.id == id)
-                .ok_or_else(|| anyhow::anyhow!("no account `{id}`"))?;
+            let acct = cfg.accounts.iter().find(|a| a.id == id).ok_or_else(|| anyhow::anyhow!("no account `{id}`"))?;
             let base = cfg
                 .base_harness(&acct.harness)
                 .ok_or_else(|| anyhow::anyhow!("unknown base harness `{}`", acct.harness))?;
             if !json {
-                println!(
-                    "Signing in to {} (isolated home: {})…",
-                    acct.name,
-                    paths::account_dir(&acct.id).display()
-                );
+                println!("Signing in to {} (isolated home: {})…", acct.name, paths::account_dir(&acct.id).display());
             }
             accounts::run_interactive_login(base, acct)?;
             let _ = ipc::call(&ipc::Request::ReloadAccounts);
@@ -1055,7 +1141,8 @@ fn run_account(json: bool, cmd: AccountCmd) -> Result<()> {
             }
         }
         AccountCmd::Default { id } => {
-            let ipc::Response::Account(info) = ipc::call(&ipc::Request::SetDefaultAccount { id, toggle: false })? else {
+            let ipc::Response::Account(info) = ipc::call(&ipc::Request::SetDefaultAccount { id, toggle: false })?
+            else {
                 bail!("unexpected reply from the daemon");
             };
             if json {
@@ -1152,7 +1239,8 @@ fn run_remote(json: bool, cmd: RemoteCmd) -> Result<()> {
                 bail!("unexpected reply from the daemon");
             };
             if !no_probe {
-                if let Ok(ipc::Response::Remote(probed)) = ipc::call(&ipc::Request::ProbeRemote { id: info.id.clone() }) {
+                if let Ok(ipc::Response::Remote(probed)) = ipc::call(&ipc::Request::ProbeRemote { id: info.id.clone() })
+                {
                     info = probed;
                 }
             }
@@ -1218,7 +1306,8 @@ fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
             let ipc::Response::Mods(st) = ipc::call_with_timeout(
                 &ipc::Request::EnableTokenSaver { project: pid, include_code_mcps: code_mcps },
                 std::time::Duration::from_secs(300),
-            )? else {
+            )?
+            else {
                 bail!("unexpected reply from the daemon");
             };
             if json {
@@ -1229,8 +1318,7 @@ fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
         }
         ModCmd::Off { project } => {
             let pid = project.as_deref().map(project_id).transpose()?;
-            let ipc::Response::Mods(st) =
-                ipc::call(&ipc::Request::SetMods { project: pid, mods: Some(Vec::new()) })?
+            let ipc::Response::Mods(st) = ipc::call(&ipc::Request::SetMods { project: pid, mods: Some(Vec::new()) })?
             else {
                 bail!("unexpected reply from the daemon");
             };
@@ -1307,10 +1395,9 @@ fn run_mod(json: bool, cmd: ModCmd) -> Result<()> {
             }
         }
         ModCmd::Install { id } => {
-            let ipc::Response::Note(msg) = ipc::call_with_timeout(
-                &ipc::Request::InstallMod { id },
-                std::time::Duration::from_secs(300),
-            )? else {
+            let ipc::Response::Note(msg) =
+                ipc::call_with_timeout(&ipc::Request::InstallMod { id }, std::time::Duration::from_secs(300))?
+            else {
                 bail!("unexpected reply from the daemon");
             };
             if json {
@@ -1428,12 +1515,8 @@ fn run_join(
         None => std::env::current_dir().context("reading current directory")?,
     };
     let pid = project.as_deref().map(project_id).transpose()?;
-    let ipc::Response::Joined { project_id, status } = ipc::call(&ipc::Request::JoinProject {
-        folder,
-        invite,
-        handle,
-        project: pid,
-    })?
+    let ipc::Response::Joined { project_id, status } =
+        ipc::call(&ipc::Request::JoinProject { folder, invite, handle, project: pid })?
     else {
         bail!("unexpected reply from the daemon");
     };

@@ -227,7 +227,13 @@ impl CommandPalette {
         let room_rows = footer_y.saturating_sub(list_y) as usize;
         if matches.is_empty() {
             if room_rows > 0 {
-                put(buf, r.x + 3, list_y, r.right().saturating_sub(2), &vec![("No matching commands.", theme::faint())]);
+                put(
+                    buf,
+                    r.x + 3,
+                    list_y,
+                    r.right().saturating_sub(2),
+                    &vec![("No matching commands.", theme::faint())],
+                );
             }
         } else {
             let sel = self.selected.min(matches.len() - 1);
@@ -279,9 +285,24 @@ mod tests {
     fn filters_and_selects_commands() {
         let mut p = CommandPalette::default();
         p.open(vec![
-            PaletteItem { label: "New thread".into(), detail: "launch AI".into(), category: "Project", action: PaletteAction::NewThread },
-            PaletteItem { label: "Toggle sidebar".into(), detail: "Ctrl+B".into(), category: "View", action: PaletteAction::ToggleSidebar },
-            PaletteItem { label: "Jump: Mobile App".into(), detail: "~/code/mobile".into(), category: "Project", action: PaletteAction::OpenProject(42) },
+            PaletteItem {
+                label: "New thread".into(),
+                detail: "launch AI".into(),
+                category: "Project",
+                action: PaletteAction::NewThread,
+            },
+            PaletteItem {
+                label: "Toggle sidebar".into(),
+                detail: "Ctrl+B".into(),
+                category: "View",
+                action: PaletteAction::ToggleSidebar,
+            },
+            PaletteItem {
+                label: "Jump: Mobile App".into(),
+                detail: "~/code/mobile".into(),
+                category: "Project",
+                action: PaletteAction::OpenProject(42),
+            },
         ]);
         for c in "side".chars() {
             p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));

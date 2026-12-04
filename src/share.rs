@@ -374,9 +374,8 @@ pub fn parse_invite(raw: &str) -> Result<Invite> {
     if decoded.len() != 32 {
         bail!("invalid room key length in invite link");
     }
-    let (ep_raw, room_part) = before_key
-        .split_once("/r/")
-        .ok_or_else(|| anyhow!("invite link must contain `/r/<room_id>`"))?;
+    let (ep_raw, room_part) =
+        before_key.split_once("/r/").ok_or_else(|| anyhow!("invite link must contain `/r/<room_id>`"))?;
     let ep_raw = ep_raw.trim().trim_end_matches('/');
     let room_id = room_part.trim().trim_matches('/').to_string();
     let endpoint = match scheme_prefix {
@@ -442,7 +441,10 @@ fn scrub_line(line: &str) -> String {
             let val_start = search_from + rel + kw.len();
             let bytes = cur.as_bytes();
             let mut end = val_start;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')') {
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')')
+            {
                 end += 1;
             }
             if end > val_start + 3 && &cur[val_start..end] != "[REDACTED]" {
@@ -541,10 +543,8 @@ pub fn overlapping_peers(my_changes: Option<&str>, peers: &[PeerThread]) -> Vec<
     }
     let mut out = Vec::new();
     for pt in peers {
-        let shared: Vec<String> = changed_file_paths(pt.changes.as_deref())
-            .into_iter()
-            .filter(|p| mine.contains(p))
-            .collect();
+        let shared: Vec<String> =
+            changed_file_paths(pt.changes.as_deref()).into_iter().filter(|p| mine.contains(p)).collect();
         if !shared.is_empty() {
             out.push((pt.ref_label(), shared));
         }
@@ -556,10 +556,7 @@ pub fn overlapping_peers(my_changes: Option<&str>, peers: &[PeerThread]) -> Vec<
 pub fn git_fingerprint(folder: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let run = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
     let root = run(&["rev-list", "--max-parents=0", "HEAD"]).and_then(|s| s.lines().next().map(str::to_string));
     let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD");
@@ -632,12 +629,7 @@ struct RoomState {
 
 impl Default for RoomState {
     fn default() -> Self {
-        Self {
-            history: VecDeque::new(),
-            seen: HashSet::new(),
-            clients: HashMap::new(),
-            verify_key: None,
-        }
+        Self { history: VecDeque::new(), seen: HashSet::new(), clients: HashMap::new(), verify_key: None }
     }
 }
 
@@ -718,9 +710,8 @@ pub async fn connect_wire(addr: &str) -> Result<WireClient> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
-        let (ws, _) = tokio_tungstenite::connect_async(addr)
-            .await
-            .with_context(|| format!("connecting WebSocket {addr}"))?;
+        let (ws, _) =
+            tokio_tungstenite::connect_async(addr).await.with_context(|| format!("connecting WebSocket {addr}"))?;
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
@@ -875,7 +866,8 @@ async fn drive_hub_session(
         Ok(Some(l)) if l.len() <= MAX_LINE_BYTES => l,
         _ => return,
     };
-    let Ok(WireMsg::Hello { room, peer, handle, proof_nonce, proof_ct }) = serde_json::from_str::<WireMsg>(&first) else {
+    let Ok(WireMsg::Hello { room, peer, handle, proof_nonce, proof_ct }) = serde_json::from_str::<WireMsg>(&first)
+    else {
         let _ = send_wire(&tx, &WireMsg::Error { message: "expected hello".into() });
         return;
     };
@@ -900,7 +892,9 @@ async fn drive_hub_session(
             } else {
                 let peers = state.clients.values().map(|c| (c.peer_id.clone(), c.handle.clone())).collect();
                 let hist: Vec<WireMsg> = state.history.iter().cloned().collect();
-                state.clients.insert(conn_id, HubClient { peer_id: peer.clone(), handle: handle.clone(), tx: tx.clone() });
+                state
+                    .clients
+                    .insert(conn_id, HubClient { peer_id: peer.clone(), handle: handle.clone(), tx: tx.clone() });
                 Ok((peers, hist))
             }
         } else {
@@ -951,12 +945,7 @@ async fn drive_hub_session(
                     while state.history.len() > MAX_ROOM_HISTORY {
                         state.history.pop_front();
                     }
-                    state
-                        .clients
-                        .iter()
-                        .filter(|(&cid, _)| cid != conn_id)
-                        .map(|(_, c)| c.tx.clone())
-                        .collect()
+                    state.clients.iter().filter(|(&cid, _)| cid != conn_id).map(|(_, c)| c.tx.clone()).collect()
                 };
                 for t in targets {
                     let _ = t.send(encoded.clone());

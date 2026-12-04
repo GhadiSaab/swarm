@@ -1,10 +1,11 @@
 //! Newline-delimited JSON over the daemon's Unix socket.
 //! A request is one line; most get one response line, streaming requests (`chat`,
 //! `subscribe`) get a sequence of `Event` lines.
+use crate::protocol::Role;
+use crate::protocol::{Mail, Task, TaskPatch, ToolCall};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::store::Role;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,7 +14,10 @@ pub enum Request {
     Status,
     Harnesses,
     /// One-off prompt to a harness in a fresh temp dir; streams `Event`s until the turn ends.
-    Chat { harness: String, text: String },
+    Chat {
+        harness: String,
+        text: String,
+    },
     /// Stream every event the daemon publishes (project filter arrives with projects).
     Subscribe {
         #[serde(default)]
@@ -36,12 +40,19 @@ pub enum Request {
         coordinator_effort: Option<String>,
     },
     /// Permanently remove a project from swarm (stops agents/sharing, removes isolated worktrees & DB rows; never touches the real project folder) → `Response::Note`.
-    DeleteProject { id: i64 },
+    DeleteProject {
+        id: i64,
+    },
     /// Everything the project screen shows → `Response::ProjectView`. Does not start a turn.
-    OpenProject { id: i64 },
+    OpenProject {
+        id: i64,
+    },
     /// Store `text` as a user message and hand it to the project's coordinator
     /// (started on demand) → `Response::Ok`; the reply streams as `Event::Message`.
-    SendToCoordinator { project: i64, text: String },
+    SendToCoordinator {
+        project: i64,
+        text: String,
+    },
     /// Switch the project's coordinator harness (and optional model); takes effect with the next message.
     SetCoordinator {
         project: i64,
@@ -50,40 +61,71 @@ pub enum Request {
         model: Option<String>,
     },
     /// Switch the project's coordinator model (`None` = harness default); preserves session.
-    SetCoordinatorModel { project: i64, model: Option<String> },
+    SetCoordinatorModel {
+        project: i64,
+        model: Option<String>,
+    },
     /// Switch the project's coordinator reasoning/thinking effort (`None` = provider default).
-    SetCoordinatorEffort { project: i64, effort: Option<String> },
+    SetCoordinatorEffort {
+        project: i64,
+        effort: Option<String>,
+    },
     /// Switch a thread's model (`None` = harness default); preserves session.
-    SetThreadModel { thread: i64, model: Option<String> },
+    SetThreadModel {
+        thread: i64,
+        model: Option<String>,
+    },
     /// Switch a thread's reasoning/thinking effort (`None` = provider default).
-    SetThreadEffort { thread: i64, effort: Option<String> },
+    SetThreadEffort {
+        thread: i64,
+        effort: Option<String>,
+    },
     /// A coordinator or thread tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
     Tool {
         project: i64,
         #[serde(default)]
         from_thread: Option<i64>,
-        name: String,
-        #[serde(default)]
-        args: Value,
+        #[serde(flatten)]
+        call: ToolCall,
     },
     /// The project's threads, oldest first → `Response::Threads`.
-    ListThreads { project: i64 },
+    ListThreads {
+        project: i64,
+    },
     /// The project chat, oldest first → `Response::Messages`.
-    Messages { project: i64 },
+    Messages {
+        project: i64,
+    },
     /// Everything the thread screen shows → `Response::ThreadView`. `id` is the
     /// thread's internal id (the TUI's handle; users see `number`).
-    OpenThread { id: i64 },
+    OpenThread {
+        id: i64,
+    },
     /// The user talks to a thread directly: stored in its transcript and run as its
     /// next turn (queued behind a running one) → `Response::Ok`.
-    SendToThread { thread: i64, text: String },
+    SendToThread {
+        thread: i64,
+        text: String,
+    },
     /// bring thread `id`'s changes into the project folder
-    ApplyThread { id: i64 },
+    ApplyThread {
+        id: i64,
+    },
     /// what happens to the project's threads' changes when they are done
-    SetFinishPolicy { project: i64, policy: crate::config::FinishPolicy },
+    SetFinishPolicy {
+        project: i64,
+        policy: crate::config::FinishPolicy,
+    },
     /// whether the project's threads ask before acting
-    SetPermissionPolicy { project: i64, policy: crate::config::PermissionPolicy },
+    SetPermissionPolicy {
+        project: i64,
+        policy: crate::config::PermissionPolicy,
+    },
     /// the user's answer to thread `thread`'s waiting permission request
-    AnswerPermission { thread: i64, allow: bool },
+    AnswerPermission {
+        thread: i64,
+        allow: bool,
+    },
     /// "+ New thread": start a thread without the coordinator → `Response::Ok`.
     /// The title is made from the task when empty.
     StartThread {
@@ -133,7 +175,9 @@ pub enum Request {
         toggle: bool,
     },
     /// Live-probe an account (opens a short session + discovers models) → `Response::Account`.
-    ProbeAccount { id: String },
+    ProbeAccount {
+        id: String,
+    },
     /// Hot-reload accounts & config after external edits or interactive CLI login → `Response::Ok`.
     ReloadAccounts,
     /// List configured remote harnesses and their status → `Response::Remotes`.
@@ -162,9 +206,13 @@ pub enum Request {
         coordinator: Option<bool>,
     },
     /// Remove a managed remote harness → `Response::Ok`.
-    RemoveRemote { id: String },
+    RemoveRemote {
+        id: String,
+    },
     /// Live-probe a remote harness over SSH (connectivity + remote CLI + session test) → `Response::Remote`.
-    ProbeRemote { id: String },
+    ProbeRemote {
+        id: String,
+    },
     /// List available token-saver mods and their status (global, or per-project when `project` is set) → `Response::Mods`.
     ListMods {
         #[serde(default)]
@@ -177,7 +225,9 @@ pub enum Request {
         mods: Option<Vec<String>>,
     },
     /// Install an installable token-saver mod (e.g. `rtk`) → `Response::Note`.
-    InstallMod { id: String },
+    InstallMod {
+        id: String,
+    },
     /// Switch to Token Saver mode: lean zero-MCP bundle (`rtk` + `output-filter`) by default,
     /// or full bundle (`include_code_mcps: true` adds Serena LSP + Context Mode + Context7) → `Response::Mods`.
     EnableTokenSaver {
@@ -187,9 +237,13 @@ pub enum Request {
         include_code_mcps: bool,
     },
     /// Ask a thread to distill a crisp handoff summary, then reset its session cleanly → `Response::Note`.
-    HandoffThread { thread: i64 },
+    HandoffThread {
+        thread: i64,
+    },
     /// Trigger background live model discovery for `harness` (broadcasts `Event::ModelsDiscovered`) → `Response::Ok`.
-    DiscoverModels { harness: String },
+    DiscoverModels {
+        harness: String,
+    },
     /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget) → `Response::GcReport`.
     WorktreeGc {
         #[serde(default)]
@@ -213,13 +267,22 @@ pub enum Request {
         share_activity: bool,
     },
     /// Query live sharing status & connected peers for a project → `Response::Share`.
-    ShareStatus { project: i64 },
+    ShareStatus {
+        project: i64,
+    },
     /// Toggle live tool-activity streaming on a shared project → `Response::Share`.
-    ShareSetActivity { project: i64, share_activity: bool },
+    ShareSetActivity {
+        project: i64,
+        share_activity: bool,
+    },
     /// Rotate the 256-bit room key and disconnect existing peers → `Response::Share`.
-    ShareRevoke { project: i64 },
+    ShareRevoke {
+        project: i64,
+    },
     /// Stop sharing (or leave a joined room) → `Response::Share`.
-    ShareStop { project: i64 },
+    ShareStop {
+        project: i64,
+    },
     /// Join a teammate's shared project room from an invite link → `Response::Joined`.
     JoinProject {
         folder: PathBuf,
@@ -230,9 +293,13 @@ pub enum Request {
         project: Option<i64>,
     },
     /// Open a teammate's read-only thread view → `Response::PeerThreadView`.
-    OpenPeerThread { id: i64 },
+    OpenPeerThread {
+        id: i64,
+    },
     /// Ask a teammate for the read-only diff of their thread (arrives as `Event::PeerThread`) → `Response::Ok`.
-    RequestPeerDiff { id: i64 },
+    RequestPeerDiff {
+        id: i64,
+    },
     /// Switch the project's lead between Active Lead and Delegate mode (`None` toggles) → `Response::Note`.
     SetLeadMode {
         project: i64,
@@ -240,9 +307,13 @@ pub enum Request {
         mode: Option<crate::config::LeadMode>,
     },
     /// Hide a thread from the sidebar and the lead (stops it if running) → `Response::Note`.
-    ArchiveThread { id: i64 },
+    ArchiveThread {
+        id: i64,
+    },
     /// Bring an archived thread back → `Response::Ok`.
-    UnarchiveThread { id: i64 },
+    UnarchiveThread {
+        id: i64,
+    },
     /// Delete a thread: stop it, remove its worktree/branch and transcript → `Response::Note`.
     /// Refuses unapplied changes unless `force`.
     DeleteThread {
@@ -257,7 +328,9 @@ pub enum Request {
         include_stale: bool,
     },
     /// The project's archived threads → `Response::Threads`.
-    ListArchivedThreads { project: i64 },
+    ListArchivedThreads {
+        project: i64,
+    },
     /// Move a thread to another harness and/or model in place (same branch, worktree, history),
     /// resuming running/stuck work with an automatic handoff → `Response::Note`.
     SwitchThread {
@@ -268,19 +341,33 @@ pub enum Request {
         model: Option<String>,
     },
     /// Live mid-turn state of a thread (what `inspect_thread` returns) → `Response::ToolResult`.
-    InspectThread { thread: i64 },
+    InspectThread {
+        thread: i64,
+    },
     /// Continue a thread a daemon restart interrupted → `Response::Note`.
-    ResumeThread { id: i64 },
+    ResumeThread {
+        id: i64,
+    },
     /// Hand the project lead off to a fresh session (summary first) → `Response::Note`.
-    HandoffLead { project: i64 },
+    HandoffLead {
+        project: i64,
+    },
     /// PR-first finish: push thread `id`'s branch and open or update its PR → `Response::Note`.
-    OpenPr { id: i64 },
+    OpenPr {
+        id: i64,
+    },
     /// After its PR merged: remove thread `id`'s worktree and branch → `Response::Note`.
-    CleanupMerged { id: i64 },
+    CleanupMerged {
+        id: i64,
+    },
     /// Disk used by a project's thread worktrees and shared caches → `Response::DiskUsage`.
-    DiskUsage { project: i64 },
+    DiskUsage {
+        project: i64,
+    },
     /// The project's task board → `Response::Tasks`.
-    ListTasks { project: i64 },
+    ListTasks {
+        project: i64,
+    },
     /// Add a board task (the user adds it; `assignee` = thread internal id) → `Response::Task`.
     AddTask {
         project: i64,
@@ -293,17 +380,35 @@ pub enum Request {
         assignee: Option<i64>,
     },
     /// Change board task `number` → `Response::Task`.
-    UpdateTask { project: i64, number: i64, patch: crate::daemon::tasks::TaskPatch },
+    UpdateTask {
+        project: i64,
+        number: i64,
+        patch: TaskPatch,
+    },
     /// Remove board task `number` → `Response::Ok`.
-    DeleteTask { project: i64, number: i64 },
+    DeleteTask {
+        project: i64,
+        number: i64,
+    },
     /// Recent team mailbox messages → `Response::Mail`.
-    ListMail { project: i64 },
+    ListMail {
+        project: i64,
+    },
     /// The user sends a team message (`to` = @name, #N, @lead, @all) → `Response::Ok`.
-    SendMail { project: i64, to: String, text: String },
+    SendMail {
+        project: i64,
+        to: String,
+        text: String,
+    },
     /// Approve a plan-mode thread's plan → `Response::Note`.
-    ApprovePlan { thread: i64 },
+    ApprovePlan {
+        thread: i64,
+    },
     /// Send a plan back with feedback → `Response::Note`.
-    RevisePlan { thread: i64, feedback: String },
+    RevisePlan {
+        thread: i64,
+        feedback: String,
+    },
     /// Turn plan mode on/off for a thread (`None` toggles) → `Response::Note`.
     SetThreadPlanMode {
         thread: i64,
@@ -311,13 +416,22 @@ pub enum Request {
         on: Option<bool>,
     },
     /// Rename a thread's team name (`@name`) → `Response::Note`.
-    SetThreadRole { thread: i64, role: String },
+    SetThreadRole {
+        thread: i64,
+        role: String,
+    },
     /// Stop a thread: cancel its work and drop queued messages (status → Done) → `Response::Ok`.
-    StopThread { id: i64 },
+    StopThread {
+        id: i64,
+    },
     /// Interrupt a thread's running turn (Esc) without stopping the thread → `Response::Ok`.
-    InterruptThread { id: i64 },
+    InterruptThread {
+        id: i64,
+    },
     /// Interrupt the project lead's running turn → `Response::Ok`.
-    InterruptLead { project: i64 },
+    InterruptLead {
+        project: i64,
+    },
     /// Inspect installed harnesses and current onboarding preferences → `Response::Setup`.
     GetSetup,
     /// Persist onboarding / setup wizard choices and reload daemon config → `Response::Setup`.
@@ -342,7 +456,7 @@ pub enum Response {
     Projects(Vec<ProjectSummary>),
     HomeInfo(HomeInfo),
     ProjectView(ProjectView),
-    Threads(Vec<crate::store::Thread>),
+    Threads(Vec<crate::protocol::Thread>),
     Messages(Vec<MessageView>),
     ToolResult(Value),
     ThreadView(ThreadView),
@@ -355,13 +469,19 @@ pub enum Response {
     Mods(ModsState),
     GcReport(GcReport),
     Share(crate::share::ShareStatus),
-    Joined { project_id: i64, status: crate::share::ShareStatus },
+    Joined {
+        project_id: i64,
+        status: crate::share::ShareStatus,
+    },
     PeerThreadView(PeerThreadView),
     Setup(SetupInfo),
-    Tasks(Vec<crate::daemon::tasks::Task>),
-    Task(crate::daemon::tasks::Task),
-    Mail(Vec<crate::daemon::team::Mail>),
-    DiskUsage { bytes: u64, worktrees: u32 },
+    Tasks(Vec<Task>),
+    Task(Task),
+    Mail(Vec<Mail>),
+    DiskUsage {
+        bytes: u64,
+        worktrees: u32,
+    },
 }
 
 /// One detected base AI CLI shown on the First-Run / Setup screen.
@@ -390,9 +510,9 @@ pub struct SetupInfo {
 /// Read-only view of a teammate's thread running on their machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerThreadView {
-    pub thread: crate::store::PeerThread,
+    pub thread: crate::protocol::PeerThread,
     pub project_name: String,
-    pub messages: Vec<crate::store::PeerThreadMessage>,
+    pub messages: Vec<crate::protocol::PeerThreadMessage>,
     /// the teammate thread's read-only diff (Conflict Radar), when one was received
     #[serde(default)]
     pub diff: Option<String>,
@@ -436,7 +556,7 @@ pub struct HomeInfo {
 /// The thread screen's initial state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadView {
-    pub thread: crate::store::Thread,
+    pub thread: crate::protocol::Thread,
     pub project_name: String,
     /// display name of the thread's harness
     pub harness_name: String,
@@ -490,7 +610,7 @@ pub struct ProjectView {
     pub busy: bool,
     /// the project's threads, oldest first (the cards)
     #[serde(default)]
-    pub threads: Vec<crate::store::Thread>,
+    pub threads: Vec<crate::protocol::Thread>,
     /// every configured harness that is installed ("+ New thread")
     #[serde(default)]
     pub harnesses: Vec<HarnessChoice>,
@@ -499,7 +619,7 @@ pub struct ProjectView {
     pub names: Vec<HarnessChoice>,
     /// teammates' read-only threads observed from the shared project room
     #[serde(default)]
-    pub peer_threads: Vec<crate::store::PeerThread>,
+    pub peer_threads: Vec<crate::protocol::PeerThread>,
     /// live sharing state for this project (inactive by default)
     #[serde(default)]
     pub share: crate::share::ShareStatus,
@@ -598,32 +718,75 @@ pub fn call_with_timeout(req: &Request, timeout: std::time::Duration) -> Result<
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    AgentText { text: String },
-    AgentThought { text: String },
-    ToolCall { title: String, status: String },
-    FileEdit { path: PathBuf, added: u32, removed: u32 },
-    Permission { id: String, title: String },
-    Usage { total_tokens: u64, output_tokens: u64, cost_usd: f64 },
+    AgentText {
+        text: String,
+    },
+    AgentThought {
+        text: String,
+    },
+    ToolCall {
+        title: String,
+        status: String,
+    },
+    FileEdit {
+        path: PathBuf,
+        added: u32,
+        removed: u32,
+    },
+    Permission {
+        id: String,
+        title: String,
+    },
+    Usage {
+        total_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    },
     /// live context size of the agent session (see `AgentEvent::Context`)
-    Context { used: u64, window: Option<u64> },
-    ModelResolved { model: String },
+    Context {
+        used: u64,
+        window: Option<u64>,
+    },
+    ModelResolved {
+        model: String,
+    },
     /// swarm's permission policy refused a tool call (the agent is told why and keeps going).
-    PolicyDenied { title: String, reason: String },
+    PolicyDenied {
+        title: String,
+        reason: String,
+    },
     /// The harness is retrying a transient provider error on its own.
-    Retrying { attempt: u32, message: String },
-    TurnEnded { stop_reason: String },
-    Exited { error: Option<String> },
-    Error { message: String },
+    Retrying {
+        attempt: u32,
+        message: String,
+    },
+    TurnEnded {
+        stop_reason: String,
+    },
+    Exited {
+        error: Option<String>,
+    },
+    Error {
+        message: String,
+    },
     /// A project chat message was added or grew (streaming).
     Message(MessageView),
     /// The project's coordinator started (true) or finished all queued turns (false).
-    CoordinatorBusy { project: i64, busy: bool },
+    CoordinatorBusy {
+        project: i64,
+        busy: bool,
+    },
     /// A thread was created or changed (status, session, error).
-    Thread(crate::store::Thread),
+    Thread(Box<crate::protocol::Thread>),
     /// The coordinator renamed the project.
-    ProjectRenamed { project: i64, name: String },
+    ProjectRenamed {
+        project: i64,
+        name: String,
+    },
     /// A project was deleted from swarm.
-    ProjectDeleted { project: i64 },
+    ProjectDeleted {
+        project: i64,
+    },
     /// The project's coordinator harness, model, or effort changed.
     CoordinatorChanged {
         project: i64,
@@ -633,7 +796,10 @@ pub enum Event {
         effort: Option<String>,
     },
     /// Live-discovered models for a harness (broadcast so open pickers update immediately).
-    ModelsDiscovered { harness: String, models: Vec<String> },
+    ModelsDiscovered {
+        harness: String,
+        models: Vec<String>,
+    },
     /// Configured accounts or their status changed (broadcast so open TUIs refresh pickers).
     AccountsChanged,
     /// Active token-saver mods changed (broadcast so open TUIs refresh indicators).
@@ -642,21 +808,34 @@ pub enum Event {
     /// edits, finished tool calls). Same `id` = same message, body so far.
     ThreadMessage(MessageView),
     /// The tool call a thread is running now (`None`: nothing running).
-    ThreadActivity { project: i64, thread: i64, line: Option<String> },
+    ThreadActivity {
+        project: i64,
+        thread: i64,
+        line: Option<String>,
+    },
     /// Project sharing status or live connected peers changed.
-    ShareChanged { project: i64, status: crate::share::ShareStatus },
+    ShareChanged {
+        project: i64,
+        status: crate::share::ShareStatus,
+    },
     /// A task on the project's board was created or changed.
-    Task(crate::daemon::tasks::Task),
+    Task(Task),
     /// A task was removed from the board.
-    TaskDeleted { project: i64, number: i64 },
+    TaskDeleted {
+        project: i64,
+        number: i64,
+    },
     /// A team mailbox message was sent (direct or broadcast).
-    Mail(crate::daemon::team::Mail),
+    Mail(Mail),
     /// The project's lead switched between Active Lead and Delegate mode.
-    LeadModeChanged { project: i64, mode: crate::config::LeadMode },
+    LeadModeChanged {
+        project: i64,
+        mode: crate::config::LeadMode,
+    },
     /// A teammate's read-only thread was created or updated.
-    PeerThread(crate::store::PeerThread),
+    PeerThread(crate::protocol::PeerThread),
     /// A teammate's read-only thread emitted a live activity/transcript line.
-    PeerThreadMessage(crate::store::PeerThreadMessage),
+    PeerThreadMessage(crate::protocol::PeerThreadMessage),
 }
 
 impl Event {
@@ -704,7 +883,7 @@ impl From<crate::agent::AgentEvent> for Event {
             A::PolicyDenied { title, reason } => Event::PolicyDenied { title, reason },
             A::Retrying { attempt, message } => Event::Retrying { attempt, message },
             A::Error(message) => Event::Error { message },
-            A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason },
+            A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason: stop_reason.into_wire_reason() },
             A::Exited { error } => Event::Exited { error },
         }
     }

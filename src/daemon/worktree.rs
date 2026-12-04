@@ -7,9 +7,11 @@
 //! made; Apply copies changed files back unless the user changed them too.
 //! Either way the project folder is never touched before Apply.
 
+pub(super) use crate::protocol::format_bytes;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,26 +33,156 @@ impl Kind {
         }
     }
 
-    pub fn parse(s: Option<&str>) -> Kind {
-        match s {
-            Some("git") => Kind::Git,
-            Some("copy") => Kind::Copy,
-            _ => Kind::Direct,
+    pub fn parse(stored: Option<&str>) -> Result<Self> {
+        match stored {
+            Some("git") => Ok(Self::Git),
+            Some("copy") => Ok(Self::Copy),
+            // Older rows had no explicit kind and were treated as read-only.
+            Some("direct") | None => Ok(Self::Direct),
+            Some(other) => bail!("unknown workspace kind {other:?}; repair the thread's workspace record"),
         }
+    }
+
+    pub fn is_writable(stored: Option<&str>) -> bool {
+        matches!(stored, Some("git" | "copy"))
     }
 }
 
-/// Where a thread works.
+#[derive(Debug, Clone, PartialEq)]
+enum WorkspaceKind {
+    Git { branch: String, base: String },
+    Copy,
+    ReadOnly,
+}
+
+/// A workspace returned by preparation or decoded from a persisted thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Workdir {
-    /// the folder the thread's agent runs in
-    pub path: PathBuf,
-    pub branch: Option<String>,
-    pub kind: Kind,
-    /// git: the commit the branch started from
-    pub base: Option<String>,
-    /// optional human note about how the workspace was set up (e.g. hybrid light copy)
-    pub note: Option<String>,
+    project: i64,
+    path: PathBuf,
+    workspace: WorkspaceKind,
+    note: Option<String>,
+}
+
+/// Capability required by operations that mutate or remove an isolated workspace.
+#[derive(Debug, Clone)]
+pub struct WritableWorkspace(Workdir);
+
+impl WritableWorkspace {
+    pub(super) fn path(&self) -> Result<&Path> {
+        self.0.validate_managed(self.0.path())?;
+        Ok(self.0.path())
+    }
+}
+
+impl Workdir {
+    pub fn from_thread(thread: &crate::store::Thread) -> Result<Option<Self>> {
+        let kind = Kind::parse(thread.kind.as_deref())?;
+        let Some(path) = thread.workdir.as_ref().map(PathBuf::from) else { return Ok(None) };
+        let workspace = match kind {
+            Kind::Git => WorkspaceKind::Git {
+                branch: thread.branch.clone().filter(|s| !s.is_empty()).context("Git workspace has no branch")?,
+                base: thread.base.clone().filter(|s| !s.is_empty()).context("Git workspace has no base commit")?,
+            },
+            Kind::Copy => WorkspaceKind::Copy,
+            Kind::Direct => WorkspaceKind::ReadOnly,
+        };
+        let wd = Self { project: thread.project_id, path, workspace, note: None };
+        if kind != Kind::Direct {
+            wd.validate_managed(&wd.path)?;
+        }
+        Ok(Some(wd))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self.workspace {
+            WorkspaceKind::Git { .. } => Kind::Git,
+            WorkspaceKind::Copy => Kind::Copy,
+            WorkspaceKind::ReadOnly => Kind::Direct,
+        }
+    }
+
+    pub fn branch(&self) -> Option<&str> {
+        match &self.workspace {
+            WorkspaceKind::Git { branch, .. } => Some(branch),
+            WorkspaceKind::Copy | WorkspaceKind::ReadOnly => None,
+        }
+    }
+
+    pub fn base(&self) -> Option<&str> {
+        match &self.workspace {
+            WorkspaceKind::Git { base, .. } => Some(base),
+            WorkspaceKind::Copy | WorkspaceKind::ReadOnly => None,
+        }
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    pub fn writable(self) -> Option<WritableWorkspace> {
+        match self.workspace {
+            WorkspaceKind::Git { .. } | WorkspaceKind::Copy => Some(WritableWorkspace(self)),
+            WorkspaceKind::ReadOnly => None,
+        }
+    }
+
+    fn validate_managed(&self, path: &Path) -> Result<()> {
+        let storage = crate::paths::worktrees_dir();
+        let root = storage.join(self.project.to_string());
+        let relative = path
+            .strip_prefix(&root)
+            .map_err(|_| anyhow!("workspace path {} is outside {}", path.display(), root.display()))?;
+        if relative.as_os_str().is_empty()
+            || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            bail!("invalid isolated workspace path {}", path.display());
+        }
+        if !root.exists() && !path.exists() {
+            return Ok(());
+        }
+        let canonical_root = root.canonicalize()?;
+        if canonical_root != storage.canonicalize()?.join(self.project.to_string()) {
+            bail!("workspace project directory {} redirects outside its managed location", root.display());
+        }
+        for ancestor in path.ancestors().take_while(|ancestor| *ancestor != root) {
+            match ancestor.symlink_metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("workspace path {} crosses a symbolic link", ancestor.display());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn checked_git_branch(&self) -> Result<PathBuf> {
+        let branch = self.branch().context("Git workspace has no branch")?;
+        let root = self.git_root()?;
+        if current_branch(&root).as_deref() != Some(branch) {
+            bail!("switch the isolated workspace back to {branch} before continuing");
+        }
+        Ok(root)
+    }
+
+    fn git_root(&self) -> Result<PathBuf> {
+        let root = PathBuf::from(git(&self.path, &["rev-parse", "--show-toplevel"])?);
+        // Git emits an absolute physical path. Accept the managed root via the same spelling
+        // used for the stored path if XDG's parent itself was reached through a symlink.
+        let storage = crate::paths::worktrees_dir();
+        let physical_storage = storage.canonicalize()?;
+        let relative = root
+            .strip_prefix(physical_storage)
+            .map_err(|_| anyhow!("Git root {} is outside the managed worktrees", root.display()))?;
+        self.validate_managed(&storage.join(relative))?;
+        Ok(root)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +215,9 @@ impl FileDiff {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyOutcome {
-    Applied { files: usize },
+    Applied {
+        files: usize,
+    },
     /// nothing changed: nothing to apply
     Nothing,
     /// git: the branch conflicts with the project's branch in these files
@@ -95,11 +229,15 @@ pub enum ApplyOutcome {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).trim_end().to_string())
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().context("running git")?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    Ok(out.stdout)
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
@@ -117,7 +255,11 @@ pub fn slug(s: &str) -> String {
         }
     }
     let out = out.trim_end_matches('-').chars().take(40).collect::<String>();
-    if out.is_empty() { "thread".to_string() } else { out }
+    if out.is_empty() {
+        "thread".to_string()
+    } else {
+        out
+    }
 }
 
 /// Set up where thread `number` ("title") of project `project_id` works.
@@ -133,20 +275,23 @@ pub fn prepare(
     max_copy_mb: u64,
 ) -> Result<Workdir> {
     if readonly {
-        return Ok(Workdir { path: folder.to_path_buf(), branch: None, kind: Kind::Direct, base: None, note: None });
+        return Ok(Workdir {
+            project: project_id,
+            path: folder.to_path_buf(),
+            workspace: WorkspaceKind::ReadOnly,
+            note: None,
+        });
     }
-    let base_dest = crate::paths::worktrees_dir().join(project_id.to_string()).join(format!("{number}-{}", slug(title)));
+    let base_dest =
+        crate::paths::worktrees_dir().join(project_id.to_string()).join(format!("{number}-{}", slug(title)));
     let dest = if base_dest.exists() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        crate::paths::worktrees_dir()
-            .join(project_id.to_string())
-            .join(format!("{number}-{}-{ts}", slug(title)))
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        crate::paths::worktrees_dir().join(project_id.to_string()).join(format!("{number}-{}-{ts}", slug(title)))
     } else {
         base_dest
     };
+    Workdir { project: project_id, path: dest.clone(), workspace: WorkspaceKind::Copy, note: None }
+        .validate_managed(&dest)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -174,7 +319,12 @@ pub fn prepare(
             git(&top, &["worktree", "add", "-q", "-b", &branch, &d, &head])?;
             // a project folder below the repo root runs at the same place in the worktree
             let rel = rel_to(folder, &top);
-            Ok(Workdir { path: dest.join(rel), branch: Some(branch), kind: Kind::Git, base: Some(head), note: None })
+            Ok(Workdir {
+                project: project_id,
+                path: dest.join(rel),
+                workspace: WorkspaceKind::Git { branch, base: head },
+                note: None,
+            })
         }
         _ => {
             // never copy a folder that holds swarm's own data (e.g. ~): it would copy itself,
@@ -192,11 +342,8 @@ pub fn prepare(
             // (symlinking heavy media/binary/model files >=128KB and any file >=5MB) whenever the
             // folder is > 64 MB or exceeds `max_copy_mb`.
             let (full_bytes, hybrid_copy_bytes, linked_bytes) = measure_copy_plan(&f);
-            let hybrid_threshold = if limit_bytes > 0 {
-                HYBRID_THRESHOLD_BYTES.min(limit_bytes)
-            } else {
-                HYBRID_THRESHOLD_BYTES
-            };
+            let hybrid_threshold =
+                if limit_bytes > 0 { HYBRID_THRESHOLD_BYTES.min(limit_bytes) } else { HYBRID_THRESHOLD_BYTES };
             let link_large = full_bytes > hybrid_threshold;
             let planned_copy_bytes = if link_large { hybrid_copy_bytes } else { full_bytes };
             if limit_bytes > 0 && planned_copy_bytes > limit_bytes {
@@ -218,7 +365,7 @@ pub fn prepare(
                     format_bytes(stats.linked_bytes),
                 )
             });
-            Ok(Workdir { path: dest, branch: None, kind: Kind::Copy, base: None, note })
+            Ok(Workdir { project: project_id, path: dest, workspace: WorkspaceKind::Copy, note })
         }
     }
 }
@@ -239,7 +386,7 @@ impl std::error::Error for TooLargeToCopy {}
 /// a fresh git worktree instead of letting every thread re-install them. Only folders git ignores
 /// and the worktree doesn't have are linked. Returns the linked names.
 pub fn share_heavy_dirs(wd: &Workdir, folder: &Path, dirs: &[String]) -> Vec<String> {
-    if wd.kind != Kind::Git {
+    if wd.kind() != Kind::Git {
         return Vec::new();
     }
     let mut linked = Vec::new();
@@ -310,11 +457,11 @@ fn rel_to(folder: &Path, top: &Path) -> PathBuf {
 
 /// The files the thread changed so far.
 pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
-    match wd.kind {
+    match wd.kind() {
         Kind::Direct => Ok(Vec::new()),
         Kind::Git => {
-            let base = wd.base.as_deref().ok_or_else(|| anyhow!("no base commit"))?;
-            let top = PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+            let base = wd.base().ok_or_else(|| anyhow!("no base commit"))?;
+            let top = wd.git_root()?;
             // staging in the thread's own worktree is harmless and lets untracked files count
             git(&top, &["add", "-A"])?;
             let stat = git(&top, &["diff", "--cached", "--numstat", base])?;
@@ -351,7 +498,12 @@ pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
             let mut out = Vec::new();
             for (p, h) in &now {
                 match before.get(p) {
-                    None => out.push(FileDiff { path: p.clone(), added: lines(&wd.path.join(p)), removed: 0, change: Change::Added }),
+                    None => out.push(FileDiff {
+                        path: p.clone(),
+                        added: lines(&wd.path.join(p)),
+                        removed: 0,
+                        change: Change::Added,
+                    }),
                     Some(b) if b != h => {
                         out.push(FileDiff { path: p.clone(), added: 0, removed: 0, change: Change::Modified })
                     }
@@ -366,57 +518,83 @@ pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
     }
 }
 
+static WORKSPACE_MUTATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Bring the thread's changes into `folder` (the project folder). `title` names the commit.
-pub fn apply(wd: &Workdir, folder: &Path, title: &str) -> Result<ApplyOutcome> {
-    match wd.kind {
+pub fn apply(workspace: &WritableWorkspace, folder: &Path, title: &str) -> Result<ApplyOutcome> {
+    let _mutation = WORKSPACE_MUTATIONS.lock().map_err(|_| anyhow!("workspace mutation lock is unavailable"))?;
+    let wd = &workspace.0;
+    wd.validate_managed(&wd.path)?;
+    match wd.kind() {
         Kind::Direct => Ok(ApplyOutcome::Nothing),
         Kind::Git => apply_git(wd, folder, title),
         Kind::Copy => apply_copy(wd, folder),
     }
 }
 
+fn nul_paths(output: &[u8]) -> impl Iterator<Item = &Path> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| Path::new(std::ffi::OsStr::from_bytes(path)))
+}
+
+fn dirty_paths(top: &Path) -> Result<Vec<PathBuf>> {
+    let status = git_bytes(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let mut records = status.split(|byte| *byte == 0).filter(|record| !record.is_empty());
+    let mut paths = Vec::new();
+    while let Some(record) = records.next() {
+        let path = record.get(3..).context("invalid git status record")?;
+        paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+        if record[..2].iter().any(|status| matches!(status, b'R' | b'C')) {
+            let original = records.next().context("missing original pathname in git status")?;
+            paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(original)));
+        }
+    }
+    Ok(paths)
+}
+
 fn apply_git(wd: &Workdir, folder: &Path, title: &str) -> Result<ApplyOutcome> {
-    let branch = wd.branch.as_deref().ok_or_else(|| anyhow!("no branch"))?;
-    let wt = PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
-    git(&wt, &["add", "-A"])?;
-    if !git_ok(&wt, &["diff", "--cached", "--quiet"]) {
-        git(&wt, &["commit", "-q", "-m", title])?;
-    }
+    let branch = wd.branch().context("Git workspace has no branch")?;
     let top = PathBuf::from(git(folder, &["rev-parse", "--show-toplevel"])?);
-    let here = git(&top, &["rev-parse", "HEAD"])?;
-    let touched: Vec<String> = git(&top, &["diff", "--name-only", &format!("{here}...{branch}")])?
-        .lines()
-        .map(str::to_string)
-        .collect();
-    if touched.is_empty() {
-        return Ok(ApplyOutcome::Nothing);
-    }
-    // unsaved edits in the project folder to files the thread changed: never overwrite them
-    let dirty: Vec<PathBuf> = git(&top, &["status", "--porcelain"])?
-        .lines()
-        .filter_map(|l| l.get(3..))
-        .filter(|p| touched.iter().any(|t| t == p))
-        .map(PathBuf::from)
-        .collect();
-    if !dirty.is_empty() {
-        return Ok(ApplyOutcome::LocalChanges(dirty));
-    }
-    // the user's own merge / rebase / cherry-pick in progress: never touch it
     if let Some(what) = operation_in_progress(&top) {
         return Ok(ApplyOutcome::Busy(format!(
             "the project folder is in the middle of a {what}: finish it, then click Apply again."
         )));
     }
-    let out = Command::new("git").arg("-C").arg(&top).args(["merge", "--no-edit", "-q", branch]).output()?;
+    let wt = wd.checked_git_branch()?;
+    git(&wt, &["add", "-A"])?;
+    match Command::new("git").arg("-C").arg(&wt).args(["diff", "--cached", "--quiet"]).status()?.code() {
+        Some(0) => {}
+        Some(1) => {
+            git(&wt, &["commit", "-q", "-m", title])?;
+        }
+        _ => bail!("could not check staged changes in {}", wt.display()),
+    }
+    let here = git(&top, &["rev-parse", "HEAD"])?;
+    let tip = git(&top, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+    let touched_output = git_bytes(&top, &["diff", "--name-only", "-z", &format!("{here}...{tip}")])?;
+    let touched: Vec<_> = nul_paths(&touched_output).collect();
+    if touched.is_empty() {
+        return Ok(ApplyOutcome::Nothing);
+    }
+    let dirty: Vec<_> = dirty_paths(&top)?
+        .into_iter()
+        .filter(|dirty| touched.iter().any(|changed| dirty.starts_with(changed) || changed.starts_with(dirty)))
+        .collect();
+    if !dirty.is_empty() {
+        return Ok(ApplyOutcome::LocalChanges(dirty));
+    }
+    let out = Command::new("git").arg("-C").arg(&top).args(["merge", "--no-edit", "-q", &tip]).output()?;
     if out.status.success() {
         return Ok(ApplyOutcome::Applied { files: touched.len() });
     }
-    let conflicts: Vec<PathBuf> =
-        git(&top, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().map(PathBuf::from).collect();
-    // abort only the merge we started (it left MERGE_HEAD); anything else is a plain error
-    if operation_in_progress(&top).as_deref() == Some("merge") {
-        let _ = git(&top, &["merge", "--abort"]);
+    let conflicts_output = git_bytes(&top, &["diff", "--name-only", "-z", "--diff-filter=U"]);
+    // Only abort a merge whose recorded merge head matches the commit we attempted.
+    if git(&top, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok_and(|head| head == tip) {
+        git(&top, &["merge", "--abort"]).context("restoring the checkout after the attempted Apply")?;
     }
+    let conflicts: Vec<_> = nul_paths(&conflicts_output?).map(Path::to_path_buf).collect();
     if conflicts.is_empty() {
         bail!("git merge failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -426,10 +604,16 @@ fn apply_git(wd: &Workdir, folder: &Path, title: &str) -> Result<ApplyOutcome> {
 /// "merge", "rebase", "cherry-pick" or "revert" when one is in progress in the repo at `top`.
 fn operation_in_progress(top: &Path) -> Option<String> {
     let dir = git(top, &["rev-parse", "--absolute-git-dir"]).ok().map(PathBuf::from)?;
-    [("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")]
-        .iter()
-        .find(|(f, _)| dir.join(f).exists())
-        .map(|(_, what)| what.to_string())
+    [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ]
+    .iter()
+    .find(|(f, _)| dir.join(f).exists())
+    .map(|(_, what)| what.to_string())
 }
 
 fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
@@ -441,16 +625,24 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
     // a file the user also changed (or created) since the copy was made is theirs: stop
     let mut clashes = Vec::new();
     for c in &changes {
-        let target = folder.join(&c.path);
+        let target = checked_copy_target(folder, &c.path)?;
         let current = hash_file(&target);
+        let desired = match c.change {
+            Change::Deleted => None,
+            Change::Added | Change::Modified => hash_file(&wd.path.join(&c.path)),
+        };
+        // A retry can see files already landed by the previous attempt. Avoid treating
+        // those files as conflicting local edits.
+        let already_applied = !target.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && (current.is_some() || !target.exists())
+            && current == desired;
         let unchanged = match (before.get(&c.path).map(String::as_str), &current) {
-            // A symlinked media/binary file replaced by a new regular file in the worktree: allow apply.
-            (Some(LINK_SENTINEL), _) => true,
+            (Some(LINK_SENTINEL), _) => true, // legacy hybrid manifests stored a marker rather than a hash
             (Some(b), Some(h)) => b == h,
-            (None, None) => true,
+            (None, None) => !target.exists() && target.symlink_metadata().is_err(),
             _ => false,
         };
-        if !unchanged {
+        if !unchanged && !already_applied {
             clashes.push(c.path.clone());
         }
     }
@@ -458,11 +650,14 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
         return Ok(ApplyOutcome::LocalChanges(clashes));
     }
     for c in &changes {
-        let (src, dst) = (wd.path.join(&c.path), folder.join(&c.path));
+        let src = checked_copy_target(&wd.path, &c.path)?;
+        let dst = checked_copy_target(folder, &c.path)?;
         match c.change {
-            Change::Deleted => {
-                let _ = std::fs::remove_file(&dst);
-            }
+            Change::Deleted => match std::fs::remove_file(&dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
             _ => {
                 if src.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
@@ -470,7 +665,18 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
                 if let Some(d) = dst.parent() {
                     std::fs::create_dir_all(d)?;
                 }
-                std::fs::copy(&src, &dst).with_context(|| format!("copying {}", c.path.display()))?;
+                let tmp = dst.with_extension(format!("swarm-tmp-{}", std::process::id()));
+                let mut input = std::fs::File::open(&src)?;
+                let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                if let Err(error) = (|| -> Result<()> {
+                    std::io::copy(&mut input, &mut output)?;
+                    output.set_permissions(input.metadata()?.permissions())?;
+                    std::fs::rename(&tmp, &dst)?;
+                    Ok(())
+                })() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error).with_context(|| format!("copying {}", c.path.display()));
+                }
             }
         }
     }
@@ -479,9 +685,22 @@ fn apply_copy(wd: &Workdir, folder: &Path) -> Result<ApplyOutcome> {
     Ok(ApplyOutcome::Applied { files: changes.len() })
 }
 
+fn checked_copy_target(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        bail!("invalid relative path in workspace: {}", relative.display());
+    }
+    let target = root.join(relative);
+    for parent in target.ancestors().skip(1).take_while(|path| *path != root) {
+        if parent.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!("workspace change {} crosses a symbolic link", relative.display());
+        }
+    }
+    Ok(target)
+}
+
 /// After an Apply: the commit later changes are measured from (git: the branch tip).
 pub fn applied_base(wd: &Workdir, folder: &Path) -> Option<String> {
-    let branch = wd.branch.as_deref().filter(|_| wd.kind == Kind::Git)?;
+    let branch = wd.branch().filter(|_| wd.kind() == Kind::Git)?;
     git(folder, &["rev-parse", branch]).ok()
 }
 
@@ -491,19 +710,8 @@ pub fn current_branch(folder: &Path) -> Option<String> {
 }
 
 /// Never copied, symlinked, listed, or applied: repo internals and pure build-output caches.
-const SKIP: &[&str] = &[
-    ".git",
-    "target",
-    "__pycache__",
-    ".next",
-    ".nuxt",
-    ".turbo",
-    ".cache",
-    ".gradle",
-    "dist",
-    "output",
-    "dl",
-];
+const SKIP: &[&str] =
+    &[".git", "target", "__pycache__", ".next", ".nuxt", ".turbo", ".cache", ".gradle", "dist", "output", "dl"];
 
 /// Heavy runtime dependency directories symlinked (0 bytes) into non-git copies so tools like
 /// `bin/python`, `node`, and `remotion` keep working without duplicating gigabytes.
@@ -520,10 +728,53 @@ const HYBRID_MEDIA_FILE_BYTES: u64 = 128 * 1024;
 const LINK_SENTINEL: &str = "LINK";
 
 const MEDIA_BINARY_EXTS: &[&str] = &[
-    "mp4", "mov", "mkv", "webm", "avi", "m4v", "wav", "mp3", "flac", "ogg", "m4a", "aac",
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "psd", "onnx", "pt", "pth", "ckpt",
-    "safetensors", "gguf", "bin", "weights", "zip", "tar", "gz", "tgz", "7z", "zst", "xz",
-    "bz2", "pdf", "iso", "dmg", "sqlite", "sqlite3", "db", "so", "dylib", "dll", "a", "rlib",
+    "mp4",
+    "mov",
+    "mkv",
+    "webm",
+    "avi",
+    "m4v",
+    "wav",
+    "mp3",
+    "flac",
+    "ogg",
+    "m4a",
+    "aac",
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+    "psd",
+    "onnx",
+    "pt",
+    "pth",
+    "ckpt",
+    "safetensors",
+    "gguf",
+    "bin",
+    "weights",
+    "zip",
+    "tar",
+    "gz",
+    "tgz",
+    "7z",
+    "zst",
+    "xz",
+    "bz2",
+    "pdf",
+    "iso",
+    "dmg",
+    "sqlite",
+    "sqlite3",
+    "db",
+    "so",
+    "dylib",
+    "dll",
+    "a",
+    "rlib",
 ];
 
 fn should_symlink_file(path: &Path, len: u64) -> bool {
@@ -574,22 +825,6 @@ fn measure_copy_plan(root: &Path) -> (u64, u64, u64) {
 }
 
 /// Human-friendly byte formatter (e.g. "1.4 GB", "24.2 MB", "512 KB").
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 /// Total size in bytes of regular files under `root` (does not follow symlinks).
 pub fn dir_size(root: &Path) -> u64 {
     dir_size_excluding(root, &[])
@@ -638,14 +873,14 @@ pub fn unified_diff(wd: &Workdir, project_folder: &Path, max_chars: usize) -> Re
         let head: String = s.chars().take(max_chars).collect();
         format!("{head}\n\n[... diff truncated ({} more chars omitted) ...]", total - max_chars)
     };
-    match wd.kind {
+    match wd.kind() {
         Kind::Direct => Ok("(read-only thread: no file changes)".to_string()),
         Kind::Git => {
             if !wd.path.exists() {
                 return Ok("(worktree was cleaned up after apply)".to_string());
             }
-            let base = wd.base.as_deref().ok_or_else(|| anyhow!("no base commit"))?;
-            let top = PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+            let base = wd.base().ok_or_else(|| anyhow!("no base commit"))?;
+            let top = wd.git_root()?;
             git(&top, &["add", "-A"])?;
             let stat = git(&top, &["diff", "--cached", "--stat", base])?;
             let body = git(&top, &["diff", "--cached", "--no-color", "-U3", base])?;
@@ -697,26 +932,23 @@ pub fn unified_diff(wd: &Workdir, project_folder: &Path, max_chars: usize) -> Re
 
 /// Remove a thread's worktree directory (and optionally its git branch). Returns bytes freed.
 /// Safe when the directory or branch was already removed.
-pub fn remove(wd: &Workdir, project_folder: &Path, force_branch: bool) -> Result<u64> {
-    match wd.kind {
+pub fn remove(workspace: &WritableWorkspace, project_folder: &Path, force_branch: bool) -> Result<u64> {
+    let _mutation = WORKSPACE_MUTATIONS.lock().map_err(|_| anyhow!("workspace mutation lock is unavailable"))?;
+    let wd = &workspace.0;
+    wd.validate_managed(&wd.path)?;
+    match wd.kind() {
         Kind::Direct => Ok(0),
         Kind::Git => {
-            let wt_root = if wd.path.exists() {
-                git(&wd.path, &["rev-parse", "--show-toplevel"])
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| wd.path.clone())
-            } else {
-                wd.path.clone()
-            };
+            let wt_root = if wd.path.exists() { wd.git_root()? } else { wd.path.clone() };
             let bytes = dir_size(&wt_root);
             if wt_root.exists() {
                 let d = wt_root.to_string_lossy().to_string();
                 if git(project_folder, &["worktree", "remove", "--force", &d]).is_err() {
-                    let _ = std::fs::remove_dir_all(&wt_root);
+                    std::fs::remove_dir_all(&wt_root)?;
                 }
             }
             let _ = git(project_folder, &["worktree", "prune"]);
-            if let Some(branch) = &wd.branch {
+            if let Some(branch) = wd.branch() {
                 let flag = if force_branch { "-D" } else { "-d" };
                 let _ = git(project_folder, &["branch", flag, branch]);
             }
@@ -738,10 +970,10 @@ pub fn remove(wd: &Workdir, project_folder: &Path, force_branch: bool) -> Result
 /// `.venv/`) from a git worktree WITHOUT losing any source edits or commits so `Apply` still works.
 /// Returns bytes freed.
 pub fn strip_artifacts(wd: &Workdir, title: &str) -> Result<u64> {
-    if wd.kind != Kind::Git || !wd.path.exists() {
+    if wd.kind() != Kind::Git || !wd.path.exists() {
         return Ok(0);
     }
-    let top = PathBuf::from(git(&wd.path, &["rev-parse", "--show-toplevel"])?);
+    let top = wd.git_root()?;
     let before = dir_size(&top);
     // Snapshot any uncommitted tracked or non-ignored files onto the thread's branch first so
     // `git clean -fdX` can never touch real source edits.
@@ -756,7 +988,7 @@ pub fn strip_artifacts(wd: &Workdir, title: &str) -> Result<u64> {
 
 /// Estimate bytes that `strip_artifacts` would reclaim (used by `--dry-run`).
 pub fn estimate_artifacts_bytes(wd: &Workdir) -> u64 {
-    if wd.kind != Kind::Git || !wd.path.exists() {
+    if wd.kind() != Kind::Git || !wd.path.exists() {
         return 0;
     }
     let Ok(top) = git(&wd.path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
@@ -865,11 +1097,7 @@ fn write_manifest(copy: &Path, m: &BTreeMap<PathBuf, String>) -> Result<()> {
 
 fn read_manifest(copy: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let text = std::fs::read_to_string(manifest_path(copy)).context("reading the copy's manifest")?;
-    Ok(text
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(h, p)| (PathBuf::from(p), h.to_string()))
-        .collect())
+    Ok(text.lines().filter_map(|l| l.split_once('\t')).map(|(h, p)| (PathBuf::from(p), h.to_string())).collect())
 }
 
 fn hash_file(p: &Path) -> Option<String> {
@@ -894,6 +1122,56 @@ fn lines(p: &Path) -> u32 {
     std::fs::read_to_string(p).map(|s| s.lines().count() as u32).unwrap_or(0)
 }
 
+/// Remove only Swarm-owned project directories after all worktrees have been removed.
+pub(super) fn remove_project_data(project: i64) -> Result<()> {
+    let _mutation = WORKSPACE_MUTATIONS.lock().map_err(|_| anyhow!("workspace mutation lock is unavailable"))?;
+    let id = project.to_string();
+    for dir in [
+        crate::paths::worktrees_dir().join(&id),
+        crate::paths::project_dir(&id),
+        crate::paths::data_dir().join("shared").join(&id),
+    ] {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("removing {}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Only advance a clean checkout with no user Git operation in progress.
+pub(super) fn fast_forward_if_clean(folder: &Path) -> Result<()> {
+    let _mutation = WORKSPACE_MUTATIONS.lock().map_err(|_| anyhow!("workspace mutation lock is unavailable"))?;
+    let Some(branch) = current_branch(folder) else { return Ok(()) };
+    let top = PathBuf::from(git(folder, &["rev-parse", "--show-toplevel"])?);
+    if operation_in_progress(&top).is_none() && dirty_paths(&top)?.is_empty() {
+        git(&top, &["pull", "-q", "--ff-only", "origin", &branch])?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_orphan(path: &Path) -> Result<()> {
+    let _mutation = WORKSPACE_MUTATIONS.lock().map_err(|_| anyhow!("workspace mutation lock is unavailable"))?;
+    let project_directory = path.parent().context("missing orphan project directory")?;
+    let project =
+        project_directory.file_name().and_then(|name| name.to_str()).context("missing orphan project id")?.parse()?;
+    let workspace = Workdir { project, path: path.to_path_buf(), workspace: WorkspaceKind::Copy, note: None };
+    // Treat a symlink entry itself as an orphan, but validate its parent before unlinking it.
+    if path.symlink_metadata()?.file_type().is_symlink() {
+        workspace.validate_managed(&project_directory.join(".orphan-validation"))?;
+        std::fs::remove_file(path)?;
+    } else {
+        workspace.validate_managed(path)?;
+        if path.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,10 +1180,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!(
             "swarm-wt-test-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -930,7 +1205,7 @@ mod tests {
         git(&repo, &["commit", "-qm", "init"]).unwrap();
 
         let wd = prepare(99901, "demo", &repo, 1, "Feature", false, 500).unwrap();
-        assert_eq!(wd.kind, Kind::Git);
+        assert_eq!(wd.kind(), Kind::Git);
 
         // Source edits (tracked + new untracked) + heavy gitignored build artifact
         std::fs::write(wd.path.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
@@ -948,17 +1223,53 @@ mod tests {
         assert!(udiff.contains("lib.rs") && udiff.contains("42"), "diff missing tracked edit:\n{udiff}");
         assert!(udiff.contains("extra.rs"), "diff missing untracked source:\n{udiff}");
 
-        let outcome = apply(&wd, &repo, "Feature").unwrap();
+        let outcome = apply(&wd.clone().writable().unwrap(), &repo, "Feature").unwrap();
         assert_eq!(outcome, ApplyOutcome::Applied { files: 2 });
         assert!(std::fs::read_to_string(repo.join("lib.rs")).unwrap().contains("42"));
         assert!(repo.join("extra.rs").exists());
 
         // Cleanup removes worktree dir + merged branch
-        let branch = wd.branch.clone().unwrap();
-        let _ = remove(&wd, &repo, false).unwrap();
+        let branch = wd.branch().unwrap().to_owned();
+        let _ = remove(&wd.clone().writable().unwrap(), &repo, false).unwrap();
         assert!(!wd.path.exists());
         assert!(!git_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]));
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn apply_preserves_unsaved_edits_to_quoted_git_paths() -> Result<()> {
+        let repo = mk_temp_dir("quoted");
+        git(&repo, &["init", "-q", "-b", "main"])?;
+        git(&repo, &["config", "user.email", "t@example.com"])?;
+        git(&repo, &["config", "user.name", "Tester"])?;
+        let name = "with \"quotes\" and a newline\n.txt";
+        std::fs::write(repo.join(name), "original")?;
+        git(&repo, &["add", "-A"])?;
+        git(&repo, &["commit", "-qm", "init"])?;
+        let wd = prepare(99904, "quoted", &repo, 1, "Edit", false, 500)?;
+        std::fs::write(wd.path().join(name), "agent edit")?;
+        std::fs::write(repo.join(name), "unsaved user edit")?;
+        let writable = wd.writable().context("missing writable workspace")?;
+        assert_eq!(apply(&writable, &repo, "Edit")?, ApplyOutcome::LocalChanges(vec![PathBuf::from(name)]));
+        assert_eq!(std::fs::read_to_string(repo.join(name))?, "unsaved user edit");
+        remove(&writable, &repo, true)?;
+        std::fs::remove_dir_all(&repo)?;
+        Ok(())
+    }
+
+    #[test]
+    fn copy_target_rejects_symlinked_directories() -> Result<()> {
+        let root = mk_temp_dir("copy-target");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        std::fs::create_dir(&project)?;
+        std::fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, project.join("redirect"))?;
+        assert!(checked_copy_target(&project, Path::new("redirect/file")).is_err());
+        assert!(checked_copy_target(&project, Path::new("../outside/file")).is_err());
+        assert!(checked_copy_target(&project, Path::new("safe/file")).is_ok());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
@@ -973,7 +1284,7 @@ mod tests {
         std::fs::write(dir.join("videos/clip.mp4"), vec![b'v'; 2 * 1024 * 1024]).unwrap();
 
         let wd = prepare(99902, "notes", &dir, 1, "Edit", false, 1).unwrap();
-        assert_eq!(wd.kind, Kind::Copy);
+        assert_eq!(wd.kind(), Kind::Copy);
         assert!(wd.note.as_deref().is_some_and(|n| n.contains("Light workspace copy")));
         assert!(wd.path.join("notes.txt").is_file());
         // node_modules and videos/clip.mp4 are symlinks pointing to source (0 bytes duplicated!)
@@ -987,14 +1298,14 @@ mod tests {
         std::fs::remove_file(wd.path.join("videos/clip.mp4")).unwrap();
         std::fs::write(wd.path.join("videos/clip.mp4"), b"replaced-video").unwrap();
 
-        let outcome = apply(&wd, &dir, "Edit").unwrap();
+        let outcome = apply(&wd.clone().writable().unwrap(), &dir, "Edit").unwrap();
         assert_eq!(outcome, ApplyOutcome::Applied { files: 3 });
         assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "hello updated\n");
         assert_eq!(std::fs::read(dir.join("videos/new.wav")).unwrap(), b"new-audio");
         assert_eq!(std::fs::read(dir.join("videos/clip.mp4")).unwrap(), b"replaced-video");
 
         // Removing the worktree NEVER touches original symlink targets!
-        let _ = remove(&wd, &dir, true).unwrap();
+        let _ = remove(&wd.clone().writable().unwrap(), &dir, true).unwrap();
         assert!(!wd.path.exists());
         assert!(!manifest_path(&wd.path).exists());
         assert!(dir.join("node_modules/pkg/big.js").exists(), "symlink target must remain intact!");
@@ -1027,15 +1338,14 @@ mod tests {
         ] {
             git(&repo, &args).unwrap();
         }
-        let wt = tmp.join("wt");
-        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
-        git(&repo, &["worktree", "add", "-q", "-b", "t1", &wt.to_string_lossy(), &head]).unwrap();
-        let wd = Workdir { path: wt.clone(), branch: Some("t1".into()), kind: Kind::Git, base: Some(head), note: None };
+        let wd = prepare(99903, "share", &repo, 1, "Share", false, 500).unwrap();
+        let wt = wd.path().to_path_buf();
         let linked = share_heavy_dirs(&wd, &repo, &["node_modules".into(), "missing".into(), "a.txt".into()]);
         assert_eq!(linked, vec!["node_modules".to_string()]);
         assert!(wt.join("node_modules/left-pad/index.js").exists());
         assert!(diff(&wd).unwrap().is_empty(), "the shared link must not show up as a change");
         assert!(git(&wt, &["status", "--porcelain"]).unwrap().is_empty());
+        remove(&wd.writable().unwrap(), &repo, false).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

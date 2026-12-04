@@ -104,7 +104,11 @@ impl ModelMenu {
                     Some(Some(choices[self.selected - 1].clone()))
                 } else {
                     let t = self.custom.text().trim().to_string();
-                    if t.is_empty() { None } else { Some(Some(t)) }
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(Some(t))
+                    }
                 };
                 if let Some(p) = picked {
                     self.open = false;
@@ -150,12 +154,7 @@ impl ModelMenu {
         };
         let max_choice = choices.iter().map(|c| width(c)).max().unwrap_or(0);
         let footer_w = footer.map(width).unwrap_or(0);
-        let inner_w = width(&def_label)
-            .max(max_choice)
-            .max(width(title) + 12)
-            .max(footer_w)
-            .max(26)
-            + 6;
+        let inner_w = width(&def_label).max(max_choice).max(width(title) + 12).max(footer_w).max(26) + 6;
         let w = (inner_w + 2).min(area.width.saturating_sub(2));
         // rows: default + choices + custom input + optional footer + 2 borders
         let extra_footer = u16::from(footer.is_some());
@@ -212,13 +211,9 @@ impl ModelMenu {
             .border_style(theme::fg(theme::BORDER))
             .title(ratatui::text::Span::styled(title_str, theme::bold(theme::FG)));
         if below_n > 0 {
-            block = block.title_bottom(
-                ratatui::text::Span::styled(format!(" ↓ {below_n} more "), theme::faint()),
-            );
+            block = block.title_bottom(ratatui::text::Span::styled(format!(" ↓ {below_n} more "), theme::faint()));
         } else if above_n > 0 {
-            block = block.title_bottom(
-                ratatui::text::Span::styled(format!(" ↑ {above_n} above "), theme::faint()),
-            );
+            block = block.title_bottom(ratatui::text::Span::styled(format!(" ↑ {above_n} above "), theme::faint()));
         }
         block.render(r, buf);
 
@@ -305,11 +300,7 @@ impl EffortMenu {
         self.open = true;
         self.selected = match current {
             None => 0,
-            Some(cur) => choices
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(cur))
-                .map(|i| i + 1)
-                .unwrap_or(0),
+            Some(cur) => choices.iter().position(|c| c.eq_ignore_ascii_case(cur)).map(|i| i + 1).unwrap_or(0),
         };
     }
 
@@ -334,11 +325,7 @@ impl EffortMenu {
                 EffortMenuAction::None
             }
             KeyCode::Enter => {
-                let picked = if self.selected == 0 {
-                    None
-                } else {
-                    choices.get(self.selected - 1).cloned()
-                };
+                let picked = if self.selected == 0 { None } else { choices.get(self.selected - 1).cloned() };
                 self.close();
                 EffortMenuAction::Picked(picked)
             }
@@ -361,13 +348,7 @@ impl EffortMenu {
             Some(d) => format!("default ({d})"),
             None => "default (provider)".to_string(),
         };
-        let max_item = choices
-            .iter()
-            .map(|c| width(c))
-            .max()
-            .unwrap_or(8)
-            .max(width(&def_label))
-            .max(width(title) + 2);
+        let max_item = choices.iter().map(|c| width(c)).max().unwrap_or(8).max(width(&def_label)).max(width(title) + 2);
         let w = (max_item + 6).clamp(22, 34).min(area.width.saturating_sub(2));
         let wanted_h = choices.len() as u16 + 3;
         let below = area.bottom().saturating_sub(anchor_y + 1);

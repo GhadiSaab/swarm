@@ -14,10 +14,8 @@ pub(crate) use common::{
     build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_transient_disconnect,
     line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, PermReply,
 };
-pub use permissions::{decide, OwnerCheck, PermRequest, Permissions, POLICY_PREFIX};
-#[cfg(test)]
-pub use permissions::SWARM_TOOLS;
 pub(crate) use permissions::is_swarm_tool_name;
+pub use permissions::{decide, OwnerCheck, PermRequest, Permissions, POLICY_PREFIX};
 
 use crate::config::{AcpSettings, HarnessDef, Protocol};
 use anyhow::Result;
@@ -31,26 +29,83 @@ pub type SessionId = String;
 pub enum AgentEvent {
     Text(String),
     Thought(String),
-    ToolCall { title: String, status: String },
-    FileEdit { path: PathBuf, added: u32, removed: u32 },
+    ToolCall {
+        title: String,
+        status: String,
+    },
+    FileEdit {
+        path: PathBuf,
+        added: u32,
+        removed: u32,
+    },
     /// Emitted for every permission request. With `Allow` it is already answered.
-    Permission { id: String, title: String },
+    Permission {
+        id: String,
+        title: String,
+    },
     /// Token usage / cost reported by the harness (turn delta or session cumulative).
-    Usage { total_tokens: u64, cached_tokens: u64, output_tokens: u64, cost_usd: f64, cumulative: bool },
+    Usage {
+        total_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+        cumulative: bool,
+    },
     /// Size of the agent's live context (input tokens of the latest model request) and, when
     /// known, the model's context window. Unlike `Usage` this is a snapshot, not a running sum.
-    Context { used: u64, window: Option<u64> },
+    Context {
+        used: u64,
+        window: Option<u64>,
+    },
     /// Live resolved model ID reported by the harness (e.g. `claude-sonnet-5-5`).
     ModelResolved(String),
     /// swarm's permission policy refused a tool call. `reason` was (or will be) fed back to the
     /// agent; the daemon uses it to keep the turn going instead of treating it as a user cancel.
-    PolicyDenied { title: String, reason: String },
+    PolicyDenied {
+        title: String,
+        reason: String,
+    },
     /// The harness is retrying a transient provider/API error by itself (e.g. 529 overloaded).
-    Retrying { attempt: u32, message: String },
+    Retrying {
+        attempt: u32,
+        message: String,
+    },
     /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.
     Error(String),
-    TurnEnded { stop_reason: String },
-    Exited { error: Option<String> },
+    TurnEnded {
+        stop_reason: TransportStop,
+    },
+    Exited {
+        error: Option<String>,
+    },
+}
+
+/// A provider's stop signal. Whether a cancellation came from the user or a policy denial
+/// is determined by the daemon, which knows about user interrupts and the turn's refusal events.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TransportStop {
+    Completed(String),
+    Cancelled(String),
+    TimedOut,
+    Failed,
+}
+
+impl TransportStop {
+    pub fn from_provider(reason: String) -> Self {
+        match reason.to_ascii_lowercase().as_str() {
+            "cancelled" | "canceled" | "interrupted" | "aborted" => Self::Cancelled(reason),
+            "error" | "failed" => Self::Failed,
+            "timeout" | "timed_out" => Self::TimedOut,
+            _ => Self::Completed(reason),
+        }
+    }
+
+    pub fn into_wire_reason(self) -> String {
+        match self {
+            Self::Completed(reason) | Self::Cancelled(reason) => reason,
+            Self::TimedOut | Self::Failed => "error".into(),
+        }
+    }
 }
 
 /// One stdio MCP server offered to the agent (coordinators get `swarm mcp-shim`).
@@ -138,7 +193,12 @@ impl AgentHandle {
         Self::spawn_with(def, cwd, mcp, AgentOptions::default()).await
     }
 
-    pub async fn spawn_with(def: &HarnessDef, cwd: &Path, mcp: Vec<McpServerSpec>, opts: AgentOptions) -> Result<AgentHandle> {
+    pub async fn spawn_with(
+        def: &HarnessDef,
+        cwd: &Path,
+        mcp: Vec<McpServerSpec>,
+        opts: AgentOptions,
+    ) -> Result<AgentHandle> {
         let driver = match def.effective_protocol() {
             Protocol::Acp => Driver::Acp(acp::AcpDriver::spawn_with(def, cwd, mcp, opts).await?),
             Protocol::Codex => Driver::Codex(codex::CodexDriver::spawn_with(def, cwd, mcp, opts).await?),
@@ -159,7 +219,8 @@ impl AgentHandle {
         match def.effective_protocol() {
             Protocol::Claude => {
                 if let Some(sid) = resume {
-                    match claude::ClaudeDriver::spawn_with(def, cwd, mcp.clone(), opts.clone(), Some(sid.clone())).await {
+                    match claude::ClaudeDriver::spawn_with(def, cwd, mcp.clone(), opts.clone(), Some(sid.clone())).await
+                    {
                         Ok(d) => return Ok((AgentHandle { driver: Driver::Claude(d) }, false)),
                         Err(e) => eprintln!("swarm: {}: resuming claude session {sid} failed: {e:#}", def.id),
                     }
@@ -184,26 +245,58 @@ impl AgentHandle {
         }
     }
 
-    pub fn events(&self) -> broadcast::Receiver<AgentEvent> { dispatch!(self, events()) }
-    pub fn supports_load(&self) -> bool { dispatch!(self, supports_load()) }
-    pub fn session_id(&self) -> Option<SessionId> { dispatch!(self, session_id()) }
-    pub fn harness(&self) -> &HarnessDef { dispatch!(self, harness()) }
-    pub fn discovered_models(&self) -> Vec<String> { dispatch!(self, discovered_models()) }
-    pub fn active_model(&self) -> Option<String> { dispatch!(self, active_model()) }
-    pub fn pid(&self) -> i32 { dispatch!(self, pid()) }
-    pub fn has_exited(&self) -> bool { dispatch!(self, has_exited()) }
-    pub fn supports_steer(&self) -> bool { dispatch!(self, supports_steer()) }
+    pub fn events(&self) -> broadcast::Receiver<AgentEvent> {
+        dispatch!(self, events())
+    }
+    pub fn supports_load(&self) -> bool {
+        dispatch!(self, supports_load())
+    }
+    pub fn session_id(&self) -> Option<SessionId> {
+        dispatch!(self, session_id())
+    }
+    pub fn harness(&self) -> &HarnessDef {
+        dispatch!(self, harness())
+    }
+    pub fn discovered_models(&self) -> Vec<String> {
+        dispatch!(self, discovered_models())
+    }
+    pub fn active_model(&self) -> Option<String> {
+        dispatch!(self, active_model())
+    }
+    pub fn pid(&self) -> i32 {
+        dispatch!(self, pid())
+    }
+    pub fn has_exited(&self) -> bool {
+        dispatch!(self, has_exited())
+    }
+    pub fn supports_steer(&self) -> bool {
+        dispatch!(self, supports_steer())
+    }
     /// Refusals reach this harness without their reason (codex says "rejected"), so the daemon
     /// steers the reason in mid-turn. Claude gets it in the deny message; ACP has no channel.
-    pub fn denial_needs_steer(&self) -> bool { matches!(self.driver, Driver::Codex(_)) }
-    pub fn cancel(&self) { dispatch!(self, cancel()) }
+    pub fn denial_needs_steer(&self) -> bool {
+        matches!(self.driver, Driver::Codex(_))
+    }
+    pub fn cancel(&self) {
+        dispatch!(self, cancel())
+    }
     pub fn respond_permission(&self, id: &str, allow: bool) -> Result<()> {
         dispatch!(self, respond_permission(id, allow))
     }
 
-    pub async fn new_session(&self) -> Result<SessionId> { dispatch_async!(self, new_session()) }
-    pub async fn load_session(&self, id: SessionId) -> Result<()> { dispatch_async!(self, load_session(id)) }
-    pub async fn prompt(&self, text: String) -> Result<()> { dispatch_async!(self, prompt(text)) }
-    pub async fn steer(&self, text: &str) -> Result<()> { dispatch_async!(self, steer(text)) }
-    pub async fn shutdown(&self) { dispatch_async!(self, shutdown()) }
+    pub async fn new_session(&self) -> Result<SessionId> {
+        dispatch_async!(self, new_session())
+    }
+    pub async fn load_session(&self, id: SessionId) -> Result<()> {
+        dispatch_async!(self, load_session(id))
+    }
+    pub async fn prompt(&self, text: String) -> Result<()> {
+        dispatch_async!(self, prompt(text))
+    }
+    pub async fn steer(&self, text: &str) -> Result<()> {
+        dispatch_async!(self, steer(text))
+    }
+    pub async fn shutdown(&self) {
+        dispatch_async!(self, shutdown())
+    }
 }

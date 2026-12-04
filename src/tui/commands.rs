@@ -1,7 +1,5 @@
 //! Command palette (`Ctrl+K`), inline `/` slash commands, and screen event/action routing.
-use super::{
-    board, clipboard, home, mods_modal, palette, project, thread, widgets, App, Msg, ProjectUpdate, Screen,
-};
+use super::{board, clipboard, home, mods_modal, palette, project, thread, widgets, App, Msg, ProjectUpdate, Screen};
 use crate::ipc::{self, Request, Response};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::time::Duration;
@@ -19,7 +17,11 @@ impl App {
             Screen::Project(_) => {
                 if let Some(p) = &self.project {
                     items.push(PaletteItem {
-                        label: if p.share.active { "Share settings / invite…".into() } else { "Share project…".into() },
+                        label: if p.share.active {
+                            "Share settings / invite…".into()
+                        } else {
+                            "Share project…".into()
+                        },
                         detail: "E2EE live sync (Direct laptop or Relay)".into(),
                         category: "Share",
                         action: A::ShareProject,
@@ -411,20 +413,14 @@ impl App {
                 let pid = ctx.as_ref().map(|(id, _)| *id);
                 self.mods.open_for(ctx);
                 self.mods.busy = Some("Activating Token Saver (lean)…".into());
-                self.mods_act(mods_modal::ModsAction::EnableTokenSaver {
-                    project: pid,
-                    include_code_mcps: false,
-                });
+                self.mods_act(mods_modal::ModsAction::EnableTokenSaver { project: pid, include_code_mcps: false });
             }
             A::EnableTokenSaverCodeMcps => {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
                 let pid = ctx.as_ref().map(|(id, _)| *id);
                 self.mods.open_for(ctx);
                 self.mods.busy = Some("Activating Token Saver + Code MCPs…".into());
-                self.mods_act(mods_modal::ModsAction::EnableTokenSaver {
-                    project: pid,
-                    include_code_mcps: true,
-                });
+                self.mods_act(mods_modal::ModsAction::EnableTokenSaver { project: pid, include_code_mcps: true });
             }
             A::DisableTokenSaver => {
                 let ctx = self.project.as_ref().map(|p| (p.id, p.name().to_string()));
@@ -463,7 +459,7 @@ impl App {
                         Duration::from_secs(120),
                     ) {
                         Ok(Response::GcReport(r)) => {
-                            let fmt = crate::daemon::worktree::format_bytes;
+                            let fmt = crate::protocol::format_bytes;
                             if r.freed_bytes > 0 {
                                 format!("Freed {} ({} left)", fmt(r.freed_bytes), fmt(r.total_after_bytes))
                             } else {
@@ -562,16 +558,19 @@ impl App {
         let confirmed = self.pending_delete.is_some_and(|(id, at)| id == t && at.elapsed() < Duration::from_secs(3));
         if !confirmed {
             self.pending_delete = Some((t, std::time::Instant::now()));
-            let unapplied = crate::daemon::threads::has_unapplied_changes(&row);
+            let unapplied = row.has_unapplied_changes();
             self.show_toast(if unapplied {
-                format!("#{} has UNAPPLIED changes — run /remove again within 3s to discard them and delete it", row.number)
+                format!(
+                    "#{} has UNAPPLIED changes — run /remove again within 3s to discard them and delete it",
+                    row.number
+                )
             } else {
                 format!("Run /remove again within 3s to delete #{} (worktree, branch, transcript)", row.number)
             });
             return;
         }
         self.pending_delete = None;
-        let force = crate::daemon::threads::has_unapplied_changes(&row);
+        let force = row.has_unapplied_changes();
         self.call_toast(Request::DeleteThread { id: t, force });
         if matches!(self.screen(), Screen::Thread(x) if x == t) {
             self.back();
@@ -842,7 +841,16 @@ impl App {
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
             project::Action::NewThread { harness, task, model, effort } => self.project_call(
                 id,
-                Request::StartThread { project: id, harness, task, title: None, model, effort, role: None, plan: false },
+                Request::StartThread {
+                    project: id,
+                    harness,
+                    task,
+                    title: None,
+                    model,
+                    effort,
+                    role: None,
+                    plan: false,
+                },
                 ProjectUpdate::None,
             ),
             project::Action::ToggleLeadMode => self.call_toast(Request::SetLeadMode { project: id, mode: None }),
@@ -861,17 +869,27 @@ impl App {
                 self.show_toast("Cleaning up this project's worktrees…".into());
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let req = Request::WorktreeGc { dry_run: false, prune_applied: true, strip_artifacts: true, project: Some(id) };
+                    let req = Request::WorktreeGc {
+                        dry_run: false,
+                        prune_applied: true,
+                        strip_artifacts: true,
+                        project: Some(id),
+                    };
                     let msg = match ipc::call_with_timeout(&req, Duration::from_secs(120)) {
                         Ok(Response::GcReport(r)) => {
-                            let fmt = crate::daemon::worktree::format_bytes;
-                            format!("Freed {} ({} left; unapplied work kept)", fmt(r.freed_bytes), fmt(r.total_after_bytes))
+                            let fmt = crate::protocol::format_bytes;
+                            format!(
+                                "Freed {} ({} left; unapplied work kept)",
+                                fmt(r.freed_bytes),
+                                fmt(r.total_after_bytes)
+                            )
                         }
                         Ok(_) => "Worktree cleanup done".into(),
                         Err(e) => format!("Cleanup failed: {e:#}"),
                     };
                     let _ = tx.send(Msg::Toast(msg));
-                    if let Ok(Response::DiskUsage { bytes, worktrees }) = ipc::call(&Request::DiskUsage { project: id }) {
+                    if let Ok(Response::DiskUsage { bytes, worktrees }) = ipc::call(&Request::DiskUsage { project: id })
+                    {
                         let _ = tx.send(Msg::Usage(id, bytes, worktrees));
                     }
                 });
@@ -884,8 +902,8 @@ impl App {
     pub(super) fn cycle_agents(&mut self, dir: i32) {
         let Some(p) = self.project.as_ref() else { return };
         let mut ring: Vec<Option<i64>> = vec![None];
-        let mut active: Vec<&crate::store::Thread> =
-            p.threads().iter().filter(|t| t.status != crate::store::ThreadStatus::Done).collect();
+        let mut active: Vec<&crate::protocol::Thread> =
+            p.threads().iter().filter(|t| t.status != crate::protocol::ThreadStatus::Done).collect();
         active.sort_by_key(|t| t.number);
         ring.extend(active.iter().map(|t| Some(t.id)));
         let cur = match self.screen() {
@@ -935,10 +953,12 @@ impl App {
             board::BoardAction::SetStatus { number, status } => self.call_toast_err(Request::UpdateTask {
                 project: pid,
                 number,
-                patch: crate::daemon::tasks::TaskPatch { status: Some(status), ..Default::default() },
+                patch: crate::protocol::TaskPatch { status: Some(status), ..Default::default() },
             }),
             board::BoardAction::Delete(number) => self.call_toast_err(Request::DeleteTask { project: pid, number }),
-            board::BoardAction::SendMail { to, text } => self.call_toast_err(Request::SendMail { project: pid, to, text }),
+            board::BoardAction::SendMail { to, text } => {
+                self.call_toast_err(Request::SendMail { project: pid, to, text })
+            }
         }
     }
 
@@ -973,14 +993,18 @@ impl App {
             thread::Action::Answer(allow) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::AnswerPermission { thread: id, allow }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let r = ipc::call(&Request::AnswerPermission { thread: id, allow })
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
             thread::Action::Send(text) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::SendToThread { thread: id, text }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let r = ipc::call(&Request::SendToThread { thread: id, text })
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
@@ -991,21 +1015,35 @@ impl App {
             }
             thread::Action::Stop => self.call_toast_err(Request::StopThread { id }),
             thread::Action::TogglePlan => self.call_toast(Request::SetThreadPlanMode { thread: id, on: None }),
-            thread::Action::SetModel(model) if self.thread.as_ref().and_then(|t| t.thread_row()).is_some_and(|t| t.status == crate::store::ThreadStatus::Working) => {
+            thread::Action::SetModel(model)
+                if self
+                    .thread
+                    .as_ref()
+                    .and_then(|t| t.thread_row())
+                    .is_some_and(|t| t.status == crate::protocol::ThreadStatus::Working) =>
+            {
                 // a running thread switches in place and continues on the new model
-                self.call_toast(Request::SwitchThread { thread: id, harness: None, model: Some(model.unwrap_or_else(|| "default".into())) });
+                self.call_toast(Request::SwitchThread {
+                    thread: id,
+                    harness: None,
+                    model: Some(model.unwrap_or_else(|| "default".into())),
+                });
             }
             thread::Action::SetModel(model) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::SetThreadModel { thread: id, model }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let r = ipc::call(&Request::SetThreadModel { thread: id, model })
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
             thread::Action::SetEffort(effort) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::SetThreadEffort { thread: id, effort }).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    let r = ipc::call(&Request::SetThreadEffort { thread: id, effort })
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::ThreadDone(id, r));
                 });
             }
@@ -1100,6 +1138,4 @@ impl App {
             _ => {}
         }
     }
-
-
 }

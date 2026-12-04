@@ -15,21 +15,11 @@ use std::process::{Child, Command, Stdio};
 
 /// Standard PATH prepended on remote hosts in non-login `sh -c` calls (avoids MOTD noise
 /// from login shells while still finding `~/.local/bin/claude`, `~/.cargo/bin/swarm`, etc.).
-pub const REMOTE_PATH_EXPORT: &str =
-    r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$HOME/.nix-profile/bin:/usr/local/bin:$PATH""#;
+pub const REMOTE_PATH_EXPORT: &str = r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$HOME/.nix-profile/bin:/usr/local/bin:$PATH""#;
 
 /// Directories always excluded from workspace sync to keep push/pull sub-second.
-const SYNC_EXCLUDES: &[&str] = &[
-    ".git",
-    ".git/",
-    "target/",
-    "node_modules/",
-    ".venv/",
-    "__pycache__/",
-    ".next/",
-    ".nuxt/",
-    ".swarm-manifest",
-];
+const SYNC_EXCLUDES: &[&str] =
+    &[".git", ".git/", "target/", "node_modules/", ".venv/", "__pycache__/", ".next/", ".nuxt/", ".swarm-manifest"];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RemotesFile {
@@ -302,10 +292,7 @@ pub fn sync_to_remote(host: &str, local_dir: &Path, remote_dir: &str) -> Result<
     let use_rsync = crate::daemon::which("rsync") && std::env::var_os("SWARM_SSH_BIN").is_none();
     if use_rsync {
         let mut cmd = Command::new("rsync");
-        cmd.arg("-az")
-            .arg("--delete")
-            .arg("-e")
-            .arg(rsync_ssh_cmd(&host));
+        cmd.arg("-az").arg("--delete").arg("-e").arg(rsync_ssh_cmd(&host));
         for ex in SYNC_EXCLUDES {
             cmd.arg("--exclude").arg(ex);
         }
@@ -362,22 +349,15 @@ fn sync_to_remote_tar(host: &str, local_dir: &Path, abs_remote: &str) -> Result<
 pub fn sync_from_remote(host: &str, remote_dir: &str, local_dir: &Path) -> Result<()> {
     let host = validate_host(host)?;
     let rpath = remote_shell_path(remote_dir);
-    let abs_remote = run_remote_sh(&host, &format!("cd {rpath} && pwd"))?
-        .lines()
-        .last()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let abs_remote =
+        run_remote_sh(&host, &format!("cd {rpath} && pwd"))?.lines().last().unwrap_or("").trim().to_string();
     if abs_remote.is_empty() {
         return Ok(());
     }
     let use_rsync = crate::daemon::which("rsync") && std::env::var_os("SWARM_SSH_BIN").is_none();
     if use_rsync {
         let mut cmd = Command::new("rsync");
-        cmd.arg("-az")
-            .arg("--delete")
-            .arg("-e")
-            .arg(rsync_ssh_cmd(&host));
+        cmd.arg("-az").arg("--delete").arg("-e").arg(rsync_ssh_cmd(&host));
         for ex in SYNC_EXCLUDES {
             cmd.arg("--exclude").arg(ex);
         }
@@ -522,10 +502,7 @@ pub fn rewrite_mcp_for_remote(
                        exec python3 -u -c {} {} {} {}; \
                      fi",
                     shell_quote(&proj),
-                    thread
-                        .as_deref()
-                        .map(|t| format!("--thread {}", shell_quote(t)))
-                        .unwrap_or_default(),
+                    thread.as_deref().map(|t| format!("--thread {}", shell_quote(t))).unwrap_or_default(),
                     shell_quote(remote_sock),
                     shell_quote(REMOTE_MCP_PY),
                     shell_quote(remote_sock),
@@ -615,9 +592,7 @@ impl RemoteDaemonTunnel {
         .map_err(|e| {
             let s = format!("{e:#}");
             if s.contains("MISSING_SWARM") {
-                anyhow!(
-                    "`swarm` is not installed on {host}. Install it first with: swarm remote bootstrap {host}"
-                )
+                anyhow!("`swarm` is not installed on {host}. Install it first with: swarm remote bootstrap {host}")
             } else {
                 e
             }
@@ -710,12 +685,7 @@ pub fn bootstrap_remote_daemon(host: &str, local_repo: Option<&Path>) -> Result<
             "swarm ctl status >/dev/null 2>&1 || { nohup swarm daemon >/dev/null 2>&1 </dev/null & sleep 0.6; }; \
              swarm ctl status",
         )?;
-        return Ok(format!(
-            "swarm is already installed on {host} ({} {}): {}",
-            probe.os,
-            probe.arch,
-            sock.trim()
-        ));
+        return Ok(format!("swarm is already installed on {host} ({} {}): {}", probe.os, probe.arch, sock.trim()));
     }
     if !probe.has_cargo {
         bail!(
@@ -724,9 +694,9 @@ pub fn bootstrap_remote_daemon(host: &str, local_repo: Option<&Path>) -> Result<
             probe.arch
         );
     }
-    let repo = local_repo
-        .filter(|p| p.join("Cargo.toml").exists())
-        .ok_or_else(|| anyhow!("run `swarm remote bootstrap {host}` from inside the swarm source directory to build remotely"))?;
+    let repo = local_repo.filter(|p| p.join("Cargo.toml").exists()).ok_or_else(|| {
+        anyhow!("run `swarm remote bootstrap {host}` from inside the swarm source directory to build remotely")
+    })?;
     let remote_src = "~/.cache/swarm-src";
     sync_to_remote(&host, repo, remote_src)?;
     let build_out = run_remote_sh(
@@ -820,17 +790,12 @@ pub fn add_remote(
         .or_else(|| base.map(|b| b.command.clone()))
         .unwrap_or_else(|| vec![harness_or_cmd.to_string()]);
     let proto = protocol.or_else(|| base.and_then(|b| b.protocol));
-    let display = name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let base_name = base.map(|b| b.name.as_str()).unwrap_or(harness_or_cmd);
-            format!("{base_name} · {host}")
-        });
+    let display = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| {
+        let base_name = base.map(|b| b.name.as_str()).unwrap_or(harness_or_cmd);
+        format!("{base_name} · {host}")
+    });
     let col = color.unwrap_or_else(|| {
-        base.map(|b| b.color.clone())
-            .unwrap_or_else(|| crate::accounts::pick_color(cfg.remotes.len(), ""))
+        base.map(|b| b.color.clone()).unwrap_or_else(|| crate::accounts::pick_color(cfg.remotes.len(), ""))
     });
     let def = RemoteHarnessDef {
         id,

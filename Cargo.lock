@@ -2280,11 +2280,22 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "swarm-protocol",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
  "unicode-width",
+]
+
+[[package]]
+name = "swarm-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
