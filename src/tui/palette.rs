@@ -37,6 +37,20 @@ pub enum PaletteAction {
     CleanWorktrees,
     BackToProject,
     BackToProjects,
+    ToggleLeadMode,
+    ArchiveFinished,
+    ShowArchived,
+    ArchiveThread(i64),
+    UnarchiveThread(i64),
+    DeleteThread(i64),
+    InterruptThread(i64),
+    /// move thread (id) to harness (id) in place
+    MoveThread(i64, String),
+    OpenBoard,
+    OpenMailbox,
+    HandoffLead,
+    TogglePlanMode(i64),
+    ApprovePlan(i64),
     Quit,
 }
 

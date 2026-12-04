@@ -13,6 +13,8 @@ use ratatui::style::Style;
 pub enum PeerThreadAction {
     None,
     Back,
+    /// ask the teammate for this thread's read-only diff
+    RequestDiff,
 }
 
 pub struct PeerThreadScreen {
@@ -20,6 +22,8 @@ pub struct PeerThreadScreen {
     pub thread: Option<PeerThread>,
     project_name: String,
     messages: Vec<PeerThreadMessage>,
+    /// the teammate thread's read-only diff (Conflict Radar), when received
+    pub diff: Option<String>,
     scroll: usize,
     follow: bool,
     back_hit: Rect,
@@ -32,6 +36,7 @@ impl PeerThreadScreen {
             thread: None,
             project_name: String::new(),
             messages: Vec::new(),
+            diff: None,
             scroll: 0,
             follow: true,
             back_hit: Rect::default(),
@@ -42,6 +47,7 @@ impl PeerThreadScreen {
         self.thread = Some(v.thread);
         self.project_name = v.project_name;
         self.messages = v.messages;
+        self.diff = v.diff;
         self.follow = true;
     }
 
@@ -84,6 +90,7 @@ impl PeerThreadScreen {
     pub fn on_key(&mut self, k: KeyEvent) -> PeerThreadAction {
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => PeerThreadAction::Back,
+            KeyCode::Char('d') => PeerThreadAction::RequestDiff,
             KeyCode::Up | KeyCode::Char('k') => {
                 self.follow = false;
                 self.scroll = self.scroll.saturating_sub(2);
@@ -208,6 +215,30 @@ impl PeerThreadScreen {
                 lines.push(ChatLine::new(vec![("Latest report".into(), theme::bold(theme::FG))]));
                 barred_md(&mut lines, report, content_w.saturating_sub(2), theme::fg(theme::BORDER), theme::fg(theme::FG));
                 lines.push(ChatLine::blank());
+            }
+
+            match &self.diff {
+                Some(d) => {
+                    lines.push(ChatLine::new(vec![("Diff (read-only)".into(), theme::bold(theme::FG))]));
+                    for l in d.lines() {
+                        let st = if l.starts_with('+') && !l.starts_with("+++") {
+                            theme::fg(theme::GREEN)
+                        } else if l.starts_with('-') && !l.starts_with("---") {
+                            theme::fg(theme::PINK)
+                        } else if l.starts_with("@@") || l.starts_with("diff ") {
+                            theme::fg(theme::GOLD)
+                        } else {
+                            theme::mute()
+                        };
+                        lines.push(ChatLine::new(vec![(fit(l, content_w), st)]));
+                    }
+                    lines.push(ChatLine::blank());
+                }
+                None if t.changes.as_deref().is_some_and(|c| !c.trim().is_empty()) => {
+                    lines.push(ChatLine::new(vec![("Press d to fetch its read-only diff from your teammate.".into(), theme::faint())]));
+                    lines.push(ChatLine::blank());
+                }
+                None => {}
             }
 
             if !self.messages.is_empty() {

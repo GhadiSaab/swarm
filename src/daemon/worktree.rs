@@ -200,13 +200,14 @@ pub fn prepare(
             let link_large = full_bytes > hybrid_threshold;
             let planned_copy_bytes = if link_large { hybrid_copy_bytes } else { full_bytes };
             if limit_bytes > 0 && planned_copy_bytes > limit_bytes {
-                bail!(
+                return Err(TooLargeToCopy(format!(
                     "{} still has {} of small editable files (even after linking {} of media/caches; limit: {} MB). Initialize git (`git init`), start a readonly thread, or raise `[worktrees].max_copy_mb` in config.toml.",
                     folder.display(),
                     format_bytes(planned_copy_bytes),
                     format_bytes(linked_bytes),
                     max_copy_mb
-                );
+                ))
+                .into());
             }
             let stats = copy_tree(&f, &dest, link_large)?;
             write_manifest(&dest, &manifest(&dest)?)?;
@@ -220,6 +221,83 @@ pub fn prepare(
             Ok(Workdir { path: dest, branch: None, kind: Kind::Copy, base: None, note })
         }
     }
+}
+
+/// A non-git folder is too large to copy for an editing thread (plain words inside).
+#[derive(Debug)]
+pub struct TooLargeToCopy(pub String);
+
+impl std::fmt::Display for TooLargeToCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooLargeToCopy {}
+
+/// Link heavy gitignored dependency/cache folders (`node_modules`, `.venv`, …) of the project into
+/// a fresh git worktree instead of letting every thread re-install them. Only folders git ignores
+/// and the worktree doesn't have are linked. Returns the linked names.
+pub fn share_heavy_dirs(wd: &Workdir, folder: &Path, dirs: &[String]) -> Vec<String> {
+    if wd.kind != Kind::Git {
+        return Vec::new();
+    }
+    let mut linked = Vec::new();
+    for d in dirs {
+        let d = d.trim().trim_matches('/');
+        if d.is_empty() || d.contains("..") {
+            continue;
+        }
+        let src = folder.join(d);
+        let dst = wd.path.join(d);
+        if !src.is_dir() || dst.exists() || dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        // only what git ignores: a tracked folder must stay the thread's own
+        if !git_ok(folder, &["check-ignore", "-q", d]) {
+            continue;
+        }
+        if std::os::unix::fs::symlink(&src, &dst).is_err() {
+            continue;
+        }
+        // `node_modules/`-style patterns match directories only, so git would see the link as a
+        // new file (and Apply would bring it over): exclude the exact path too, then make sure
+        if !git_ok(&wd.path, &["check-ignore", "-q", d]) {
+            if let Ok(ex) = git(&wd.path, &["rev-parse", "--git-path", "info/exclude"]) {
+                let ex = if Path::new(&ex).is_absolute() { PathBuf::from(&ex) } else { wd.path.join(&ex) };
+                if let Some(dir) = ex.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let line = format!("/{d}");
+                let cur = std::fs::read_to_string(&ex).unwrap_or_default();
+                if !cur.lines().any(|l| l.trim() == line) {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&ex) {
+                        let _ = writeln!(f, "{}{line}", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" });
+                    }
+                }
+            }
+        }
+        if git_ok(&wd.path, &["check-ignore", "-q", d]) {
+            linked.push(d.to_string());
+        } else {
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+    linked
+}
+
+/// The shared cargo target dir of a project's threads (`$XDG_DATA_HOME/swarm/shared/<pid>/cargo-target`).
+pub fn shared_cargo_target(project_id: i64) -> PathBuf {
+    crate::paths::data_dir().join("shared").join(project_id.to_string()).join("cargo-target")
+}
+
+/// Bytes used by a project's thread worktrees (and shared build caches), and how many worktrees.
+pub fn project_usage(project_id: i64) -> (u64, u32) {
+    let root = crate::paths::worktrees_dir().join(project_id.to_string());
+    let count = std::fs::read_dir(&root).map(|r| r.flatten().filter(|e| e.path().is_dir()).count() as u32).unwrap_or(0);
+    let shared = crate::paths::data_dir().join("shared").join(project_id.to_string());
+    (dir_size(&root) + dir_size(&shared), count)
 }
 
 /// `folder` relative to the repo root `top` ("" when it is the root).
@@ -929,5 +1007,35 @@ mod tests {
         let err = prepare(99902, "notes", &dir, 2, "TooManyTexts", false, 1).unwrap_err();
         assert!(format!("{err:#}").contains("small editable files"), "unexpected err: {err:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shares_ignored_dependency_dirs_without_tracking_them() {
+        let tmp = std::env::temp_dir().join(format!("swarm-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("node_modules/left-pad")).unwrap();
+        std::fs::write(repo.join("node_modules/left-pad/index.js"), "module.exports=1\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+            vec!["add", "-A"],
+            vec!["commit", "-qm", "init"],
+        ] {
+            git(&repo, &args).unwrap();
+        }
+        let wt = tmp.join("wt");
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo, &["worktree", "add", "-q", "-b", "t1", &wt.to_string_lossy(), &head]).unwrap();
+        let wd = Workdir { path: wt.clone(), branch: Some("t1".into()), kind: Kind::Git, base: Some(head), note: None };
+        let linked = share_heavy_dirs(&wd, &repo, &["node_modules".into(), "missing".into(), "a.txt".into()]);
+        assert_eq!(linked, vec!["node_modules".to_string()]);
+        assert!(wt.join("node_modules/left-pad/index.js").exists());
+        assert!(diff(&wd).unwrap().is_empty(), "the shared link must not show up as a change");
+        assert!(git(&wt, &["status", "--porcelain"]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

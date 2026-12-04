@@ -133,6 +133,27 @@ pub enum ShareEvent {
         text: String,
         updated_at: i64,
     },
+    /// A teammate (re)connected: everyone re-sends chat newer than `since` and their thread
+    /// states, so nothing said while it was offline (or asleep) is missed.
+    SyncRequest {
+        from_id: String,
+        #[serde(default)]
+        since: i64,
+    },
+    /// Conflict Radar: ask the owner of thread `number` for its read-only diff.
+    DiffRequest {
+        owner_id: String,
+        number: i64,
+        from_id: String,
+    },
+    /// The read-only diff of the owner's thread `number` (secrets scrubbed, size-capped).
+    DiffReply {
+        owner_id: String,
+        number: i64,
+        to_id: String,
+        diff: String,
+        updated_at: i64,
+    },
 }
 
 /// Outer unencrypted routing envelope seen by the Direct Host or Relay.

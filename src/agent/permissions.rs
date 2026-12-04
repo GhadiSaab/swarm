@@ -12,7 +12,27 @@ pub const SWARM_TOOLS: &[&str] = &[
     "update_memory",
     "rename_project",
     "mark_needs_you",
+    "archive_thread",
+    "delete_thread",
+    "inspect_thread",
+    "switch_thread",
+    "add_task",
+    "update_task",
+    "list_tasks",
+    "delete_task",
+    "send_message",
+    "read_mailbox",
+    "approve_plan",
+    "reject_plan",
+    "open_pr",
 ];
+
+/// Swarm tools only worker threads get (their `ThreadShim`); allowed by the same gates.
+pub const THREAD_ONLY_TOOLS: &[&str] = &["ask_coordinator", "claim_task", "complete_task"];
+
+fn all_swarm_tools() -> impl Iterator<Item = &'static &'static str> {
+    SWARM_TOOLS.iter().chain(THREAD_ONLY_TOOLS.iter())
+}
 
 /// How permission requests from an agent are answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,9 +41,13 @@ pub enum Permissions {
     Allow,
     /// "reject" immediately.
     Deny,
-    /// Coordinator policy: allow swarm's own MCP tools, read-only tools, and verified
-    /// read-only commands; reject edits and mutating commands. See `coordinator_allows`.
+    /// Coordinator policy in **Delegate mode**: allow swarm's own MCP tools, read-only tools,
+    /// and verified read-only commands; reject edits and mutating commands. See `coordinator_allows`.
     Coordinator,
+    /// Coordinator policy in **Active Lead mode** (runs in the project folder): everything
+    /// `Coordinator` allows, plus build/test/lint checks and small direct edits inside the
+    /// project folder to files no active thread is changing. See `decide`.
+    Lead,
     /// Read-only research thread (`Kind::Direct`): allow read-only tools, swarm peer
     /// tools, and strictly verified read-only shell commands. See `readonly_allows`.
     ReadOnly,
@@ -31,11 +55,168 @@ pub enum Permissions {
     Ask,
 }
 
+impl Permissions {
+    /// Coordinator policies (both lead modes): only swarm's MCP server is attached strictly.
+    pub fn is_lead(self) -> bool {
+        matches!(self, Permissions::Coordinator | Permissions::Lead)
+    }
+}
+
+/// Answers "is someone else changing this file?" for Active Lead edits: `Some("thread #3 \"Auth\"")`
+/// when an active thread owns `path`, `None` when the lead may edit it. Paths outside the project
+/// folder are reported as owned by "outside the project folder".
+#[derive(Clone)]
+pub struct OwnerCheck(pub std::sync::Arc<dyn Fn(&std::path::Path) -> Option<String> + Send + Sync>);
+
+impl std::fmt::Debug for OwnerCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerCheck(..)")
+    }
+}
+
+/// One permission request, normalized across ACP / Codex / Claude drivers.
+#[derive(Debug, Clone, Default)]
+pub struct PermRequest {
+    /// ACP-style tool kind: `read`, `edit`, `delete`, `move`, `execute`, `search`, `fetch`, `think`, `other`.
+    pub kind: Option<String>,
+    /// Human title shown in logs/UI (e.g. `git status`, `Write src/x.rs`, `mcp__swarm__start_thread`).
+    pub title: String,
+    /// Exact shell command when the request runs one.
+    pub command: Option<String>,
+    /// Files an edit request touches (absolute or relative to the agent's cwd).
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+/// The policy's answer. `reason` is fed back to the agent on a refusal so it can adapt and
+/// continue its turn instead of aborting as if the user had cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub allow: bool,
+    pub reason: String,
+}
+
+impl Decision {
+    fn allow() -> Decision {
+        Decision { allow: true, reason: String::new() }
+    }
+    fn deny(reason: impl Into<String>) -> Decision {
+        Decision { allow: false, reason: reason.into() }
+    }
+}
+
+/// Prefix of every refusal reason so agents (and logs) can tell policy blocks from user cancels.
+pub const POLICY_PREFIX: &str = "Blocked by swarm's permission policy (not by the user)";
+
+/// Decide a permission request under `perms`. Returns `None` for `Ask` (the user answers).
+pub fn decide(perms: Permissions, req: &PermRequest, owner: Option<&OwnerCheck>) -> Option<Decision> {
+    let kind = req.kind.as_deref();
+    let title = req.title.as_str();
+    let cmd = req.command.as_deref().unwrap_or(title);
+    let is_edit = matches!(kind, Some("edit" | "delete" | "move"));
+    match perms {
+        Permissions::Ask => None,
+        Permissions::Allow => Some(Decision::allow()),
+        Permissions::Deny => Some(Decision::deny(format!("{POLICY_PREFIX}: tool use is disabled here."))),
+        Permissions::Coordinator => Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
+            Decision::allow()
+        } else if is_edit {
+            Decision::deny(format!(
+                "{POLICY_PREFIX}: the lead is in Delegate mode and never edits files. Delegate the change to a \
+                 thread (start_thread / message_thread) and continue."
+            ))
+        } else {
+            Decision::deny(format!(
+                "{POLICY_PREFIX}: `{}` is not a verified read-only command and the lead is in Delegate mode. Use \
+                 read-only inspection (git status/log/diff, gh issue/pr view, ls, rg, cat…) or delegate it to a \
+                 thread, then continue.",
+                short(cmd)
+            ))
+        }),
+        Permissions::ReadOnly => Some(if readonly_gate(kind, title) || (kind == Some("execute") && is_safe_readonly_command(cmd)) {
+            Decision::allow()
+        } else if is_edit {
+            Decision::deny(format!(
+                "{POLICY_PREFIX}: this is a read-only research thread working in the user's real folder, so it \
+                 cannot change files. Describe the change in your report instead and continue."
+            ))
+        } else {
+            Decision::deny(format!(
+                "{POLICY_PREFIX}: `{}` is not a verified read-only command in this read-only thread. Use read-only \
+                 inspection instead and continue.",
+                short(cmd)
+            ))
+        }),
+        Permissions::Lead => Some(lead_decision(kind, title, cmd, &req.paths, owner)),
+    }
+}
+
+fn short(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() > 80 {
+        format!("{}…", s.chars().take(80).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+fn lead_decision(kind: Option<&str>, title: &str, cmd: &str, paths: &[std::path::PathBuf], owner: Option<&OwnerCheck>) -> Decision {
+    match kind {
+        Some("edit" | "delete" | "move") => {
+            if paths.is_empty() {
+                // Without a path we cannot check ownership: allow only when nothing is tracked.
+                return match owner {
+                    Some(_) => Decision::deny(format!(
+                        "{POLICY_PREFIX}: couldn't tell which file `{}` changes, so the Active Lead can't verify no \
+                         thread owns it. Use a tool that names the file, or delegate the change to a thread.",
+                        short(title)
+                    )),
+                    None => Decision::allow(),
+                };
+            }
+            if let Some(check) = owner {
+                for p in paths {
+                    if let Some(who) = (check.0)(p) {
+                        return Decision::deny(format!(
+                            "{POLICY_PREFIX}: {} is owned by {who}. Send the change to that thread with \
+                             message_thread instead of editing it directly, then continue.",
+                            p.display()
+                        ));
+                    }
+                }
+            }
+            Decision::allow()
+        }
+        Some("execute") => {
+            if swarm_tool_title(title) == Some(true) || is_safe_readonly_command(cmd) || is_safe_check_command(cmd) {
+                Decision::allow()
+            } else {
+                Decision::deny(format!(
+                    "{POLICY_PREFIX}: `{}` is not on the Active Lead's safe list (read-only inspection, git/gh \
+                     queries, builds, tests, lints). Delegate it to a thread or use a safe alternative, then continue.",
+                    short(cmd)
+                ))
+            }
+        }
+        Some("read" | "search" | "think" | "fetch") => Decision::allow(),
+        _ => {
+            if swarm_tool_title(title).is_some() {
+                Decision::allow()
+            } else {
+                Decision::deny(format!(
+                    "{POLICY_PREFIX}: `{}` isn't a tool the Active Lead may use. Continue with read-only tools, \
+                     safe checks, or delegate to a thread.",
+                    short(title)
+                ))
+            }
+        }
+    }
+}
+
 /// Exact match against `SWARM_TOOLS` (optionally prefixed with `mcp__swarm__`, `mcp_swarm_`, `swarm-`, `swarm_`).
 pub(crate) fn is_swarm_tool_name(name: &str) -> bool {
     let t = name.trim().to_lowercase();
     const PREFIXES: &[&str] = &["mcp__swarm__", "mcp_swarm_", "swarm-", "swarm_", "swarm.", ""];
-    for tool in SWARM_TOOLS {
+    for tool in all_swarm_tools() {
         for p in PREFIXES {
             if t == format!("{p}{tool}") {
                 return true;
@@ -59,7 +240,7 @@ fn swarm_tool_title(title: &str) -> Option<bool> {
         Some(rest) => (rest.to_string(), QUALIFIED),
         None => (t, ALL),
     };
-    for tool in SWARM_TOOLS {
+    for tool in all_swarm_tools() {
         for prefix in prefixes {
             let name = format!("{prefix}{tool}");
             let Some(rest) = t.strip_prefix(&name) else { continue };
@@ -88,20 +269,66 @@ fn readonly_gate(kind: Option<&str>, title: &str) -> bool {
 /// Permission policy of the coordinator: calls of swarm's own MCP tools, read-only tools,
 /// and strictly verified read-only inspection commands pass; edits, deletes, moves, and
 /// mutating commands are rejected.
+#[cfg(test)]
 pub fn coordinator_allows(kind: Option<&str>, title: &str) -> bool {
     readonly_gate(kind, title)
 }
 
 /// Permission policy for read-only (`Kind::Direct`) research threads.
+#[cfg(test)]
 pub fn readonly_allows(kind: Option<&str>, title: &str) -> bool {
     readonly_gate(kind, title)
 }
 
-/// Split a shell command into pipeline / `&&`-chained segments (`|`, `&&`), rejecting
-/// dangerous syntax: newlines, redirections (`<`, `>`), `;`, `||`, background `&`,
-/// subshells (`(...)`, `$(...)`, backticks), and unclosed quotes.
+/// Drop redirections that only discard or merge output (`2>/dev/null`, `>/dev/null`, `2>&1`,
+/// `&>/dev/null`, `1>&2`) when they stand as their own word outside quotes: routine
+/// inspection chains use them constantly and they cannot write anywhere.
+fn strip_harmless_redirections(cmd: &str) -> String {
+    const HARMLESS: &[&str] = &[
+        "2>/dev/null",
+        ">/dev/null",
+        "1>/dev/null",
+        "&>/dev/null",
+        "2>&1",
+        "1>&2",
+        ">&2",
+    ];
+    let mut out = String::with_capacity(cmd.len());
+    let (mut in_single, mut in_double) = (false, false);
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if !HARMLESS.contains(&word.as_str()) {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in cmd.chars() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                word.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                word.push(c);
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                flush(&mut word, &mut out);
+                out.push(c);
+            }
+            _ => word.push(c),
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Split a shell command into segments chained by `|`, `&&`, `||`, or `;` (every segment is
+/// validated on its own), rejecting dangerous syntax: newlines, redirections (`<`, `>`),
+/// background `&`, subshells (`(...)`, `$(...)`, backticks), and unclosed quotes.
 fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
-    let cmd = cmd.trim();
+    let stripped = strip_harmless_redirections(cmd);
+    let cmd = stripped.trim();
     if cmd.is_empty() || cmd.contains('\n') || cmd.contains('\r') || cmd.contains('\0') {
         return None;
     }
@@ -149,9 +376,9 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
                 cur.push(next);
                 in_word = true;
             }
-            '|' => {
-                if chars.peek() == Some(&'|') {
-                    return None; // `||` chaining
+            '|' | ';' => {
+                if c == '|' && chars.peek() == Some(&'|') {
+                    chars.next(); // `||` chaining: both sides are validated
                 }
                 if in_word {
                     words.push(std::mem::take(&mut cur));
@@ -176,7 +403,7 @@ fn split_safe_pipeline(cmd: &str) -> Option<Vec<Vec<String>>> {
                 }
                 segments.push(std::mem::take(&mut words));
             }
-            ';' | '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
+            '>' | '<' | '`' | '(' | ')' | '{' | '}' => return None,
             '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
             c if c.is_whitespace() => {
                 if in_word {
@@ -219,7 +446,8 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
         "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat"
         | "file" | "basename" | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du"
         | "df" | "rev" | "column" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "jq"
-        | "echo" => true,
+        | "echo" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum" | "date" | "whoami" | "hostname"
+        | "id" | "ps" | "true" | "type" | "uptime" | "free" | "nproc" | "lsblk" => true,
         "printf" => !args.iter().any(|a| a == "-v" || a.starts_with("-v")),
         "cd" => args.len() <= 2 && args.iter().filter(|a| *a != "--").count() <= 1,
         "sort" => !args
@@ -270,7 +498,14 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
                 "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
                 | "cat-file" | "describe" | "shortlog" | "blame" | "grep" | "merge-base"
                 | "rev-list" | "name-rev" | "check-ignore" | "ls-remote" | "for-each-ref"
-                | "show-ref" => true,
+                | "show-ref" | "count-objects" | "cherry" | "range-diff" => true,
+                "stash" => matches!(sub_args.first().map(String::as_str), Some("list" | "show")),
+                "worktree" => matches!(sub_args.first().map(String::as_str), Some("list")),
+                "reflog" => sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("show")),
+                "config" => matches!(
+                    sub_args.first().map(String::as_str),
+                    Some("--get" | "--get-all" | "--get-regexp" | "-l" | "--list")
+                ),
                 "branch" => sub_args.iter().all(|a| {
                     matches!(
                         a.as_str(),
@@ -303,11 +538,93 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
             Some("repo" | "release" | "run" | "workflow") => {
                 matches!(args.get(1).map(String::as_str), Some("view" | "list"))
             }
+            Some("auth") => matches!(args.get(1).map(String::as_str), Some("status")),
+            // `gh api` reads only: no method override, no request fields/body
+            Some("api") => !args[1..].iter().any(|a| {
+                matches!(a.as_str(), "-X" | "--method" | "-f" | "-F" | "--field" | "--raw-field" | "--input")
+                    || a.starts_with("-X")
+                    || a.starts_with("--method=")
+                    || a.starts_with("--field=")
+                    || a.starts_with("--raw-field=")
+                    || a.starts_with("--input=")
+            }),
             _ => false,
         },
         "cargo" => matches!(args.first().map(String::as_str), Some("metadata" | "tree" | "pkgid")),
         _ => false,
     }
+}
+
+/// A build / test / lint check the Active Lead may run in the project folder. These write only
+/// build caches (`target/`, `node_modules/.cache`, …), never source files: fixers (`--fix`,
+/// `fmt` without `--check`) and installers are excluded.
+fn is_check_segment(words: &[String]) -> bool {
+    let words = if words.first().map(String::as_str) == Some("rtk") && words.len() > 1 {
+        &words[1..]
+    } else {
+        words
+    };
+    let Some((prog, args)) = words.split_first() else { return false };
+    if prog.contains('/') {
+        return false;
+    }
+    let has = |flag: &str| args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+    let fixes = args.iter().any(|a| a == "--fix" || a.starts_with("--fix=") || a == "-w" || a == "--write");
+    if fixes {
+        return false;
+    }
+    let first = args.first().map(String::as_str);
+    match prog.as_str() {
+        "cargo" => match first {
+            Some("build" | "check" | "test" | "clippy" | "doc" | "bench" | "nextest" | "tree" | "metadata") => true,
+            Some("fmt") => has("--check"),
+            _ => false,
+        },
+        "npm" | "pnpm" | "yarn" | "bun" => match first {
+            Some("test" | "t" | "ls" | "list" | "outdated" | "why") => true,
+            Some("run" | "run-script") => matches!(
+                args.get(1).map(String::as_str),
+                Some("test" | "lint" | "build" | "check" | "typecheck" | "type-check" | "tsc")
+            ),
+            Some("lint" | "build" | "typecheck") if prog != "npm" => true,
+            _ => false,
+        },
+        "npx" | "pnpx" => matches!(first, Some("tsc" | "vitest" | "jest" | "eslint" | "prettier"))
+            && (first != Some("prettier") || has("--check")),
+        "tsc" => true,
+        "vitest" | "jest" | "pytest" | "mypy" | "pyright" | "eslint" | "shellcheck" => true,
+        "ruff" => first == Some("check") || (first == Some("format") && has("--check")),
+        "black" | "prettier" => has("--check"),
+        "python" | "python3" => first == Some("-m")
+            && matches!(args.get(1).map(String::as_str), Some("pytest" | "mypy" | "unittest" | "compileall")),
+        "go" => matches!(first, Some("test" | "vet" | "build" | "list" | "version")),
+        "make" | "just" => matches!(first, Some("test" | "check" | "lint" | "build" | "typecheck")),
+        "mvn" | "gradle" => matches!(first, Some("test" | "verify" | "check" | "build" | "compile")),
+        "deno" => matches!(first, Some("test" | "check" | "lint")),
+        "dotnet" => matches!(first, Some("test" | "build")),
+        "swift" => matches!(first, Some("test" | "build")),
+        "zig" => matches!(first, Some("build" | "test")),
+        "nix" => matches!(first, Some("flake")) && matches!(args.get(1).map(String::as_str), Some("check" | "show" | "metadata")),
+        _ => false,
+    }
+}
+
+/// A command made only of safe read-only inspection and build/test/lint checks (Active Lead).
+pub fn is_safe_check_command(cmd: &str) -> bool {
+    let Some(segments) = split_safe_pipeline(cmd) else {
+        return false;
+    };
+    let ok = |seg: &[String]| is_safe_readonly_segment(seg) || is_check_segment(seg);
+    if segments.len() == 1 && segments[0].len() == 3 {
+        let shell = segments[0][0].rsplit('/').next().unwrap_or("");
+        if matches!(shell, "sh" | "bash" | "zsh" | "dash") && matches!(segments[0][1].as_str(), "-c" | "-lc") {
+            let Some(inner) = split_safe_pipeline(&segments[0][2]) else {
+                return false;
+            };
+            return inner.iter().all(|seg| ok(seg));
+        }
+    }
+    segments.iter().all(|seg| ok(seg))
 }
 
 /// Strictly check whether a shell command string consists solely of safe read-only inspection
@@ -434,5 +751,86 @@ mod tests {
         assert!(!coordinator_allows(Some("execute"), "git status &&"));
         assert!(!coordinator_allows(Some("execute"), "echo hi > out.txt"));
         assert!(!coordinator_allows(Some("execute"), "cat README.md > out.txt"));
+    }
+
+    fn req(kind: &str, title: &str, paths: &[&str]) -> PermRequest {
+        PermRequest {
+            kind: Some(kind.into()),
+            title: title.into(),
+            command: (kind == "execute").then(|| title.to_string()),
+            paths: paths.iter().map(std::path::PathBuf::from).collect(),
+        }
+    }
+
+    #[test]
+    fn routine_inspection_chains_pass() {
+        for c in [
+            "git status 2>/dev/null && ls -la",
+            "ls missing || echo none",
+            "git status; git log --oneline -n 5",
+            "gh api repos/o/r/issues --jq '.[].title'",
+            "gh auth status",
+            "git stash list && git worktree list",
+            "git config --get remote.origin.url",
+            "cat Cargo.toml 2>&1 | head -n 20",
+            "diff a.txt b.txt",
+        ] {
+            assert!(is_safe_readonly_command(c), "{c} should be safe");
+        }
+        for c in [
+            "gh api -X DELETE repos/o/r",
+            "gh api repos/o/r/issues -f title=x",
+            "git stash drop",
+            "git config user.name x",
+            "ls; rm -rf .",
+            "ls || touch pwned",
+            "echo hi 2> out.txt",
+            "cat x > /dev/null2",
+            "git reflog expire --all",
+        ] {
+            assert!(!is_safe_readonly_command(c), "{c} must stay blocked");
+        }
+    }
+
+    #[test]
+    fn active_lead_runs_checks_and_owns_its_edits() {
+        assert!(is_safe_check_command("cargo test -q 2>&1 | tail -n 30"));
+        assert!(is_safe_check_command("cargo clippy --all-targets && cargo fmt --check"));
+        assert!(is_safe_check_command("npm run lint"));
+        assert!(is_safe_check_command("pytest -x tests/"));
+        assert!(!is_safe_check_command("cargo fmt"));
+        assert!(!is_safe_check_command("eslint --fix src"));
+        assert!(!is_safe_check_command("npm install left-pad"));
+        assert!(!is_safe_check_command("cargo test && rm -rf target"));
+
+        let owner = OwnerCheck(std::sync::Arc::new(|p: &std::path::Path| {
+            (p.ends_with("src/auth.rs")).then(|| "active thread #2 \"Auth\"".to_string())
+        }));
+        let lead = |r: &PermRequest| decide(Permissions::Lead, r, Some(&owner)).unwrap();
+        assert!(lead(&req("execute", "cargo test", &[])).allow);
+        assert!(lead(&req("execute", "git status", &[])).allow);
+        assert!(lead(&req("read", "Read src/main.rs", &[])).allow);
+        assert!(lead(&req("other", "mcp__swarm__start_thread", &[])).allow);
+        assert!(lead(&req("edit", "Edit README.md", &["/repo/README.md"])).allow);
+        let d = lead(&req("edit", "Edit src/auth.rs", &["/repo/src/auth.rs"]));
+        assert!(!d.allow);
+        assert!(d.reason.starts_with(POLICY_PREFIX));
+        assert!(d.reason.contains("thread #2"));
+        assert!(d.reason.contains("message_thread"));
+        let d = lead(&req("execute", "git push origin main", &[]));
+        assert!(!d.allow && d.reason.contains("git push origin main"));
+        assert!(!lead(&req("edit", "Write something", &[])).allow, "unknown edit target is refused");
+        assert!(!lead(&req("other", "SomeRandomTool", &[])).allow);
+    }
+
+    #[test]
+    fn refusals_explain_themselves() {
+        let d = decide(Permissions::Coordinator, &req("edit", "Write x.rs", &["x.rs"]), None).unwrap();
+        assert!(!d.allow && d.reason.contains("Delegate mode") && d.reason.contains("not by the user"));
+        let d = decide(Permissions::ReadOnly, &req("execute", "touch x", &[]), None).unwrap();
+        assert!(!d.allow && d.reason.contains("read-only"));
+        assert!(decide(Permissions::Coordinator, &req("execute", "git log -n 3", &[]), None).unwrap().allow);
+        assert!(decide(Permissions::Ask, &req("execute", "touch x", &[]), None).is_none());
+        assert!(decide(Permissions::Allow, &req("edit", "Write x", &[]), None).unwrap().allow);
     }
 }

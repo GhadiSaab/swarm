@@ -10,9 +10,9 @@
 //! - Checks `result.is_error == true` (not only `subtype != "success"`) for quota/error detection
 
 use super::{
-    build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_safe_readonly_command,
-    is_swarm_tool_name, line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent,
-    AgentOptions, McpServerSpec, PermReply, Permissions, SessionId,
+    build_spawn_command, decide, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_swarm_tool_name,
+    line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent, AgentOptions,
+    McpServerSpec, OwnerCheck, PermReply, PermRequest, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,6 +34,7 @@ struct Shared {
     exit_emitted: AtomicBool,
     shutting_down: AtomicBool,
     permissions: Permissions,
+    owner: Option<OwnerCheck>,
     pending_perms: Mutex<HashMap<String, PermReply>>,
     perm_seq: AtomicU64,
     open_tools: Mutex<HashSet<String>>,
@@ -136,7 +137,7 @@ impl ClaudeDriver {
                 }
             }
             args.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
-            if opts.permissions == Permissions::Coordinator {
+            if opts.permissions.is_lead() {
                 args.push("--strict-mcp-config".into());
             }
         }
@@ -154,6 +155,20 @@ impl ClaudeDriver {
                 "Read,Glob,Grep".into(),
                 "--disallowedTools".into(),
                 "Bash,Edit,Write,NotebookEdit,Agent".into(),
+            ]);
+        } else if opts.permissions == Permissions::Lead {
+            // Active Lead: reads, safe checks, and small edits — every call is decided by
+            // `permissions::decide` through `can_use_tool` (default mode asks for each one).
+            args.extend([
+                "--permission-mode".into(),
+                "default".into(),
+                "--disable-slash-commands".into(),
+                "--settings".into(),
+                r#"{"enabledPlugins":{}}"#.into(),
+                "--tools".into(),
+                "Read,Glob,Grep,Bash,Edit,MultiEdit,Write,WebFetch,WebSearch".into(),
+                "--disallowedTools".into(),
+                "Agent,NotebookEdit".into(),
             ]);
         } else if opts.permissions == Permissions::Deny {
             args.extend([
@@ -212,6 +227,7 @@ impl ClaudeDriver {
             exit_emitted: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             permissions: opts.permissions,
+            owner: opts.owner.clone(),
             pending_perms: Mutex::new(HashMap::new()),
             perm_seq: AtomicU64::new(0),
             open_tools: Mutex::new(HashSet::new()),
@@ -591,17 +607,20 @@ fn handle_control_request(
     let input = req["input"].clone();
     let tool_use_id = req["tool_use_id"].as_str().unwrap_or("").to_string();
     let title = claude_tool_title(tool_name, &input);
-    let coord_ok = is_swarm_tool_name(tool_name) || is_claude_readonly_tool(tool_name);
-    let readonly_ok = coord_ok
-        || (tool_name == "Bash"
-            && input["command"].as_str().is_some_and(is_safe_readonly_command));
+    let preq = claude_perm_request(tool_name, &input, &title);
+    let decision = decide(sh.permissions, &preq, sh.owner.as_ref());
+    let deny_reason = decision
+        .as_ref()
+        .filter(|d| !d.allow)
+        .map(|d| d.reason.clone())
+        .unwrap_or_else(|| "Denied by the user in swarm.".to_string());
 
     let stdin2 = stdin.clone();
     let reply = move |allow: bool| {
         let body = if allow {
             json!({ "behavior": "allow", "updatedInput": input, "toolUseID": tool_use_id })
         } else {
-            json!({ "behavior": "deny", "message": "Permission denied by swarm", "toolUseID": tool_use_id })
+            json!({ "behavior": "deny", "message": deny_reason, "toolUseID": tool_use_id })
         };
         tokio::spawn(async move {
             let _ = write_ndjson(
@@ -615,23 +634,43 @@ fn handle_control_request(
         });
     };
 
-    match sh.permissions {
-        Permissions::Allow => reply(true),
-        Permissions::Deny => reply(false),
-        Permissions::Coordinator => {
-            eprintln!("swarm: claude coordinator can_use_tool {tool_name} → {}", if coord_ok { "allow" } else { "reject" });
-            reply(coord_ok);
-        }
-        Permissions::ReadOnly => {
-            eprintln!("swarm: claude readonly can_use_tool {tool_name} ({title}) → {}", if readonly_ok { "allow" } else { "reject" });
-            reply(readonly_ok);
-        }
-        Permissions::Ask => {
+    match decision {
+        None => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
             sh.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
             sh.emit(AgentEvent::Permission { id, title });
         }
+        Some(d) => {
+            if sh.permissions != Permissions::Allow {
+                eprintln!(
+                    "swarm: claude {:?} can_use_tool {tool_name} ({title}) → {}",
+                    sh.permissions,
+                    if d.allow { "allow" } else { "reject" }
+                );
+            }
+            if !d.allow {
+                sh.emit(AgentEvent::PolicyDenied { title: title.clone(), reason: d.reason });
+            }
+            reply(d.allow);
+        }
     }
+}
+
+/// Normalize a Claude `can_use_tool` request into the shared `PermRequest` shape.
+fn claude_perm_request(tool_name: &str, input: &Value, title: &str) -> PermRequest {
+    let path = |k: &str| input[k].as_str().map(PathBuf::from);
+    let (kind, command, paths) = match tool_name {
+        "Bash" => (Some("execute"), input["command"].as_str().map(str::to_string), vec![]),
+        "Edit" | "MultiEdit" | "Write" => (Some("edit"), None, path("file_path").into_iter().collect()),
+        "NotebookEdit" => (Some("edit"), None, path("notebook_path").into_iter().collect()),
+        t if is_claude_readonly_tool(t) => {
+            (Some(if matches!(t, "WebFetch" | "WebSearch") { "fetch" } else { "read" }), None, vec![])
+        }
+        t if is_swarm_tool_name(t) => (Some("other"), None, vec![]),
+        _ => (Some("other"), None, vec![]),
+    };
+    let title = if is_swarm_tool_name(tool_name) { tool_name.to_string() } else { title.to_string() };
+    PermRequest { kind: kind.map(str::to_string), title, command, paths }
 }
 
 fn handle_stream_message(sh: &Shared, v: &Value) {
@@ -642,6 +681,14 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
     match v["type"].as_str() {
         Some("stream_event") => {
             let ev = &v["event"];
+            if ev["type"].as_str() == Some("content_block_start")
+                && ev["content_block"]["type"].as_str() == Some("text")
+                && sh.got_text_delta.load(Ordering::SeqCst)
+            {
+                // a new text block after earlier text in this turn starts a new paragraph,
+                // so sentences from separate blocks never run together
+                sh.emit(AgentEvent::Text("\n\n".into()));
+            }
             if ev["type"].as_str() == Some("content_block_delta") {
                 match ev["delta"]["type"].as_str() {
                     Some("text_delta") => {
@@ -658,6 +705,13 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                     _ => {}
                 }
             }
+        }
+        Some("system") if v["subtype"].as_str() == Some("api_retry") => {
+            // Claude Code retries overloaded / 5xx API errors itself; surface each attempt
+            let attempt = v["attempt"].as_u64().unwrap_or(1) as u32;
+            let status = v["error_status"].as_u64().map(|s| format!("HTTP {s}: ")).unwrap_or_default();
+            let err = v["error"].as_str().unwrap_or("API error");
+            sh.emit(AgentEvent::Retrying { attempt, message: format!("{status}{err}") });
         }
         Some("assistant") => {
             // Per-request usage: everything sent as input this request is the live context.
@@ -826,6 +880,7 @@ for line in sys.stdin:
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
         let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();

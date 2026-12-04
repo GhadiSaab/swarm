@@ -14,6 +14,10 @@ pub enum Btn {
     Apply(i64),
     /// answer the thread's waiting permission request: allow (true) or deny
     Answer(bool),
+    /// push thread (internal id)'s branch and open/update its pull request
+    Pr(i64),
+    /// remove thread (internal id)'s worktree once its PR is merged
+    Cleanup(i64),
 }
 
 /// One chat row: styled text, optional elevated surface fill, plus clickable buttons on it.

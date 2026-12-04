@@ -55,6 +55,13 @@ swarm puts all of them behind one calm workspace:
 - **Drag-to-copy & `Ctrl+Y`** — Click-and-drag directly in any pane (strips TUI gutters/borders and unwraps soft-wrapped prose automatically), or press `Ctrl+Y` to copy the last reply.
 - **`@thread` mentions & mid-turn steering** — Mention threads in chat, or message a running Codex/Claude thread directly to steer it mid-turn.
 
+**Agent-teams controls:**
+- **`Shift+Tab`** (project) — Active Lead ⇄ Delegate mode. Active Lead works in the repo: reads, runs safe checks (git, gh, builds, tests) and makes small edits to files no thread owns. Delegate only plans and delegates. Agents that may edit without asking always delegate.
+- **`Shift+↓` / `Shift+↑`** — cycle between the lead and its active teammates. **`Esc`** on a working thread interrupts its turn; **`x` `x`** stops it; **`Delete`** on a card archives it.
+- **`Ctrl+T`** — the shared task board (tasks, states, dependencies; teammates claim ready tasks automatically) and the team mailbox (`@name` messages, `@all` broadcasts).
+- **Plan mode** — `start_thread(plan=true)` or `Shift+Tab` on a thread: it researches read-only and proposes a plan; `/approve` (or the lead's `approve_plan`) lets it edit.
+- **Finish** — `Apply`, `Push & PR`, and `Clean up after merge`; `/handoff` resets a heavy thread or lead; `[budget]` warns or pauses runaway threads; interrupted threads resume after a daemon restart.
+
 ### See a real session
 
 <img src="docs/media/walkthrough.gif" alt="A recorded session" width="820">

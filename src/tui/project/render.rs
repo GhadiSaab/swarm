@@ -51,6 +51,17 @@ impl ProjectScreen {
                         out.push(ChatLine::new(vec![("▎ ".into(), bar), (l, theme::fg(theme::GREEN))]).with_bg(theme::SURFACE));
                     }
                     buttons = buttons.with_button("Apply", Btn::Apply(tid));
+                    let git = self.thread(Some(tid)).is_some_and(|t| t.kind.as_deref() == Some("git") && t.branch.is_some());
+                    if git {
+                        let lbl = if self.thread(Some(tid)).is_some_and(|t| t.pr_url.is_some()) { "Update PR" } else { "Push & PR" };
+                        buttons = buttons.with_button(lbl, Btn::Pr(tid));
+                    }
+                }
+                let merged_pr = self
+                    .thread(Some(tid))
+                    .is_some_and(|t| t.pr_url.is_some() && t.workdir.is_some() && t.finish.as_deref() != Some("merged"));
+                if merged_pr && latest.get(&tid).is_none_or(|l| *l <= m.id) {
+                    buttons = buttons.with_button("Clean up after merge", Btn::Cleanup(tid));
                 }
                 out.push(buttons.with_button("Open thread", Btn::Open(tid)));
                 continue;
@@ -200,8 +211,19 @@ impl ProjectScreen {
         let px = controls_right.saturating_sub(total_right);
         let mpx = px + pw + 2;
         let epx = mpx + mw + 2;
+        // lead mode chip (Shift+Tab or click toggles)
+        let mode_text = match self.lead_mode {
+            crate::config::LeadMode::Active => " ◆ Active Lead ",
+            crate::config::LeadMode::Delegate => " ◇ Delegate ",
+        };
+        let mode_w = width(mode_text);
+        let full_name_w = self.summary.as_ref().map_or(1, |p| width(&p.name));
+        // the chip yields to the project name; the key hints still say which mode is on
+        let show_mode = self.loaded && px >= x + 3 + 2 + full_name_w + 2 + mode_w + 2;
+        let mode_x = px.saturating_sub(mode_w + 2);
+        let px_names = if show_mode { mode_x } else { px };
         let name = self.summary.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "…".into());
-        let name_room = px.saturating_sub(x + 6);
+        let name_room = px_names.saturating_sub(x + 6);
         let name = fit(&name, name_room);
         let nx = put(buf, x + 3, 1, px.saturating_sub(2), &vec![("✦ ", theme::fg(theme::GOLD)), (name.as_str(), theme::bold(theme::FG))]);
         let mut cur_x = nx;
@@ -226,9 +248,17 @@ impl ProjectScreen {
         }
         if let Some(p) = &self.summary {
             let folder = tilde(&p.folder);
-            if cur_x + 3 + width(&folder) + 2 < px {
-                put(buf, cur_x + 3, 1, px, &vec![(folder.as_str(), theme::faint())]);
+            if cur_x + 3 + width(&folder) + 2 < px_names {
+                put(buf, cur_x + 3, 1, px_names, &vec![(folder.as_str(), theme::faint())]);
             }
+        }
+        if show_mode {
+            let st = match self.lead_mode {
+                crate::config::LeadMode::Active => Style::new().fg(theme::GOLD).bg(theme::SELECT_BG).add_modifier(Modifier::BOLD),
+                crate::config::LeadMode::Delegate => Style::new().fg(theme::MUTE).bg(theme::SELECT_BG),
+            };
+            put(buf, mode_x, 1, px, &vec![(mode_text, st)]);
+            self.hits.push((Rect::new(mode_x, 1, mode_w, 1), Hit::LeadMode));
         }
         put(buf, px, 1, controls_right + 1, &vec![("coordinator: ", theme::faint()), (&picker_text["coordinator: ".len()..], theme::fg(theme::FG))]);
         self.hits.push((Rect::new(px, 1, pw, 1), Hit::Picker));
@@ -283,7 +313,15 @@ impl ProjectScreen {
         if self.form.is_some() {
             key_hints(buf, pane_area, y_keys, &[("⏎", "start thread"), ("tab", "other AI"), ("esc", "cancel")]);
         } else {
-            key_hints(buf, pane_area, y_keys, &[("⏎", "send"), ("↑↓", "pick a thread"), ("esc", "back to projects")]);
+            let mode = match self.lead_mode {
+                crate::config::LeadMode::Active => "Active Lead",
+                crate::config::LeadMode::Delegate => "Delegate mode",
+            };
+            if self.selected.is_some_and(|i| i < self.visible_indices().len()) && self.input.is_empty() {
+                key_hints(buf, pane_area, y_keys, &[("⏎", "open"), ("x", "stop"), ("del", "archive")]);
+            } else {
+                key_hints(buf, pane_area, y_keys, &[("⏎", "send"), ("⇧tab", mode), ("esc", "back to projects")]);
+            }
         }
 
         let lines = self.chat_lines(chat.width, tick);
@@ -291,6 +329,8 @@ impl ProjectScreen {
             match b {
                 Btn::Open(id) => self.hits.push((r, Hit::OpenThread(id))),
                 Btn::Apply(id) => self.hits.push((r, Hit::Apply(id))),
+                Btn::Pr(id) => self.hits.push((r, Hit::Pr(id))),
+                Btn::Cleanup(id) => self.hits.push((r, Hit::Cleanup(id))),
                 Btn::Answer(_) => {}
             }
         }
@@ -557,9 +597,15 @@ impl ProjectScreen {
                     buf.set_string(col.x, y + dy, "▎", Style::new().fg(theme::PINK).bg(theme::SURFACE));
                 }
             }
+            let name = t.role.as_ref().map(|r| format!(" @{r}")).unwrap_or_default();
             let title = fit(&t.title, iw.saturating_sub(ix));
-            put(buf, ix, y, iw, &vec![(title.as_str(), theme::bold(theme::FG))]);
-            let mut status = if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("applied") {
+            let x = put(buf, ix, y, iw, &vec![(title.as_str(), theme::bold(theme::FG))]);
+            if x + width(&name) <= iw {
+                put(buf, x, y, iw, &vec![(name.as_str(), theme::fg(theme::GOLD))]);
+            }
+            let mut status = if t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval") {
+                vec![("📝 Plan ready — approve?".to_string(), theme::fg(theme::PINK))]
+            } else if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("applied") {
                 vec![("✔ Applied".to_string(), theme::fg(theme::GREEN))]
             } else if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("merged") {
                 vec![("✔ Merged".to_string(), theme::fg(theme::GREEN))]
@@ -638,6 +684,21 @@ impl ProjectScreen {
                 self.hits.push((r, Hit::NewThread));
             }
             y += 3;
+        }
+        // worktree disk usage with a one-click cleanup
+        if let Some((bytes, count)) = self.usage.filter(|(b, _)| *b > 0) {
+            if y + 1 < col.bottom() {
+                let fmt = crate::daemon::worktree::format_bytes(bytes);
+                let lbl = format!("⛁ {fmt} · {count} worktree{}", if count == 1 { "" } else { "s" });
+                let x = put(buf, ix, y, iw, &vec![(lbl.as_str(), if bytes > 2 << 30 { theme::fg(theme::GOLD) } else { theme::faint() })]);
+                let clean = "clean up";
+                if x + 3 + width(clean) <= iw {
+                    let cx = iw - width(clean);
+                    put(buf, cx, y, iw, &vec![(clean, theme::mute())]);
+                    self.hits.push((Rect::new(cx, y, width(clean), 1), Hit::CleanDisk));
+                }
+                y += 2;
+            }
         }
         // Teammates' read-only threads (when shared)
         if !self.peer_threads.is_empty() && y + 4 <= col.bottom() {

@@ -14,7 +14,7 @@ pub(crate) use common::{
     build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_transient_disconnect,
     line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, PermReply,
 };
-pub use permissions::{coordinator_allows, is_safe_readonly_command, readonly_allows, Permissions};
+pub use permissions::{decide, OwnerCheck, PermRequest, Permissions, POLICY_PREFIX};
 #[cfg(test)]
 pub use permissions::SWARM_TOOLS;
 pub(crate) use permissions::is_swarm_tool_name;
@@ -42,6 +42,11 @@ pub enum AgentEvent {
     Context { used: u64, window: Option<u64> },
     /// Live resolved model ID reported by the harness (e.g. `claude-sonnet-5-5`).
     ModelResolved(String),
+    /// swarm's permission policy refused a tool call. `reason` was (or will be) fed back to the
+    /// agent; the daemon uses it to keep the turn going instead of treating it as a user cancel.
+    PolicyDenied { title: String, reason: String },
+    /// The harness is retrying a transient provider/API error by itself (e.g. 529 overloaded).
+    Retrying { attempt: u32, message: String },
     /// Non-fatal error inside a turn (timeout, RPC error). Followed by `TurnEnded`.
     Error(String),
     TurnEnded { stop_reason: String },
@@ -64,6 +69,8 @@ pub struct AgentOptions {
     /// Switch the session to the agent's read-only mode when it offers one (coordinators
     /// and read-only threads): agents like codex edit inside their cwd without asking.
     pub read_only: bool,
+    /// Active Lead file-ownership check for `Permissions::Lead` edits.
+    pub owner: Option<OwnerCheck>,
 }
 
 impl Default for AgentOptions {
@@ -79,7 +86,13 @@ impl AgentOptions {
             startup_timeout: Duration::from_secs(s.startup_timeout_secs),
             permissions,
             read_only: false,
+            owner: None,
         }
+    }
+
+    pub fn with_owner(mut self, owner: OwnerCheck) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     pub fn read_only(mut self) -> Self {
@@ -180,6 +193,9 @@ impl AgentHandle {
     pub fn pid(&self) -> i32 { dispatch!(self, pid()) }
     pub fn has_exited(&self) -> bool { dispatch!(self, has_exited()) }
     pub fn supports_steer(&self) -> bool { dispatch!(self, supports_steer()) }
+    /// Refusals reach this harness without their reason (codex says "rejected"), so the daemon
+    /// steers the reason in mid-turn. Claude gets it in the deny message; ACP has no channel.
+    pub fn denial_needs_steer(&self) -> bool { matches!(self.driver, Driver::Codex(_)) }
     pub fn cancel(&self) { dispatch!(self, cancel()) }
     pub fn respond_permission(&self, id: &str, allow: bool) -> Result<()> {
         dispatch!(self, respond_permission(id, allow))

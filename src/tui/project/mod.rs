@@ -44,6 +44,13 @@ pub(super) const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "mods", arg_hint: None, desc: "Configure Token Saver mods (RTK, Serena, …)", takes_arg: false },
     SlashCommand { name: "accounts", arg_hint: None, desc: "Manage multi-account profiles", takes_arg: false },
     SlashCommand { name: "remotes", arg_hint: None, desc: "Manage remote SSH / homelab harnesses", takes_arg: false },
+    SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the lead's current turn", takes_arg: false },
+    SlashCommand { name: "lead", arg_hint: None, desc: "Toggle Active Lead / Delegate mode (Shift+Tab)", takes_arg: false },
+    SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
+    SlashCommand { name: "handoff", arg_hint: None, desc: "Hand the lead off to a fresh, light session", takes_arg: false },
+    SlashCommand { name: "mail", arg_hint: None, desc: "Open the team mailbox", takes_arg: false },
+    SlashCommand { name: "archive-done", arg_hint: None, desc: "Archive every finished thread", takes_arg: false },
+    SlashCommand { name: "archived", arg_hint: None, desc: "Show archived threads (unarchive)", takes_arg: false },
     SlashCommand { name: "sidebar", arg_hint: None, desc: "Toggle threads sidebar", takes_arg: false },
     SlashCommand { name: "setup", arg_hint: None, desc: "Re-run setup wizard", takes_arg: false },
     SlashCommand { name: "delete", arg_hint: None, desc: "Delete this project from swarm", takes_arg: false },
@@ -67,6 +74,20 @@ pub enum Action {
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
     NewThread { harness: String, task: String, model: Option<String>, effort: Option<String> },
+    /// Shift+Tab: flip the lead between Active Lead and Delegate mode
+    ToggleLeadMode,
+    /// Esc while the lead works: interrupt its turn
+    InterruptLead,
+    /// hide thread (internal id) from the sidebar and the lead
+    ArchiveThread(i64),
+    /// stop thread (internal id): cancel its work, drop queued messages
+    StopThread(i64),
+    /// clean up this project's worktrees (prune applied, strip build artifacts)
+    CleanDisk,
+    /// push thread (internal id)'s branch and open/update its PR
+    OpenPr(i64),
+    /// remove thread (internal id)'s worktree after its PR merged
+    CleanupMerged(i64),
 }
 
 /// Sidebar tab filter: active (`Working` / `NeedsYou`) vs finished (`Done`) threads.
@@ -101,6 +122,10 @@ pub(super) enum Hit {
     FormModel,
     FormEffort,
     CloseForm,
+    LeadMode,
+    CleanDisk,
+    Pr(i64),
+    Cleanup(i64),
 }
 
 /// "+ New thread": pick an AI (and optional model / effort), say what it should do.
@@ -150,6 +175,14 @@ pub struct ProjectScreen {
     /// one-line problem report (pink), cleared on the next key
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
+    /// how the lead works (Shift+Tab toggles)
+    pub lead_mode: crate::config::LeadMode,
+    /// archived threads hidden from the sidebar
+    pub archived_count: u32,
+    /// a destructive key waiting for its confirming second press: (key, thread id, when)
+    confirm: Option<(char, i64, std::time::Instant)>,
+    /// bytes and count of this project's worktrees (sidebar footer)
+    pub usage: Option<(u64, u32)>,
 }
 
 impl ProjectScreen {
@@ -184,7 +217,29 @@ impl ProjectScreen {
             slash: SlashMenu::default(),
             notice: None,
             hits: Vec::new(),
+            lead_mode: crate::config::LeadMode::default(),
+            archived_count: 0,
+            confirm: None,
+            usage: None,
         }
+    }
+
+    /// The thread whose card is highlighted (not "+ New thread").
+    pub fn selected_thread(&self) -> Option<&Thread> {
+        let vis = self.visible_indices();
+        self.selected.and_then(|i| vis.get(i)).and_then(|&ti| self.threads.get(ti))
+    }
+
+    /// A second press of `key` on the same thread within 3 s confirms; the first one asks.
+    fn confirmed(&mut self, key: char, id: i64, ask: String) -> bool {
+        let ok = self.confirm.is_some_and(|(k, t, at)| k == key && t == id && at.elapsed() < std::time::Duration::from_secs(3));
+        if ok {
+            self.confirm = None;
+        } else {
+            self.confirm = Some((key, id, std::time::Instant::now()));
+            self.notice = Some(ask);
+        }
+        ok
     }
 
     /// Something on screen moves: the coordinator's spinner, a working thread's
@@ -254,6 +309,8 @@ impl ProjectScreen {
         self.names = v.names;
         self.peer_threads = v.peer_threads;
         self.share = v.share;
+        self.lead_mode = v.lead_mode;
+        self.archived_count = v.archived_threads;
         self.busy = v.busy;
         self.loaded = true;
     }
@@ -315,6 +372,11 @@ impl ProjectScreen {
         self.tab = Some(tab);
         self.selected = None;
         self.card_top = 0;
+    }
+
+    /// Installed harnesses a thread can run on.
+    pub fn harness_choices(&self) -> &[HarnessChoice] {
+        &self.harnesses
     }
 
     pub fn threads(&self) -> &[Thread] {
@@ -438,6 +500,20 @@ impl ProjectScreen {
     }
 
     fn upsert_thread(&mut self, t: Thread) {
+        if t.archived != 0 {
+            // archived or deleted: drop the card
+            if let Some(pos) = self.threads.iter().position(|x| x.id == t.id) {
+                self.threads.remove(pos);
+                if t.archived == 1 {
+                    self.archived_count += 1;
+                }
+            }
+            let max_sel = self.visible_indices().len();
+            if let Some(s) = self.selected.as_mut() {
+                *s = (*s).min(max_sel);
+            }
+            return;
+        }
         match self.threads.iter_mut().find(|x| x.id == t.id) {
             Some(x) => {
                 if t.updated_at >= x.updated_at {
@@ -486,6 +562,7 @@ impl ProjectScreen {
                 }
             }
             Event::CoordinatorBusy { project, busy } if project == self.id => self.busy = busy,
+            Event::LeadModeChanged { project, mode } if project == self.id => self.lead_mode = mode,
             Event::ShareChanged { project, status } if project == self.id => {
                 self.share = status;
             }
@@ -659,9 +736,32 @@ impl ProjectScreen {
         }
         let cards = self.visible_indices().len() + 1; // + "New thread"
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // a highlighted thread card with nothing typed: x stops it, Delete archives it
+        if self.input.is_empty() && !ctrl {
+            if let Some(t) = self.selected_thread().cloned() {
+                match k.code {
+                    KeyCode::Char('x') if t.status != ThreadStatus::Done => {
+                        if self.confirmed('x', t.id, format!("Press x again to stop thread #{} \"{}\"", t.number, t.title)) {
+                            return Action::StopThread(t.id);
+                        }
+                        return Action::None;
+                    }
+                    KeyCode::Delete => {
+                        if t.status == ThreadStatus::Done
+                            || self.confirmed('d', t.id, format!("#{} is still active — press Delete again to stop and archive it", t.number))
+                        {
+                            return Action::ArchiveThread(t.id);
+                        }
+                        return Action::None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match k.code {
             KeyCode::Char('b') if ctrl => self.sidebar_open = !self.sidebar_open,
             KeyCode::Tab => self.toggle_tab(),
+            KeyCode::BackTab => return Action::ToggleLeadMode,
             KeyCode::Esc if !self.input.is_empty() => {
                 self.input.clear();
                 self.sync_mention_state();
@@ -764,6 +864,8 @@ impl ProjectScreen {
                     Some(Hit::ModelPicker) => self.open_model_picker(),
                     Some(Hit::EffortPicker) => self.open_effort_picker(),
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
+                    Some(Hit::LeadMode) => return Action::ToggleLeadMode,
+                    Some(Hit::CleanDisk) => return Action::CleanDisk,
                     Some(Hit::Tab(tab)) => self.switch_tab(tab),
                     Some(Hit::Mention(ti)) => {
                         if let Some((at, _)) = self.input.active_mention() {
@@ -795,6 +897,8 @@ impl ProjectScreen {
                         return Action::OpenThread(id);
                     }
                     Some(Hit::Apply(id)) => return Action::Apply(id),
+                    Some(Hit::Pr(id)) => return Action::OpenPr(id),
+                    Some(Hit::Cleanup(id)) => return Action::CleanupMerged(id),
                     _ => {}
                 }
             }

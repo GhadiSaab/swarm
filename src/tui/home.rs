@@ -30,7 +30,19 @@ const HOME_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "clean", arg_hint: None, desc: "Clean up idle / orphan worktrees", takes_arg: false },
     SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
     SlashCommand { name: "quit", arg_hint: None, desc: "Quit swarm", takes_arg: false },
+    SlashCommand { name: "exit", arg_hint: None, desc: "Quit swarm", takes_arg: false },
 ];
+
+/// The command word of a prompt that starts like a `/command` (`"/exit"`, `"/foo bar"`), or
+/// `None` for anything else — including paths such as `/home/me/repo fix the build`.
+fn slash_word(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let word = rest.split_whitespace().next().unwrap_or("");
+    if word.contains('/') || word.contains('.') {
+        return None; // a path, not a command
+    }
+    Some(word)
+}
 
 pub enum Action {
     None,
@@ -310,6 +322,20 @@ impl Home {
                 if let Some(cmd) = match_exact_slash(&text, HOME_SLASH_COMMANDS) {
                     self.clear_input();
                     return Action::Slash(cmd);
+                }
+                // never start a project from a `/command`: run a known one, explain an unknown one
+                if let Some(word) = slash_word(&text) {
+                    if let Some(c) = HOME_SLASH_COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(word)) {
+                        self.clear_input();
+                        return Action::Slash(c.name);
+                    }
+                    self.notice = Some(if word.is_empty() {
+                        "Type a command after / — or describe what you're working on to start a project.".to_string()
+                    } else {
+                        let names: Vec<String> = HOME_SLASH_COMMANDS.iter().map(|c| format!("/{}", c.name)).collect();
+                        format!("Unknown command /{word}. Try: {}", names.join(" "))
+                    });
+                    return Action::None;
                 }
                 if !text.trim().is_empty() && !self.busy {
                     self.submitted = self.input.clone();
@@ -925,5 +951,52 @@ fn draw_help(buf: &mut ratatui::buffer::Buffer, area: Rect) {
         }
         put(buf, r.x + 3, y, r.right() - 2, &vec![(k, theme::bold(theme::GOLD))]);
         put(buf, r.x + 12, y, r.right() - 2, &vec![(what, theme::fg(theme::FG))]);
+    }
+}
+
+#[cfg(test)]
+mod slash_tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent { code, modifiers: KeyModifiers::NONE, kind: KeyEventKind::Press, state: KeyEventState::NONE }
+    }
+
+    fn type_and_enter(h: &mut Home, text: &str) -> Action {
+        for c in text.chars() {
+            h.on_key(key(KeyCode::Char(c)), &[], 0);
+        }
+        // close the autocomplete popover so Enter submits the composer as typed
+        h.slash.dismissed = true;
+        h.on_key(key(KeyCode::Enter), &[], 0)
+    }
+
+    #[test]
+    fn exit_and_quit_never_create_projects() {
+        for cmd in ["/exit", "/quit", "/EXIT", "/quit now"] {
+            let mut h = Home::new();
+            match type_and_enter(&mut h, cmd) {
+                Action::Slash(name) => assert!(name == "exit" || name == "quit", "{cmd} → {name}"),
+                _ => panic!("{cmd} did not run a command"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_commands_show_a_hint() {
+        let mut h = Home::new();
+        assert!(matches!(type_and_enter(&mut h, "/frobnicate"), Action::None));
+        assert!(h.notice.as_deref().is_some_and(|n| n.contains("Unknown command /frobnicate")));
+        assert!(!h.input.is_empty(), "the typed text is kept");
+    }
+
+    #[test]
+    fn paths_still_start_projects() {
+        let mut h = Home::new();
+        assert!(matches!(type_and_enter(&mut h, "/home/me/app fix the build"), Action::Create { .. }));
+        assert_eq!(slash_word("./run.sh"), None);
+        assert_eq!(slash_word("/etc/hosts"), None);
+        assert_eq!(slash_word("/exit"), Some("exit"));
     }
 }

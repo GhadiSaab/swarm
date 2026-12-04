@@ -10,9 +10,9 @@
 //!   (`{"decision":"accept"|"decline"}`)
 
 use super::{
-    build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_safe_readonly_command,
-    is_swarm_tool_name, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent, AgentOptions,
-    McpServerSpec, PermReply, Permissions, SessionId,
+    build_spawn_command, decide, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_swarm_tool_name,
+    prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, AgentEvent, AgentOptions, McpServerSpec,
+    OwnerCheck, PermReply, PermRequest, Permissions, SessionId,
 };
 use crate::config::HarnessDef;
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,6 +34,11 @@ struct Shared {
     exit_emitted: AtomicBool,
     shutting_down: AtomicBool,
     permissions: Permissions,
+    owner: Option<OwnerCheck>,
+    /// provider retries reported during the current turn
+    retries: AtomicU64,
+    /// Paths of `fileChange` items seen in `item/started`, by item id (for edit approvals).
+    change_paths: Mutex<HashMap<String, Vec<PathBuf>>>,
     pending_perms: Mutex<HashMap<String, PermReply>>,
     perm_seq: AtomicU64,
     open_tools: Mutex<HashSet<String>>,
@@ -130,6 +135,9 @@ impl CodexDriver {
             exit_emitted: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             permissions: opts.permissions,
+            owner: opts.owner.clone(),
+            change_paths: Mutex::new(HashMap::new()),
+            retries: AtomicU64::new(0),
             pending_perms: Mutex::new(HashMap::new()),
             perm_seq: AtomicU64::new(0),
             open_tools: Mutex::new(HashSet::new()),
@@ -366,6 +374,7 @@ impl CodexDriver {
         self.shared.tool_titles.lock().unwrap().clear();
         self.shared.had_agent_msg.store(false, Ordering::SeqCst);
         self.shared.got_delta_for_item.store(false, Ordering::SeqCst);
+        self.shared.retries.store(0, Ordering::SeqCst);
 
         let (done_tx, mut done_rx) = oneshot::channel();
         *self.shared.turn_done.lock().unwrap() = Some(done_tx);
@@ -559,7 +568,9 @@ impl Drop for CodexDriver {
 }
 
 fn sandbox_and_approval_for(opts: &AgentOptions) -> (&'static str, &'static str) {
-    if opts.read_only || matches!(opts.permissions, Permissions::Coordinator | Permissions::ReadOnly | Permissions::Deny) {
+    if opts.read_only
+        || matches!(opts.permissions, Permissions::Coordinator | Permissions::Lead | Permissions::ReadOnly | Permissions::Deny)
+    {
         ("read-only", "untrusted")
     } else if opts.permissions == Permissions::Ask {
         ("workspace-write", "untrusted")
@@ -597,24 +608,36 @@ fn handle_server_request(
 ) {
     sh.touch();
     let is_elicitation = method == "mcpServer/elicitation/request";
-    let (title, coord_ok, readonly_ok) = if is_elicitation {
+    let preq = if is_elicitation {
         let tool = params["_meta"]["tool_name"].as_str().unwrap_or("");
-        let title = if tool.is_empty() { "MCP tool".to_string() } else { format!("MCP {tool}") };
-        let ok = is_swarm_tool_name(tool);
-        (title, ok, ok)
+        if is_swarm_tool_name(tool) {
+            PermRequest { kind: Some("other".into()), title: tool.to_string(), ..Default::default() }
+        } else {
+            let title = if tool.is_empty() { "MCP tool".to_string() } else { format!("MCP {tool}") };
+            PermRequest { kind: Some("other".into()), title, ..Default::default() }
+        }
     } else if matches!(method, "item/commandExecution/requestApproval" | "execCommandApproval") {
-        let cmd = params["command"]
-            .as_str()
-            .or_else(|| params["parsedCmd"].as_str())
-            .unwrap_or("run command");
-        let ro_ok = is_safe_readonly_command(cmd);
-        (cmd.to_string(), ro_ok, ro_ok)
+        let cmd = match &params["command"] {
+            Value::String(c) => c.clone(),
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            _ => params["parsedCmd"].as_str().unwrap_or("run command").to_string(),
+        };
+        PermRequest { kind: Some("execute".into()), title: cmd.clone(), command: Some(cmd), paths: vec![] }
     } else if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         let title = params["reason"].as_str().unwrap_or("edit files").to_string();
-        (title, false, false)
+        let item_id = params["itemId"].as_str().or_else(|| params["callId"].as_str()).unwrap_or("");
+        let mut paths = sh.change_paths.lock().unwrap().get(item_id).cloned().unwrap_or_default();
+        if paths.is_empty() {
+            // legacy `applyPatchApproval` carries the changes map inline
+            if let Some(m) = params["fileChanges"].as_object().or_else(|| params["changes"].as_object()) {
+                paths = m.keys().map(PathBuf::from).collect();
+            }
+        }
+        PermRequest { kind: Some("edit".into()), title, command: None, paths }
     } else {
-        (method.to_string(), false, false)
+        PermRequest { kind: None, title: method.to_string(), ..Default::default() }
     };
+    let title = preq.title.clone();
 
     let stdin2 = stdin.clone();
     let reply = move |allow: bool| {
@@ -628,21 +651,21 @@ fn handle_server_request(
         });
     };
 
-    match sh.permissions {
-        Permissions::Allow => reply(true),
-        Permissions::Deny => reply(false),
-        Permissions::Coordinator => {
-            eprintln!("swarm: codex coordinator {method} ({title}) → {}", if coord_ok { "allow" } else { "reject" });
-            reply(coord_ok);
-        }
-        Permissions::ReadOnly => {
-            eprintln!("swarm: codex readonly {method} ({title}) → {}", if readonly_ok { "allow" } else { "reject" });
-            reply(readonly_ok);
-        }
-        Permissions::Ask => {
+    match decide(sh.permissions, &preq, sh.owner.as_ref()) {
+        None => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
             sh.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
             sh.emit(AgentEvent::Permission { id, title });
+        }
+        Some(d) => {
+            if sh.permissions != Permissions::Allow {
+                eprintln!("swarm: codex {:?} {method} ({title}) → {}", sh.permissions, if d.allow { "allow" } else { "reject" });
+            }
+            if !d.allow {
+                // codex tells the model the call was "rejected"; the daemon steers the reason in
+                sh.emit(AgentEvent::PolicyDenied { title, reason: d.reason });
+            }
+            reply(d.allow);
         }
     }
 }
@@ -666,6 +689,13 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
                 }
                 "commandExecution" | "mcpToolCall" | "fileChange" => {
                     let title = item_title(kind, item);
+                    if kind == "fileChange" && !id.is_empty() {
+                        let paths: Vec<PathBuf> = item["changes"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|c| c["path"].as_str().map(PathBuf::from)).collect())
+                            .unwrap_or_default();
+                        sh.change_paths.lock().unwrap().insert(id.clone(), paths);
+                    }
                     if !id.is_empty() {
                         sh.open_tools.lock().unwrap().insert(id.clone());
                         sh.tool_titles.lock().unwrap().insert(id, title.clone());
@@ -768,6 +798,11 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
         "error" => {
             if let Some(msg) = params["error"]["message"].as_str().or_else(|| params["message"].as_str()) {
                 eprintln!("swarm: codex notification error: {msg}");
+                if params["willRetry"].as_bool() == Some(true) {
+                    // stream disconnects / 5xx that codex retries by itself
+                    let n = sh.retries.fetch_add(1, Ordering::SeqCst) + 1;
+                    sh.emit(AgentEvent::Retrying { attempt: n as u32, message: msg.to_string() });
+                }
             }
         }
         _ => {}
@@ -884,6 +919,7 @@ for line in sys.stdin:
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         let (h, _) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], AgentOptions::default(), None).await.unwrap();
         let h = std::sync::Arc::new(h);
@@ -1011,6 +1047,7 @@ for line in sys.stdin:
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         let opts = AgentOptions { permissions: Permissions::Coordinator, ..Default::default() };
         let (h, fresh) = AgentHandle::open(&def, &std::env::temp_dir(), vec![], opts, None).await.unwrap();

@@ -22,6 +22,14 @@ const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "effort", arg_hint: None, desc: "Switch this thread's reasoning effort", takes_arg: false },
     SlashCommand { name: "handoff", arg_hint: None, desc: "Distill context & reset to a fresh session", takes_arg: false },
     SlashCommand { name: "copy", arg_hint: None, desc: "Copy last reply to clipboard", takes_arg: false },
+    SlashCommand { name: "pr", arg_hint: None, desc: "Push the branch & open/update its pull request", takes_arg: false },
+    SlashCommand { name: "cleanup", arg_hint: None, desc: "Remove worktree & branch once the PR is merged", takes_arg: false },
+    SlashCommand { name: "plan", arg_hint: None, desc: "Toggle plan mode (Shift+Tab)", takes_arg: false },
+    SlashCommand { name: "approve", arg_hint: None, desc: "Approve this thread's proposed plan", takes_arg: false },
+    SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
+    SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Esc)", takes_arg: false },
+    SlashCommand { name: "archive", arg_hint: None, desc: "Archive this thread (hide from sidebar)", takes_arg: false },
+    SlashCommand { name: "remove", arg_hint: None, desc: "Delete this thread (worktree, branch, transcript)", takes_arg: false },
     SlashCommand { name: "back", arg_hint: None, desc: "Return to project view", takes_arg: false },
     SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
 ];
@@ -37,6 +45,12 @@ pub enum Action {
     SetModel(Option<String>),
     /// change the reasoning/thinking effort used by this thread (`None` = provider default)
     SetEffort(Option<String>),
+    /// Esc while the thread works: interrupt its turn (the thread stays)
+    Interrupt,
+    /// x (pressed twice): stop the thread
+    Stop,
+    /// Shift+Tab: plan mode on/off for this thread
+    TogglePlan,
 }
 
 #[derive(Clone, PartialEq)]
@@ -71,6 +85,10 @@ pub struct ThreadScreen {
     log: ChatLog,
     pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
+    /// Esc already asked to interrupt the running turn (the next Esc goes back)
+    interrupt_sent: bool,
+    /// first x press waiting for the confirming second one
+    stop_armed: Option<std::time::Instant>,
 }
 
 impl ThreadScreen {
@@ -96,7 +114,14 @@ impl ThreadScreen {
             log: ChatLog::default(),
             notice: None,
             hits: Vec::new(),
+            interrupt_sent: false,
+            stop_armed: None,
         }
+    }
+
+    /// The thread row as last seen.
+    pub fn thread_row(&self) -> Option<&Thread> {
+        self.thread.as_ref()
     }
 
     pub fn animating(&self) -> bool {
@@ -165,6 +190,9 @@ impl ThreadScreen {
             Event::ThreadActivity { thread, line, .. } if thread == self.id => self.activity = line,
             Event::Thread(t) if t.id == self.id => {
                 if self.thread.as_ref().is_none_or(|x| t.updated_at >= x.updated_at) {
+                    if t.status != ThreadStatus::Working {
+                        self.interrupt_sent = false;
+                    }
                     self.thread = Some(t);
                 }
             }
@@ -242,12 +270,29 @@ impl ThreadScreen {
             self.slash.on_input_changed(&t);
             return Action::None;
         }
+        let working = self.thread.as_ref().is_some_and(|t| t.status == ThreadStatus::Working);
+        if k.code != KeyCode::Char('x') {
+            self.stop_armed = None;
+        }
         match k.code {
             KeyCode::Esc if !self.input.is_empty() => {
                 self.input.clear();
                 self.slash.reset();
             }
+            KeyCode::BackTab => return Action::TogglePlan,
+            KeyCode::Esc if working && !self.interrupt_sent => {
+                self.interrupt_sent = true;
+                return Action::Interrupt;
+            }
             KeyCode::Esc => return Action::Back,
+            KeyCode::Char('x') if self.input.is_empty() && working && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.stop_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
+                    self.stop_armed = None;
+                    return Action::Stop;
+                }
+                self.stop_armed = Some(std::time::Instant::now());
+                self.notice = Some("Press x again to stop this thread (Esc only interrupts the current turn)".into());
+            }
             KeyCode::Enter => {
                 let text = self.input.text();
                 if !text.trim().is_empty() {
@@ -488,8 +533,25 @@ impl ThreadScreen {
             self.hits.push((Rect::new(eff_x, 1, width(&effort_lbl), 1), Hit::EffortPicker));
         }
         let title = self.thread.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "…".into());
-        let title = fit(&title, sx.saturating_sub(x + 6));
-        put(buf, x + 3, 1, sx.saturating_sub(2), &vec![("◆ ", theme::fg(theme::GREEN)), (title.as_str(), theme::bold(theme::FG))]);
+        let name = self.thread.as_ref().and_then(|t| t.role.as_ref()).map(|r| format!("  @{r}")).unwrap_or_default();
+        let plan = match self.thread.as_ref() {
+            Some(t) if t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval") => "  📝 plan ready",
+            Some(t) if t.plan_mode && t.plan_state.as_deref() != Some("approved") => "  📝 plan mode",
+            _ => "",
+        };
+        let title = fit(&title, sx.saturating_sub(x + 6 + width(&name) + width(plan)));
+        put(
+            buf,
+            x + 3,
+            1,
+            sx.saturating_sub(2),
+            &vec![
+                ("◆ ", theme::fg(theme::GREEN)),
+                (title.as_str(), theme::bold(theme::FG)),
+                (name.as_str(), theme::fg(theme::GOLD)),
+                (plan, theme::fg(theme::PINK)),
+            ],
+        );
         buf.set_string(0, 2, "─".repeat(area.width as usize), theme::fg(theme::BORDER));
 
         let y_keys = widgets::keys_row(area);
@@ -515,7 +577,15 @@ impl ThreadScreen {
                 widgets::put_centered(buf, area, y_keys.saturating_sub(1), &vec![(hint.as_str(), st)]);
             }
         }
-        key_hints(buf, area, y_keys, &[("⏎", "send"), ("esc", "back to the project"), ("pgup/pgdn", "scroll")]);
+        let working = self.thread.as_ref().is_some_and(|t| t.status == ThreadStatus::Working);
+        let plan_ready = self.thread.as_ref().is_some_and(|t| t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval"));
+        if plan_ready {
+            key_hints(buf, area, y_keys, &[("/approve", "approve plan"), ("⏎", "send feedback"), ("esc", "back")]);
+        } else if working && !self.interrupt_sent {
+            key_hints(buf, area, y_keys, &[("⏎", "steer"), ("esc", "interrupt"), ("⇧↑↓", "lead / teammates")]);
+        } else {
+            key_hints(buf, area, y_keys, &[("⏎", "send"), ("esc", "back to the project"), ("⇧↑↓", "lead / teammates")]);
+        }
 
         let lines = self.chat_lines(chat.width, tick);
         for (r, b) in self.log.draw(buf, chat, &lines) {

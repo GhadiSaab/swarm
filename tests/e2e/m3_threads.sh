@@ -84,7 +84,7 @@ wait_for '← Projects' 10 || fail "project screen not opened"
 pid="$(ctl projects | jq -r '.projects[0].id')"
 wait_cmd 10 '[ "$(nthreads $pid)" = 2 ]' || fail "expected 2 threads: $(threads $pid)"
 threads "$pid" | jq -e '[.threads[].harness] == ["fake-w1","fake-w2"]' >/dev/null || fail "thread harnesses wrong: $(threads $pid)"
-grep -q '^tools=list_threads,mark_needs_you,message_thread,read_thread,rename_project,start_thread,stop_thread,update_memory$' "$flog" \
+grep -q '^tools=add_task,approve_plan,archive_thread,delete_task,delete_thread,diff_thread,inspect_thread,list_tasks,list_threads,mark_needs_you,message_thread,open_pr,read_mailbox,read_thread,reject_plan,rename_project,send_message,start_thread,stop_thread,switch_thread,update_memory,update_task$' "$flog" \
   || fail "shim tool list wrong: $(grep '^tools=' "$flog")"
 wait_for 'Started thread #1 "Count words" on Fake One' 10 || fail "thread start note missing"
 wait_for 'Started thread #2 "Better title" on Fake Two' 10 || fail "second start note missing"
@@ -126,7 +126,7 @@ wait_cmd 15 '[ "$(finished $pid)" = 4 ]' || fail "no report for the queued messa
 wait_cmd 5 '[ "$(status_of $pid 1)" = done ]' || fail "thread not done after its inbox emptied"
 [ "$(nthreads $pid)" = 2 ] || fail "forwarding created a thread"
 wait_for 'fake-w1 heard: also count lines' 10 || fail "forwarded report not on screen"
-chat "$pid" | grep -q 'list_threads -> \[{"id":1,"title":"Count words","harness":"fake-w1",.*"status":"working"},{"id":2,.*"status":"done"}\]' \
+chat "$pid" | grep -q 'list_threads -> \[{"id":1,"title":"Count words","harness":"fake-w1",.*"status":"working"[^}]*},{"id":2,.*"status":"done".*}\]' \
   || fail "list_threads output wrong: $(chat $pid | grep list_threads)"
 
 # A4. read_thread, mark_needs_you, stop_thread, memory
@@ -173,7 +173,7 @@ tui_start 120 45 "$work_b"
 wait_for 's w a r m' 15 || fail "Home not shown (A7)"
 say 'CALL start_thread {"title":"Other","harness":"fake-w2","task":"other task"}'
 wait_for '← Projects' 10 || fail "second project not opened"
-wait_for 'start_thread -> \{"thread_id":1,' 15 || fail "second project's first thread is not #1"
+wait_for '\{"thread_id":1,' 15 || fail "second project's first thread is not #1"
 wait_for 'Started thread #1 "Other" on Fake Two' 10 || fail "start note does not use the per-project number"
 pid_b="$(ctl projects | jq -r '.projects[0].id')"
 threads "$pid_b" | jq -e '.threads[0].number == 1 and .threads[0].id == 3' >/dev/null || fail "numbering wrong: $(threads $pid_b)"

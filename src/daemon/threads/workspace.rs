@@ -164,8 +164,9 @@ pub(super) fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
         return Ok(t);
     }
     let p = st.db().project(t.project_id)?;
-    let max_copy_mb = st.cfg().worktrees.max_copy_mb;
-    let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, max_copy_mb)?;
+    let wt_cfg = st.cfg().worktrees.clone();
+    let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, wt_cfg.max_copy_mb)?;
+    worktree::share_heavy_dirs(&wd, &p.folder, &wt_cfg.share_dirs);
     st.db().conn.execute(
         "UPDATE threads SET workdir = ?1, branch = ?2, kind = ?3, base = ?4, acp_session_id = NULL, updated_at = ?5 WHERE id = ?6",
         params![wd.path.to_string_lossy(), wd.branch, wd.kind.as_str(), wd.base, now(), id],
@@ -216,6 +217,88 @@ pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) 
     )?;
     changed(st, id);
     Ok(freed)
+}
+
+/// PR-first finish: push thread `id`'s branch and open (or update) its pull request. The thread
+/// keeps its worktree so review fixes can follow; `cleanup_merged` removes it once merged.
+pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree (already cleaned up)", t.number))?;
+    if wd.kind != worktree::Kind::Git {
+        bail!("\"{}\" has no git branch of its own, so it can't open a pull request — use Apply", t.title);
+    }
+    if t.status == ThreadStatus::Working {
+        bail!("\"{}\" is still working: open the PR when it is done", t.title);
+    }
+    let folder = st.db().project(t.project_id)?.folder;
+    let report = super::last_report(st, id).unwrap_or_default();
+    let summary: String = report.lines().skip(1).collect::<Vec<_>>().join("\n");
+    let mut body = summary.trim().chars().take(4000).collect::<String>();
+    if let Some(c) = t.changes.as_deref() {
+        body.push_str("\n\n");
+        body.push_str(&changes_text(c));
+    }
+    let (wd2, folder2, title) = (wd.clone(), folder.clone(), t.title.clone());
+    let outcome = tokio::task::spawn_blocking(move || finish::open_pr(&wd2, &folder2, &title, &body))
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+    let (url, verb) = match outcome {
+        finish::PrOutcome::Opened(u) => (u, "opened"),
+        finish::PrOutcome::Updated(u) => (u, "updated"),
+        finish::PrOutcome::NeedsYou(why) => bail!("{why}"),
+    };
+    st.db().conn.execute(
+        "UPDATE threads SET pr_url = CASE WHEN ?1 = '' THEN pr_url ELSE ?1 END, updated_at = ?2 WHERE id = ?3",
+        params![url, now(), id],
+    )?;
+    record_changes(st, id);
+    changed(st, id);
+    let shown = if url.is_empty() { String::new() } else { format!(": {url}") };
+    let msg = format!("⇡ Pushed thread #{} \"{}\" and {verb} its pull request{shown}", t.number, t.title);
+    coordinator::post(st, t.project_id, Some(id), Role::System, &msg);
+    Ok(msg)
+}
+
+/// After the PR was merged upstream: remove thread `id`'s worktree and branch (its transcript stays).
+pub async fn cleanup_merged(st: &Arc<State>, id: i64) -> Result<String> {
+    let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
+    let wd = workdir_of(&t).ok_or_else(|| anyhow!("thread #{} has no worktree left to clean up", t.number))?;
+    if wd.kind != worktree::Kind::Git {
+        bail!("\"{}\" has no branch of its own", t.title);
+    }
+    if t.status == ThreadStatus::Working {
+        bail!("\"{}\" is still working", t.title);
+    }
+    let folder = st.db().project(t.project_id)?.folder;
+    let (wd2, folder2, pr) = (wd.clone(), folder.clone(), t.pr_url.clone());
+    let state = tokio::task::spawn_blocking(move || finish::merged_upstream(&wd2, &folder2, pr.as_deref()))
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+    if let Some(why) = state {
+        bail!("not cleaned up: {why}");
+    }
+    // the merge is upstream: bring it into the local folder when that can't disturb the user's work
+    let f2 = folder.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(base) = worktree::current_branch(&f2) {
+            let clean = std::process::Command::new("git").arg("-C").arg(&f2).args(["status", "--porcelain"]).output();
+            if clean.is_ok_and(|o| o.stdout.is_empty()) {
+                let _ = std::process::Command::new("git").arg("-C").arg(&f2).args(["pull", "-q", "--ff-only", "origin", &base]).output();
+            }
+        }
+    })
+    .await;
+    st.db().conn.execute("UPDATE threads SET finish = 'merged', changes = NULL WHERE id = ?1", params![id])?;
+    let freed = prune_worktree_for(st, id, true).await.unwrap_or(0);
+    set_status(st, id, ThreadStatus::Done, None);
+    let msg = format!(
+        "✔ Thread #{} \"{}\" was merged — removed its worktree and branch (freed {}).",
+        t.number,
+        t.title,
+        worktree::format_bytes(freed)
+    );
+    coordinator::post(st, t.project_id, Some(id), Role::System, &msg);
+    Ok(msg)
 }
 
 /// The user clicked Apply: bring thread `id`'s changes into the project folder.

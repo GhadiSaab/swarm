@@ -78,7 +78,7 @@ t="$(ctl thread-messages "$pid" 1 | jq -r '.messages[] | select(.role == "thread
 
 # 5. a burst of coordinator messages keeps its order
 for i in 1 2 3 4 5 6; do swarm ctl send "$pid" "SAY burst $i" >/dev/null || fail "ctl send burst $i"; done
-wait_cmd 30 'msgs | grep -q "burst 6"' || fail "burst not answered"
+wait_cmd 30 'msgs | grep -q "^coordinator|burst 6"' || fail "burst not answered"
 b="$(msgs | grep '^coordinator|' | grep -oE 'burst [0-9]' | tr '\n' ',')"
 [ "$b" = "burst 1,burst 2,burst 3,burst 4,burst 5,burst 6," ] || fail "burst out of order: $b"
 

@@ -1,8 +1,11 @@
 //! The swarm daemon: single instance per runtime dir, serves requests on a Unix socket.
 pub mod coordinator;
+pub mod denials;
 pub mod finish;
 pub mod projects;
 pub mod share;
+pub mod tasks;
+pub mod team;
 pub mod threads;
 pub mod tools;
 pub mod worktree;
@@ -593,7 +596,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = threads::apply(&st, id).await.map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
-            Request::StartThread { project, harness, task, title, model, effort } => {
+            Request::StartThread { project, harness, task, title, model, effort, role, plan } => {
                 let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| threads::title_from(&task));
                 let r = threads::start(
                     &st,
@@ -605,6 +608,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     effort.as_deref(),
                     false,
                     store::Role::User,
+                    threads::StartOpts { role, plan, task_number: None },
                 )
                 .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
@@ -828,6 +832,150 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 let r = open_peer_thread(&st, id);
                 send(&mut w, &reply(r)).await
             }
+            Request::SetLeadMode { project, mode } => {
+                let r = (|| {
+                    let p = st.db().project(project).map_err(|_| anyhow::anyhow!("no project {project}"))?;
+                    let next = mode.unwrap_or_else(|| coordinator::lead_mode(&st, &p).toggled());
+                    coordinator::set_lead_mode(&st, project, next)
+                })()
+                .map(|m| Response::Note(format!("Lead mode: {}", m.label())));
+                send(&mut w, &reply(r)).await
+            }
+            Request::ArchiveThread { id } => {
+                let r = threads::archive(&st, id).await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::UnarchiveThread { id } => {
+                let r = threads::unarchive(&st, id).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::DeleteThread { id, force } => {
+                let r = threads::delete(&st, id, force).await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ArchiveFinished { project, include_stale } => {
+                let r = threads::archive_finished(&st, project, include_stale).await.map(|ns| {
+                    Response::Note(if ns.is_empty() {
+                        "No finished threads to archive.".to_string()
+                    } else {
+                        format!(
+                            "Archived {} thread(s): {}.",
+                            ns.len(),
+                            ns.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
+                        )
+                    })
+                });
+                send(&mut w, &reply(r)).await
+            }
+            Request::ListArchivedThreads { project } => {
+                let r = st.db().archived_threads(project).map(Response::Threads);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SwitchThread { thread, harness, model } => {
+                let r = threads::switch(&st, thread, harness.as_deref(), model.as_deref(), Some("switched by the user"))
+                    .await
+                    .map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::InspectThread { thread } => {
+                // (bind the row first: a `match st.db()…` would hold the store lock inside the arms)
+                let row = st.db().thread(thread);
+                let r = match row {
+                    Ok(t) => threads::inspect(&st, t.project_id, t.number).map(Response::ToolResult),
+                    Err(_) => Err(anyhow::anyhow!("no thread {thread}")),
+                };
+                send(&mut w, &reply(r)).await
+            }
+            Request::ResumeThread { id } => {
+                let r = threads::resume(&st, id).map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::HandoffLead { project } => {
+                let r = coordinator::handoff_lead(&st, project).map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::OpenPr { id } => {
+                let r = threads::open_pr(&st, id).await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::CleanupMerged { id } => {
+                let r = threads::cleanup_merged(&st, id).await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::DiskUsage { project } => {
+                let r = tokio::task::spawn_blocking(move || worktree::project_usage(project))
+                    .await
+                    .map(|(bytes, worktrees)| Response::DiskUsage { bytes, worktrees })
+                    .map_err(|e| anyhow::anyhow!("{e}"));
+                send(&mut w, &reply(r)).await
+            }
+            Request::ListTasks { project } => {
+                let r = tasks::list(&st, project).map(Response::Tasks);
+                send(&mut w, &reply(r)).await
+            }
+            Request::AddTask { project, title, detail, depends_on, assignee } => {
+                let r = tasks::add(&st, project, &title, detail.as_deref(), &depends_on, assignee, "you").map(Response::Task);
+                send(&mut w, &reply(r)).await
+            }
+            Request::UpdateTask { project, number, patch } => {
+                let r = tasks::update(&st, project, number, patch).map(Response::Task);
+                send(&mut w, &reply(r)).await
+            }
+            Request::DeleteTask { project, number } => {
+                let r = tasks::delete(&st, project, number).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ListMail { project } => {
+                let r = team::mailbox(&st, project, team::Sender::User, 200).map(Response::Mail);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SendMail { project, to, text } => {
+                let r = team::send(&st, project, team::Sender::User, &to, &text).await.map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::ApprovePlan { thread } => {
+                let r = threads::approve_plan(&st, thread, None, "you").map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::RevisePlan { thread, feedback } => {
+                let r = threads::revise_plan(&st, thread, &feedback, "you").await.map(Response::Note);
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetThreadPlanMode { thread, on } => {
+                let row = st.db().thread(thread);
+                let r = match row {
+                    Ok(t) => threads::set_plan_mode(&st, thread, on.unwrap_or(!t.plan_mode)).map(Response::Note),
+                    Err(_) => Err(anyhow::anyhow!("no thread {thread}")),
+                };
+                send(&mut w, &reply(r)).await
+            }
+            Request::SetThreadRole { thread, role } => {
+                let r = team::set_role(&st, thread, &role).map(|r| Response::Note(format!("Thread is now @{r}.")));
+                send(&mut w, &reply(r)).await
+            }
+            Request::StopThread { id } => {
+                let r = match st.db().thread(id) {
+                    Ok(t) => Ok((t.project_id, t.number)),
+                    Err(_) => Err(anyhow::anyhow!("no thread {id}")),
+                };
+                let r = match r {
+                    Ok((p, n)) => threads::stop(&st, p, n).await.map(|_| Response::Ok),
+                    Err(e) => Err(e),
+                };
+                send(&mut w, &reply(r)).await
+            }
+            Request::InterruptThread { id } => {
+                let r = threads::interrupt(&st, id).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::InterruptLead { project } => {
+                let r = coordinator::interrupt(&st, project).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
+            Request::RequestPeerDiff { id } => {
+                let r = share::request_peer_diff(&st, id).map(|_| Response::Ok);
+                send(&mut w, &reply(r)).await
+            }
             Request::GetSetup => {
                 let info = setup_info(&st);
                 send(&mut w, &reply(Ok(Response::Setup(info)))).await
@@ -894,7 +1042,7 @@ async fn delete_project(st: &Arc<State>, id: i64) -> Result<String> {
     let (project, thread_list) = {
         let db = st.db();
         let p = db.project(id).map_err(|_| anyhow!("no project {id}"))?;
-        let ts = db.threads(id).unwrap_or_default();
+        let ts = db.all_threads(id).unwrap_or_default();
         (p, ts)
     };
     let name = project.name.clone();
@@ -939,6 +1087,11 @@ async fn delete_project(st: &Arc<State>, id: i64) -> Result<String> {
         if proj_dir.exists() {
             let _ = std::fs::remove_dir_all(&proj_dir);
         }
+        // shared build caches of its threads (cargo target)
+        let shared = crate::paths::data_dir().join("shared").join(id.to_string());
+        if shared.exists() {
+            let _ = std::fs::remove_dir_all(&shared);
+        }
     })
     .await;
 
@@ -971,7 +1124,11 @@ fn open_project(st: &State, id: i64) -> Result<Response> {
         .collect();
     let names = cfg.harnesses.iter().map(|h| st.harness_choice(h)).collect();
     drop(cfg);
+    let lead_mode = coordinator::lead_mode(st, &p);
+    let archived_threads = st.db().archived_threads(id).map(|v| v.len() as u32).unwrap_or(0);
     Ok(Response::ProjectView(ProjectView {
+        lead_mode,
+        archived_threads,
         project,
         coordinator: p.coordinator,
         coordinator_model: p.coordinator_model,
@@ -1045,7 +1202,8 @@ fn open_peer_thread(st: &State, id: i64) -> Result<Response> {
     let thread = db.peer_thread(id).map_err(|_| anyhow::anyhow!("no teammate thread {id}"))?;
     let project_name = db.project(thread.project_id)?.name;
     let messages = db.peer_thread_messages(id)?;
-    Ok(Response::PeerThreadView(crate::ipc::PeerThreadView { thread, project_name, messages }))
+    let diff = db.peer_thread_diff(id).map(|(d, _)| d);
+    Ok(Response::PeerThreadView(crate::ipc::PeerThreadView { thread, project_name, messages, diff }))
 }
 
 fn open_thread(st: &State, id: i64) -> Result<Response> {
@@ -1274,10 +1432,12 @@ pub fn run() -> Result<()> {
             discovered_models: Mutex::new(HashMap::new()),
             quota_cooldowns: Mutex::new(HashMap::new()),
         });
-        threads::mark_interrupted(&st);
+        let interrupted = threads::mark_interrupted(&st);
+        threads::resume_interrupted(&st, &interrupted);
         share::start_all(&st).await;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut reap = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut watch = tokio::time::interval(std::time::Duration::from_secs(20));
         let mut gc_tick: u64 = 0;
         loop {
             tokio::select! {
@@ -1298,6 +1458,7 @@ pub fn run() -> Result<()> {
                         }
                     });
                 }
+                _ = watch.tick() => threads::watch_stalls(&st),
                 _ = term.recv() => break,
                 _ = tokio::signal::ctrl_c() => break,
             }

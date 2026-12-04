@@ -1,6 +1,6 @@
 //! Command palette (`Ctrl+K`), inline `/` slash commands, and screen event/action routing.
 use super::{
-    clipboard, home, mods_modal, palette, project, thread, widgets, App, Msg, ProjectUpdate, Screen,
+    board, clipboard, home, mods_modal, palette, project, thread, widgets, App, Msg, ProjectUpdate, Screen,
 };
 use crate::ipc::{self, Request, Response};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -42,6 +42,47 @@ impl App {
                         category: "View",
                         action: A::ToggleTab,
                     });
+                    items.push(PaletteItem {
+                        label: match p.lead_mode {
+                            crate::config::LeadMode::Active => "Switch lead to Delegate mode".into(),
+                            crate::config::LeadMode::Delegate => "Switch lead to Active Lead mode".into(),
+                        },
+                        detail: "Shift+Tab".into(),
+                        category: "Lead",
+                        action: A::ToggleLeadMode,
+                    });
+                    items.push(PaletteItem {
+                        label: "Hand the lead off to a fresh session".into(),
+                        detail: "/handoff — summary first, then a light new session".into(),
+                        category: "Tokens",
+                        action: A::HandoffLead,
+                    });
+                    items.push(PaletteItem {
+                        label: "Task board".into(),
+                        detail: "Ctrl+T".into(),
+                        category: "Team",
+                        action: A::OpenBoard,
+                    });
+                    items.push(PaletteItem {
+                        label: "Team mailbox".into(),
+                        detail: "Messages between the lead and teammates".into(),
+                        category: "Team",
+                        action: A::OpenMailbox,
+                    });
+                    items.push(PaletteItem {
+                        label: "Archive finished threads".into(),
+                        detail: "/archive-done".into(),
+                        category: "Threads",
+                        action: A::ArchiveFinished,
+                    });
+                    if p.archived_count > 0 {
+                        items.push(PaletteItem {
+                            label: format!("Archived threads ({})…", p.archived_count),
+                            detail: "/archived — unarchive".into(),
+                            category: "Threads",
+                            action: A::ShowArchived,
+                        });
+                    }
                     items.push(PaletteItem {
                         label: "Switch coordinator".into(),
                         detail: "Change project lead AI".into(),
@@ -101,6 +142,22 @@ impl App {
                     category: "Settings",
                     action: A::SwitchEffort,
                 });
+                if let (Some(t), Some(p)) = (self.thread.as_ref().and_then(|t| t.thread_row()), self.project.as_ref()) {
+                    for h in p.harness_choices().iter().filter(|h| h.available && h.id != t.harness) {
+                        items.push(PaletteItem {
+                            label: format!("Move this thread to {}", h.name),
+                            detail: "In place: same branch, worktree & history".into(),
+                            category: "Switch",
+                            action: A::MoveThread(t.id, h.id.clone()),
+                        });
+                    }
+                    items.push(PaletteItem {
+                        label: "Archive this thread".into(),
+                        detail: "/archive".into(),
+                        category: "Thread",
+                        action: A::ArchiveThread(t.id),
+                    });
+                }
                 items.push(PaletteItem {
                     label: "Back to project".into(),
                     detail: "Esc".into(),
@@ -433,6 +490,91 @@ impl App {
                 self.fetch_home_info();
             }
             A::Quit => self.quit = true,
+            A::ToggleLeadMode => {
+                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                    self.call_toast(Request::SetLeadMode { project: pid, mode: None });
+                }
+            }
+            A::ArchiveFinished => {
+                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                    self.call_toast(Request::ArchiveFinished { project: pid, include_stale: false });
+                }
+            }
+            A::ShowArchived => {
+                let Some(pid) = self.project.as_ref().map(|p| p.id) else { return };
+                match ipc::call(&Request::ListArchivedThreads { project: pid }) {
+                    Ok(Response::Threads(ts)) if !ts.is_empty() => {
+                        let items = ts
+                            .into_iter()
+                            .map(|t| palette::PaletteItem {
+                                label: format!("Unarchive #{} · {}", t.number, t.title),
+                                detail: t.harness.clone(),
+                                category: "Archived",
+                                action: A::UnarchiveThread(t.id),
+                            })
+                            .collect();
+                        self.palette.open(items);
+                    }
+                    Ok(_) => self.show_toast("No archived threads.".into()),
+                    Err(e) => self.show_toast(format!("{e:#}")),
+                }
+            }
+            A::ArchiveThread(t) => {
+                self.call_toast(Request::ArchiveThread { id: t });
+                if matches!(self.screen(), Screen::Thread(x) if x == t) {
+                    self.back();
+                }
+            }
+            A::UnarchiveThread(t) => {
+                if let Some(p) = self.project.as_mut() {
+                    p.archived_count = p.archived_count.saturating_sub(1);
+                }
+                self.call_toast_err(Request::UnarchiveThread { id: t });
+            }
+            A::DeleteThread(t) => self.request_delete_thread(t),
+            A::OpenBoard => self.open_board(board::BoardTab::Tasks),
+            A::HandoffLead => {
+                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                    self.call_toast(Request::HandoffLead { project: pid });
+                }
+            }
+            A::OpenMailbox => self.open_board(board::BoardTab::Mailbox),
+            A::TogglePlanMode(t) => self.call_toast(Request::SetThreadPlanMode { thread: t, on: None }),
+            A::ApprovePlan(t) => self.call_toast(Request::ApprovePlan { thread: t }),
+            A::MoveThread(t, harness) => {
+                self.show_toast("Switching in place…".into());
+                self.call_toast(Request::SwitchThread { thread: t, harness: Some(harness), model: None });
+            }
+            A::InterruptThread(t) => self.call_toast_err(Request::InterruptThread { id: t }),
+        }
+    }
+
+    /// Delete a thread after a confirming second request within 3 s; threads with unapplied
+    /// changes say so and are deleted with `force` only on that second request.
+    pub(super) fn request_delete_thread(&mut self, t: i64) {
+        let row = self
+            .thread
+            .as_ref()
+            .filter(|s| s.id == t)
+            .and_then(|s| s.thread_row().cloned())
+            .or_else(|| self.project.as_ref().and_then(|p| p.thread_row(t).cloned()));
+        let Some(row) = row else { return };
+        let confirmed = self.pending_delete.is_some_and(|(id, at)| id == t && at.elapsed() < Duration::from_secs(3));
+        if !confirmed {
+            self.pending_delete = Some((t, std::time::Instant::now()));
+            let unapplied = crate::daemon::threads::has_unapplied_changes(&row);
+            self.show_toast(if unapplied {
+                format!("#{} has UNAPPLIED changes — run /remove again within 3s to discard them and delete it", row.number)
+            } else {
+                format!("Run /remove again within 3s to delete #{} (worktree, branch, transcript)", row.number)
+            });
+            return;
+        }
+        self.pending_delete = None;
+        let force = crate::daemon::threads::has_unapplied_changes(&row);
+        self.call_toast(Request::DeleteThread { id: t, force });
+        if matches!(self.screen(), Screen::Thread(x) if x == t) {
+            self.back();
         }
     }
 
@@ -462,6 +604,19 @@ impl App {
                     }
                     return;
                 }
+                if self.board.open {
+                    let a = self.board.on_key(k);
+                    self.board_act(a);
+                    return;
+                }
+                // Ctrl+T: the project's task board (from the project or any of its threads)
+                if k.code == KeyCode::Char('t')
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(self.screen(), Screen::Project(_) | Screen::Thread(_))
+                {
+                    self.open_board(board::BoardTab::Tasks);
+                    return;
+                }
                 if self.accounts.open {
                     let act = self.accounts.on_key(k);
                     self.accounts_act(act);
@@ -480,6 +635,14 @@ impl App {
                 if self.share_modal.open {
                     let act = self.share_modal.on_key(k);
                     self.share_act(act);
+                    return;
+                }
+                // Shift+↓ / Shift+↑: cycle between the lead and its active teammates
+                if k.modifiers.contains(KeyModifiers::SHIFT)
+                    && matches!(k.code, KeyCode::Down | KeyCode::Up)
+                    && matches!(self.screen(), Screen::Project(_) | Screen::Thread(_))
+                {
+                    self.cycle_agents(if k.code == KeyCode::Down { 1 } else { -1 });
                     return;
                 }
                 match self.screen() {
@@ -554,6 +717,11 @@ impl App {
                     }
                     return;
                 }
+                if self.board.open {
+                    let a = self.board.on_mouse(m);
+                    self.board_act(a);
+                    return;
+                }
                 if self.accounts.open {
                     let act = self.accounts.on_mouse(m);
                     self.accounts_act(act);
@@ -606,6 +774,10 @@ impl App {
             Event::Paste(s) => {
                 if self.palette.open {
                     self.palette.on_paste(&s);
+                    return;
+                }
+                if self.board.open {
+                    self.board.on_paste(&s);
                     return;
                 }
                 if self.accounts.open {
@@ -670,10 +842,127 @@ impl App {
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
             project::Action::NewThread { harness, task, model, effort } => self.project_call(
                 id,
-                Request::StartThread { project: id, harness, task, title: None, model, effort },
+                Request::StartThread { project: id, harness, task, title: None, model, effort, role: None, plan: false },
                 ProjectUpdate::None,
             ),
+            project::Action::ToggleLeadMode => self.call_toast(Request::SetLeadMode { project: id, mode: None }),
+            project::Action::InterruptLead => {
+                self.show_toast("Interrupting the lead…".into());
+                self.call_toast_err(Request::InterruptLead { project: id });
+            }
+            project::Action::ArchiveThread(t) => self.call_toast(Request::ArchiveThread { id: t }),
+            project::Action::StopThread(t) => self.call_toast_err(Request::StopThread { id: t }),
+            project::Action::OpenPr(t) => {
+                self.show_toast("Pushing and opening the pull request…".into());
+                self.call_toast(Request::OpenPr { id: t });
+            }
+            project::Action::CleanupMerged(t) => self.call_toast(Request::CleanupMerged { id: t }),
+            project::Action::CleanDisk => {
+                self.show_toast("Cleaning up this project's worktrees…".into());
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let req = Request::WorktreeGc { dry_run: false, prune_applied: true, strip_artifacts: true, project: Some(id) };
+                    let msg = match ipc::call_with_timeout(&req, Duration::from_secs(120)) {
+                        Ok(Response::GcReport(r)) => {
+                            let fmt = crate::daemon::worktree::format_bytes;
+                            format!("Freed {} ({} left; unapplied work kept)", fmt(r.freed_bytes), fmt(r.total_after_bytes))
+                        }
+                        Ok(_) => "Worktree cleanup done".into(),
+                        Err(e) => format!("Cleanup failed: {e:#}"),
+                    };
+                    let _ = tx.send(Msg::Toast(msg));
+                    if let Ok(Response::DiskUsage { bytes, worktrees }) = ipc::call(&Request::DiskUsage { project: id }) {
+                        let _ = tx.send(Msg::Usage(id, bytes, worktrees));
+                    }
+                });
+            }
         }
+    }
+
+    /// Shift+↓ / Shift+↑ on the project or a thread screen: move to the next / previous agent in
+    /// [lead, active teammates by number…], wrapping around.
+    pub(super) fn cycle_agents(&mut self, dir: i32) {
+        let Some(p) = self.project.as_ref() else { return };
+        let mut ring: Vec<Option<i64>> = vec![None];
+        let mut active: Vec<&crate::store::Thread> =
+            p.threads().iter().filter(|t| t.status != crate::store::ThreadStatus::Done).collect();
+        active.sort_by_key(|t| t.number);
+        ring.extend(active.iter().map(|t| Some(t.id)));
+        let cur = match self.screen() {
+            Screen::Thread(id) => ring.iter().position(|x| *x == Some(id)).unwrap_or(0),
+            _ => 0,
+        };
+        if ring.len() == 1 {
+            self.show_toast("No active teammates — the lead is on its own.".into());
+            return;
+        }
+        let n = ring.len() as i32;
+        let next = ((cur as i32 + dir) % n + n) % n;
+        let target = ring[next as usize];
+        if matches!(self.screen(), Screen::Thread(_)) {
+            self.back();
+        }
+        if let Some(id) = target {
+            self.open_thread(id);
+        }
+    }
+
+    /// Open the Ctrl+T overlay for the current project and load its board and mailbox.
+    pub(super) fn open_board(&mut self, tab: board::BoardTab) {
+        let Some(pid) = self.project.as_ref().map(|p| p.id) else { return };
+        self.board.open_for(pid, tab);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let tasks = ipc::call(&Request::ListTasks { project: pid });
+            let mail = ipc::call(&Request::ListMail { project: pid });
+            let r = match (tasks, mail) {
+                (Ok(Response::Tasks(t)), Ok(Response::Mail(m))) => Ok((t, m)),
+                (Err(e), _) | (_, Err(e)) => Err(format!("{e:#}")),
+                _ => Err("unexpected reply from the daemon".to_string()),
+            };
+            let _ = tx.send(Msg::BoardLoaded(pid, r));
+        });
+    }
+
+    pub(super) fn board_act(&mut self, a: board::BoardAction) {
+        let Some(pid) = self.board.project else { return };
+        match a {
+            board::BoardAction::None => {}
+            board::BoardAction::Close => self.board.close(),
+            board::BoardAction::AddTask { title, depends_on } => {
+                self.call_toast_err(Request::AddTask { project: pid, title, detail: None, depends_on, assignee: None })
+            }
+            board::BoardAction::SetStatus { number, status } => self.call_toast_err(Request::UpdateTask {
+                project: pid,
+                number,
+                patch: crate::daemon::tasks::TaskPatch { status: Some(status), ..Default::default() },
+            }),
+            board::BoardAction::Delete(number) => self.call_toast_err(Request::DeleteTask { project: pid, number }),
+            board::BoardAction::SendMail { to, text } => self.call_toast_err(Request::SendMail { project: pid, to, text }),
+        }
+    }
+
+    /// Run `req` in the background and show its `Note` (or error) as a toast.
+    pub(super) fn call_toast(&self, req: Request) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match ipc::call_with_timeout(&req, Duration::from_secs(60)) {
+                Ok(Response::Note(n)) => n,
+                Ok(_) => "Done.".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = tx.send(Msg::Toast(msg));
+        });
+    }
+
+    /// Run `req` in the background; only an error is shown (as a toast).
+    pub(super) fn call_toast_err(&self, req: Request) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = ipc::call_with_timeout(&req, Duration::from_secs(60)) {
+                let _ = tx.send(Msg::Toast(format!("{e:#}")));
+            }
+        });
     }
 
     pub(super) fn thread_act(&mut self, a: thread::Action) {
@@ -696,6 +985,16 @@ impl App {
                 });
             }
             thread::Action::Slash(cmd) => self.run_slash_command(cmd),
+            thread::Action::Interrupt => {
+                self.show_toast("Interrupting… (Esc again to go back)".into());
+                self.call_toast_err(Request::InterruptThread { id });
+            }
+            thread::Action::Stop => self.call_toast_err(Request::StopThread { id }),
+            thread::Action::TogglePlan => self.call_toast(Request::SetThreadPlanMode { thread: id, on: None }),
+            thread::Action::SetModel(model) if self.thread.as_ref().and_then(|t| t.thread_row()).is_some_and(|t| t.status == crate::store::ThreadStatus::Working) => {
+                // a running thread switches in place and continues on the new model
+                self.call_toast(Request::SwitchThread { thread: id, harness: None, model: Some(model.unwrap_or_else(|| "default".into())) });
+            }
             thread::Action::SetModel(model) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
@@ -740,11 +1039,58 @@ impl App {
             "remotes" => self.run_palette_action(A::ManageRemotes),
             "sidebar" => self.run_palette_action(A::ToggleSidebar),
             "setup" => self.run_palette_action(A::OpenSetup),
-            "handoff" => self.run_palette_action(A::HandoffThread),
+            "handoff" => match (self.screen(), self.project.as_ref().map(|p| p.id)) {
+                (Screen::Thread(_), _) => self.run_palette_action(A::HandoffThread),
+                (_, Some(pid)) => self.call_toast(Request::HandoffLead { project: pid }),
+                _ => {}
+            },
             "copy" => self.run_palette_action(A::CopyLastReply),
             "clean" => self.run_palette_action(A::CleanWorktrees),
             "back" => self.run_palette_action(A::BackToProject),
-            "quit" => self.run_palette_action(A::Quit),
+            "lead" => self.run_palette_action(A::ToggleLeadMode),
+            "tasks" | "board" => self.run_palette_action(A::OpenBoard),
+            "mail" | "mailbox" => self.run_palette_action(A::OpenMailbox),
+            "pr" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.show_toast("Pushing and opening the pull request…".into());
+                    self.call_toast(Request::OpenPr { id: t });
+                }
+            }
+            "cleanup" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.call_toast(Request::CleanupMerged { id: t });
+                }
+            }
+            "plan" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.run_palette_action(A::TogglePlanMode(t));
+                }
+            }
+            "approve" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.run_palette_action(A::ApprovePlan(t));
+                }
+            }
+            "archive-done" => self.run_palette_action(A::ArchiveFinished),
+            "archived" => self.run_palette_action(A::ShowArchived),
+            "archive" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.run_palette_action(A::ArchiveThread(t));
+                }
+            }
+            "remove" => {
+                if let Some(t) = self.thread.as_ref().map(|t| t.id) {
+                    self.run_palette_action(A::DeleteThread(t));
+                }
+            }
+            "interrupt" => {
+                if let (Screen::Thread(_), Some(t)) = (self.screen(), self.thread.as_ref().map(|t| t.id)) {
+                    self.run_palette_action(A::InterruptThread(t));
+                } else if self.project.is_some() {
+                    self.project_act(project::Action::InterruptLead);
+                }
+            }
+            "quit" | "exit" => self.run_palette_action(A::Quit),
             "delete" => {
                 if let Some(pid) = self.project.as_ref().map(|p| p.id) {
                     self.run_palette_action(A::DeleteProject(pid));

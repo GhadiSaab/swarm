@@ -130,6 +130,12 @@ impl App {
         match a {
             peer_thread::PeerThreadAction::None => {}
             peer_thread::PeerThreadAction::Back => self.back(),
+            peer_thread::PeerThreadAction::RequestDiff => {
+                if let Some(id) = self.peer_thread.as_ref().map(|p| p.id) {
+                    self.show_toast("Asking your teammate for the diff…".into());
+                    self.call_toast_err(Request::RequestPeerDiff { id });
+                }
+            }
         }
     }
 

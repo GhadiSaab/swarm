@@ -68,7 +68,7 @@ pub fn filter_slash(commands: &[SlashCommand], query: &str) -> Vec<usize> {
 #[derive(Default)]
 pub struct SlashMenu {
     selected: usize,
-    dismissed: bool,
+    pub(crate) dismissed: bool,
 }
 
 impl SlashMenu {

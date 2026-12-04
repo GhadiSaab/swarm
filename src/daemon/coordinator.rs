@@ -10,7 +10,7 @@
 //! runs are batched into one report turn that runs when it ends.
 use super::State;
 use crate::agent::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
-use crate::config::Config;
+use crate::config::{Config, LeadMode};
 use crate::ipc::{Event, HarnessChoice, MessageView};
 use crate::store::{Project, Role, Store, Thread};
 use anyhow::{anyhow, bail, Result};
@@ -41,6 +41,10 @@ pub struct PromptContext<'a> {
     pub provisional_name: bool,
     /// discovered + configured models per harness id (optional; falls back to config defaults)
     pub harness_models: Option<&'a HashMap<String, Vec<String>>>,
+    /// how the lead works right now (Active Lead in the repo, or Delegate-only)
+    pub lead_mode: LeadMode,
+    /// the task board's open tasks, one per line
+    pub board: Option<&'a str>,
 }
 
 /// The instructions a new coordinator session starts with.
@@ -77,14 +81,45 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
     } else {
         ctx.threads
             .iter()
-            .map(|t| format!("#{} \"{}\" on {}: {}", t.number, t.title, t.harness, t.status.label()))
+            .map(|t| {
+                let name = t.role.as_ref().map(|r| format!(" (@{r})")).unwrap_or_default();
+                format!("#{} \"{}\" on {}: {}{name}", t.number, t.title, t.harness, t.status.label())
+            })
             .collect::<Vec<_>>()
             .join("; ")
     };
+    let (intro, edit_rule) = match ctx.lead_mode {
+        LeadMode::Active => (
+            format!(
+                "You are the tech lead (\"@lead\") of the swarm project \"{name}\", in **Active Lead** mode. You work \
+                 inside the project folder {folder}: read files, run safe checks yourself (git and gh queries, builds, \
+                 tests, lints), and make small, focused direct edits when that is quicker than a thread and no active \
+                 thread owns those files. Delegate parallel, long, or heavy work to threads.",
+                name = project.name,
+                folder = project.folder.display(),
+            ),
+            "- Direct edits: only small, self-contained changes (a typo, a config value, a one-function fix) to \
+               files no active thread is changing — swarm refuses edits to files a working thread owns; send those \
+               changes to that thread with `message_thread`. Never run commands that install, delete, push, or \
+               rewrite history; such requests are refused with a reason — read it, adapt, and keep going."
+                .to_string(),
+        ),
+        LeadMode::Delegate => (
+            format!(
+                "You are the tech lead (\"@lead\") of the swarm project \"{name}\", in **Delegate** mode. The project \
+                 folder is {folder}: read files there by their absolute path to investigate, plan, and review, and \
+                 never change anything in it (your own working folder is a scratch space, not the project).",
+                name = project.name,
+                folder = project.folder.display(),
+            ),
+            "- You never edit, create or delete project files and never run commands that change anything: you \
+               orchestrate and delegate all implementation to threads. Such permission requests are refused with \
+               a reason — read it, adapt, and keep going."
+                .to_string(),
+        ),
+    };
     let mut p = format!(
-        "You are the tech-lead coordinator of the swarm project \"{name}\". The project folder is {folder}: read \
-         files there by their absolute path to investigate, plan, and review, and never change anything in it (your \
-         own working folder is a scratch space, not the project).\n\
+        "{intro}\n\
          \n\
          How you work, like an active tech lead:\n\
          - Answer questions, architecture comparisons, code explanations, estimates, and debugging analysis directly \
@@ -97,8 +132,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            or call `start_thread` when the subject is new. Two independent tasks get two threads. When an existing \
            thread is interrupted or stopped in NeedsYou (e.g. after a restart or timeout), resume it with \
            `message_thread` instead of calling `start_thread` to redo its work from scratch.\n\
-         - You never edit, create or delete project files and never run commands that change anything. Such \
-           permission requests are rejected.\n\
+         {edit_rule}\n\
          - Reply concisely when you hand something off (\"started #2 Offline mode on Codex — plan: …\", \"sent to \
            #2 Offline mode\"). Never wait for or poll a thread after starting it: its report or check-in comes back \
            to you here automatically.\n\
@@ -121,7 +155,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            on another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
          \n\
          Your tools (swarm MCP server):\n\
-         - start_thread(title, harness, task, model?, readonly?): new thread. title = 2-5 words naming the \
+         - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?): new thread. title = 2-5 words naming the \
            subject; harness = one of the agent ids below; task = complete, self-contained technical spec (the \
            thread sees nothing else); model = exact model id from that agent's listed models (never invent one; \
            omit to use its default). readonly = true for threads that only read and report (research, \
@@ -136,12 +170,31 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            Use it when the user asks you to remember something, or for a durable fact about the project.\n\
          - rename_project(name): give the project a short human name.\n\
          \n\
+         Your team: every thread has a name (start_thread(name=…)), so you can say @backend instead of #3 \
+         anywhere a thread is expected. send_message(to, text) messages @name, #N, or @all (broadcast); \
+         read_mailbox() shows the roster and recent team messages — all of it is visible in the chat.\n\
+         Task board (the user opens it with Ctrl+T): for multi-part work, add_task(title, detail?, depends_on?, \
+         assignee?) builds the plan as tasks with dependencies; list_tasks(), update_task(task_id, …), \
+         delete_task(task_id) maintain it. Teammates that finish a task automatically claim the next ready one \
+         (pending, dependencies done) without double-claiming, so you don't hand-feed every step.\n\
+         Plan approval: start_thread(plan=true) for risky or complex changes — the thread researches read-only and \
+         proposes a plan; approve it with approve_plan(thread_id, note?) or send it back with \
+         reject_plan(thread_id, feedback). Escalate to the user only when it needs a human decision.\n\
+         - open_pr(thread_id): ship a finished thread as a pull request (push + open/update PR) instead of Apply, \
+           when the user wants PRs.\n\
+         - inspect_thread(thread_id): peek at a running thread mid-turn (live output, current tool, idle time, \
+           tool failures, provider retries) to diagnose slow or stuck work without waiting for its report.\n\
+         - switch_thread(thread_id, harness?, model?, reason?): move a thread to another model/agent in place \
+           (same branch, worktree, history; automatic context handoff) — e.g. when it stalls or keeps retrying.\n\
+         - archive_thread(thread_id): when the user asks to clean up, archive a finished/dead thread (or \"done\" \
+           for all finished ones, \"stale\" to include errored/interrupted ones). delete_thread(thread_id, force?) \
+           removes one for good (worktree, branch, transcript) — only when the user asks to delete.\n\
+         \n\
          Picking a thread's agent: when the message starts with a line like \"[user named harness: copilot]\", the \
          user named that agent: use it for the work they tied it to. Explicit mentions like \"with codex\" or \
          \"on copilot\" always win over the routing rules. Routing rules otherwise: {rules}\n\
          Available agents (id (name)): {harnesses}.\n\
          Threads in this project: {thread_list}.",
-        name = project.name,
         folder = project.folder.display(),
         max_hops = cfg.defaults.max_auto_hops,
         rules = cfg.routing_rules,
@@ -163,6 +216,10 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
             };
             p.push_str(&format!("- {} \"{}\" on {}: {}{touched}\n", pt.ref_label(), pt.title, pt.harness, state));
         }
+    }
+    if let Some(b) = ctx.board.map(str::trim).filter(|b| !b.is_empty()) {
+        p.push_str("\n\nTask board:\n");
+        p.push_str(b);
     }
     if let Some(m) = ctx.memory.map(str::trim).filter(|m| !m.is_empty()) {
         p.push_str("\n\nProject memory (saved with update_memory):\n");
@@ -301,6 +358,10 @@ struct Slot {
     worker: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Turn>>>,
     /// last cumulative (total_tokens, cached_tokens) reported by the current live coordinator session
     last_cum_usage: Mutex<(u64, u64)>,
+    /// lead mode the live agent was started in (its cwd and permissions depend on it)
+    mode: Mutex<Option<LeadMode>>,
+    /// the user interrupted the running lead turn (Esc)
+    interrupted: AtomicBool,
 }
 
 /// What a coordinator turn carries.
@@ -309,6 +370,27 @@ enum Turn {
     User { message_id: i64, text: String },
     /// every report waiting in `Slot::reports` when the turn starts
     Reports,
+    /// distill the lead's session into a handoff summary, then start fresh from it
+    Handoff,
+}
+
+const LEAD_HANDOFF_PROMPT: &str = "Your session is getting heavy, so it will be reset. Write a crisp handoff summary \
+    for your fresh session so it continues seamlessly: the user's goals and decisions, each thread's state (by number \
+    and name) and what is pending, the task board, open questions, and what you intend to do next. Do not call any \
+    tools — just write the summary.";
+
+/// `$XDG_DATA_HOME/swarm/projects/<id>/lead-handoff.md`: the last lead handoff summary.
+pub fn handoff_file(project: i64) -> std::path::PathBuf {
+    crate::paths::project_dir(&project.to_string()).join("lead-handoff.md")
+}
+
+/// Hand the lead off to a fresh session: it writes a summary, its session is dropped, and the
+/// next session starts from that summary (instead of a long replayed history).
+pub fn handoff_lead(st: &Arc<State>, project: i64) -> Result<String> {
+    st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
+    note(st, project, "↺ Preparing a handoff summary for a fresh lead session…");
+    queue_turn(st, project, Turn::Handoff);
+    Ok("The lead is writing its handoff summary; its next message starts a fresh session.".into())
 }
 
 #[derive(Default)]
@@ -650,7 +732,17 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
     while let Some(turn) = rx.recv().await {
         {
             let _turn = slot.turn.lock().await;
+            if matches!(turn, Turn::Handoff) {
+                run_handoff(&st, &slot, project).await;
+                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                drop(_turn);
+                if slot.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    publish(&st, Event::CoordinatorBusy { project, busy: false });
+                }
+                continue;
+            }
             let job = match turn {
+                Turn::Handoff => None,
                 Turn::User { message_id, text } => Some((message_id, text, false)),
                 Turn::Reports => {
                     slot.report_turn_queued.store(false, Ordering::SeqCst);
@@ -740,6 +832,58 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
         if slot.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
             publish(&st, Event::CoordinatorBusy { project, busy: false });
         }
+    }
+}
+
+/// One handoff turn: ask the live lead for its summary, save it, drop the session.
+async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
+    let Ok(p) = st.db().project(project) else { return };
+    if p.acp_session_id.is_none() && slot.agent.lock().unwrap().is_none() {
+        note(st, project, "The lead has no session to hand off yet.");
+        return;
+    }
+    let r: Result<String> = async {
+        let (agent, _) = agent_for(st, slot, &p).await?;
+        let mut rx = agent.events();
+        let mut summary = String::new();
+        let turn = agent.prompt(LEAD_HANDOFF_PROMPT.to_string());
+        tokio::pin!(turn);
+        let mut done = false;
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(AgentEvent::Text(t)) => summary.push_str(&t),
+                    Ok(AgentEvent::TurnEnded { .. }) | Ok(AgentEvent::Exited { .. }) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                    _ => {}
+                },
+                r = &mut turn, if !done => { r?; done = true; }
+                _ = tokio::time::sleep(Duration::from_secs(2)), if done => break,
+            }
+        }
+        Ok(summary)
+    }
+    .await;
+    match r {
+        Ok(summary) if !summary.trim().is_empty() => {
+            let f = handoff_file(project);
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(&f, summary.trim());
+            if let Some(a) = slot.agent.lock().unwrap().take() {
+                tokio::spawn(async move { a.shutdown().await });
+            }
+            let _ = st.db().conn.execute(
+                "UPDATE projects SET acp_session_id = NULL WHERE id = ?1",
+                [project],
+            );
+            post(st, project, None, Role::Coordinator, &format!("↺ Handoff summary for my fresh session:\n\n{}", summary.trim()));
+            note(st, project, "↺ Lead handed off: its next message starts a fresh, light session from this summary.");
+        }
+        Ok(_) => note(st, project, "Lead handoff failed: it wrote no summary."),
+        Err(e) => note(st, project, &format!("Lead handoff failed: {e:#}")),
     }
 }
 
@@ -855,6 +999,143 @@ pub fn set_coordinator_effort(st: &State, project: i64, effort: Option<&str>) ->
     Ok(())
 }
 
+/// Interrupt the lead's running turn (Esc on the project screen). Queued turns still run.
+pub fn interrupt(st: &State, project: i64) -> Result<()> {
+    let slot = st.coordinators.slots.lock().unwrap().get(&project).cloned();
+    let Some(slot) = slot.filter(|s| s.queued.load(Ordering::SeqCst) > 0) else {
+        bail!("the lead isn't working right now");
+    };
+    let agent = slot.agent.lock().unwrap().clone();
+    let Some(agent) = agent else {
+        bail!("the lead is still starting — try again in a moment");
+    };
+    slot.interrupted.store(true, Ordering::SeqCst);
+    agent.cancel();
+    Ok(())
+}
+
+/// The project's effective lead mode: its own setting, else the config default. A coordinator
+/// that runs on a remote host has no local checkout, so it always delegates.
+pub fn lead_mode(st: &State, project: &Project) -> LeadMode {
+    let cfg = st.cfg();
+    if !can_be_active_lead(cfg.harness(&project.coordinator)) {
+        return LeadMode::Delegate;
+    }
+    project.lead_mode.unwrap_or(cfg.defaults.lead_mode)
+}
+
+/// Active Lead needs a local agent whose every write swarm sees and decides; anything else
+/// (remote hosts, agents that edit their folder without asking) only delegates.
+fn can_be_active_lead(def: Option<&crate::config::HarnessDef>) -> bool {
+    def.is_some_and(|h| !h.is_remote() && h.writes_are_gated())
+}
+
+/// Switch the project's lead between Active Lead and Delegate mode. The lead restarts in its new
+/// folder with new permissions at its next turn; the conversation carries over from the chat.
+pub fn set_lead_mode(st: &State, project: i64, mode: LeadMode) -> Result<LeadMode> {
+    let (p, effective_before) = {
+        let p = st.db().project(project).map_err(|_| anyhow!("no project {project}"))?;
+        let before = lead_mode(st, &p);
+        (p, before)
+    };
+    if mode == LeadMode::Active {
+        let cfg = st.cfg();
+        let def = cfg.harness(&p.coordinator);
+        if def.is_some_and(|h| h.is_remote()) {
+            bail!("the lead runs on a remote host, so it can only delegate (Active Lead needs the local checkout)");
+        }
+        if !can_be_active_lead(def) {
+            let name = def.map(|h| h.name.clone()).unwrap_or_else(|| p.coordinator.clone());
+            bail!(
+                "{name} may change files without asking, so it can only delegate — pick Claude, Codex, or Copilot as \
+                 the lead for Active Lead mode (or set `gated_writes = true` on it if it always asks)"
+            );
+        }
+    }
+    st.db().conn.execute(
+        "UPDATE projects SET lead_mode = ?1 WHERE id = ?2",
+        params![mode.as_str(), project],
+    )?;
+    if effective_before != mode {
+        // its working folder changes, so its session can't be resumed: the chat transcript seeds a new one
+        st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project])?;
+        let slot = st.coordinators.slot(project);
+        if slot.queued.load(Ordering::SeqCst) == 0 {
+            if let Some(a) = slot.agent.lock().unwrap().take() {
+                tokio::spawn(async move { a.shutdown().await });
+            }
+        }
+        publish(st, Event::LeadModeChanged { project, mode });
+        let msg = match mode {
+            LeadMode::Active => "Lead is now in Active Lead mode: it works in the project folder, runs safe checks, \
+                                 and makes small edits to files no thread owns.",
+            LeadMode::Delegate => "Lead is now in Delegate mode: it only plans and orchestrates, and delegates all \
+                                   implementation to threads.",
+        };
+        note(st, project, msg);
+    }
+    Ok(mode)
+}
+
+/// Lexically normalize `p` (resolve `.` and `..` without touching the filesystem).
+fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Who owns `path` for an Active Lead edit: a working (or waiting) thread whose recorded changes
+/// include it, or "outside the project folder". `None` = the lead may edit it.
+pub fn file_owner(st: &State, project: i64, folder: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    let folder = normalize(folder);
+    let abs = normalize(&if path.is_absolute() { path.to_path_buf() } else { folder.join(path) });
+    let Ok(rel) = abs.strip_prefix(&folder) else {
+        return Some("nobody in this project — it is outside the project folder".into());
+    };
+    if rel.components().next().is_some_and(|c| c.as_os_str() == ".git") {
+        return Some("git itself (.git is off limits)".into());
+    }
+    let threads = st.db().threads(project).ok()?;
+    for t in threads {
+        if t.status == crate::store::ThreadStatus::Done {
+            continue;
+        }
+        if super::worktree::Kind::parse(t.kind.as_deref()) == super::worktree::Kind::Direct {
+            continue;
+        }
+        let mut files = crate::share::changed_file_paths(t.changes.as_deref());
+        if t.status == crate::store::ThreadStatus::Working {
+            // a working thread's edits of this turn aren't recorded yet: look at its tree now
+            if let Some(wd) = super::threads::workdir_of_thread(&t) {
+                if let Ok(live) = super::worktree::diff(&wd) {
+                    files.extend(live.into_iter().map(|d| d.path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        if files.iter().any(|f| std::path::Path::new(f) == rel) {
+            return Some(format!("active thread #{} \"{}\"", t.number, t.title));
+        }
+    }
+    None
+}
+
+fn owner_check(st: &Arc<State>, project: i64, folder: std::path::PathBuf) -> crate::agent::OwnerCheck {
+    let weak = Arc::downgrade(st);
+    crate::agent::OwnerCheck(Arc::new(move |path: &std::path::Path| match weak.upgrade() {
+        Some(st) => file_owner(&st, project, &folder, path),
+        None => Some("nobody — swarm is shutting down".into()),
+    }))
+}
+
 /// The streaming coordinator reply: inserted on the first text, rewritten as it grows.
 struct Reply {
     project: i64,
@@ -960,7 +1241,8 @@ fn shim_spec(project: i64) -> Result<McpServerSpec> {
 
 /// The project's live agent, started (and its session resumed or created) when needed.
 /// Returns it and whether the session is new (needs the instructions).
-async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<AgentHandle>, bool)> {
+async fn agent_for(st: &Arc<State>, slot: &Slot, project: &Project) -> Result<(Arc<AgentHandle>, bool)> {
+    let mode = lead_mode(st, project);
     let (mut def, acp_settings) = {
         let cfg = st.cfg();
         let def = cfg
@@ -984,6 +1266,7 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
             && a.harness().id == project.coordinator
             && a.harness().model == def.model
             && a.harness().effort == def.effort
+            && *slot.mode.lock().unwrap() == Some(mode)
         {
             return Ok((a, false));
         }
@@ -998,8 +1281,13 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
         )));
     }
     // (no read-only session mode: codex's cancels MCP tool calls, so the coordinator
-    // couldn't start threads; its own working folder keeps the project safe instead)
-    let opts = AgentOptions::from_settings(&acp_settings, Permissions::Coordinator);
+    // couldn't start threads; Delegate mode's own working folder keeps the project safe instead,
+    // and Active Lead edits are checked file by file against thread ownership)
+    let opts = match mode {
+        LeadMode::Delegate => AgentOptions::from_settings(&acp_settings, Permissions::Coordinator),
+        LeadMode::Active => AgentOptions::from_settings(&acp_settings, Permissions::Lead)
+            .with_owner(owner_check(st, project.id, project.folder.clone())),
+    };
     // the coordinator runs in a folder of its own, not in the project: some agents (codex)
     // write inside their working folder without asking. It reads the project by absolute path.
     let home = if let Some(host) = def.host.clone().filter(|h| !h.trim().is_empty()) {
@@ -1012,6 +1300,8 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
         .map_err(|e| anyhow!("{e}"))??;
         let abs = abs.lines().last().unwrap_or(&rdir).trim().to_string();
         std::path::PathBuf::from(if abs.is_empty() { rdir } else { abs })
+    } else if mode == LeadMode::Active && project.folder.is_dir() {
+        project.folder.clone()
     } else {
         let local = crate::paths::project_dir(&project.id.to_string()).join("coordinator");
         std::fs::create_dir_all(&local)?;
@@ -1035,6 +1325,7 @@ async fn agent_for(st: &State, slot: &Slot, project: &Project) -> Result<(Arc<Ag
     st.record_models(&project.coordinator, agent.discovered_models());
     let agent = Arc::new(agent);
     *slot.last_cum_usage.lock().unwrap() = (0, 0);
+    *slot.mode.lock().unwrap() = Some(mode);
     *slot.agent.lock().unwrap() = Some(agent.clone());
     Ok((agent, fresh))
 }
@@ -1065,6 +1356,15 @@ fn record_coordinator_usage(
     if dtot == 0 && dcached == 0 && cost <= 0.0 {
         return;
     }
+    let cost = if cost > 0.0 {
+        cost
+    } else {
+        let model = st.db().project(project).ok().and_then(|p| {
+            p.coordinator_model.or_else(|| st.cfg().harness(&p.coordinator).and_then(|h| h.model.clone()))
+        });
+        // the lead's output tokens aren't split out here: price everything uncached as input
+        st.cfg().estimate_cost(model.as_deref(), dtot.saturating_sub(dcached), dcached, 0).unwrap_or(0.0)
+    };
     let r = st.db().conn.execute(
         "UPDATE projects SET coordinator_tokens_total = coordinator_tokens_total + ?1, coordinator_tokens_cached = coordinator_tokens_cached + ?2, coordinator_cost_usd = coordinator_cost_usd + ?3 WHERE id = ?4",
         params![dtot as i64, dcached as i64, cost.max(0.0), project],
@@ -1089,7 +1389,7 @@ fn has_provisional_name(store: &Store, project: &Project) -> bool {
 
 /// `message_id`: the user message, or the first report of a report turn (the
 /// transcript of a new session stops before it).
-async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, text: String, reports: bool) -> Result<()> {
+async fn run_turn(st: &Arc<State>, slot: &Slot, project_id: i64, message_id: i64, text: String, reports: bool) -> Result<()> {
     let (project, threads, peer_threads, provisional) = {
         let db = st.db();
         let p = db.project(project_id)?;
@@ -1132,6 +1432,7 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     let prompt = if fresh {
         let history = transcript(&st.db(), project_id, message_id)?;
         let memory = read_memory(project_id);
+        let board = super::tasks::summary(st, project_id);
         let harness_models: HashMap<String, Vec<String>> = {
             let cfg = st.cfg();
             cfg.harnesses.iter().map(|h| (h.id.clone(), st.models_for(&h.id))).collect()
@@ -1142,11 +1443,17 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
             memory: memory.as_deref(),
             provisional_name: provisional,
             harness_models: Some(&harness_models),
+            lead_mode: lead_mode(st, &project),
+            board: board.as_deref(),
         };
         let mut p = {
             let cfg = st.cfg();
             system_prompt(&project, &cfg, &ctx)
         };
+        if let Some(h) = std::fs::read_to_string(handoff_file(project_id)).ok().filter(|h| !h.trim().is_empty()) {
+            p.push_str("\n\nHandoff summary from your previous session (it was reset to stay light):\n");
+            p.push_str(h.trim());
+        }
         if !history.is_empty() {
             p.push_str("\n\nConversation so far (oldest first):\n");
             p.push_str(&history);
@@ -1164,39 +1471,85 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
     let mut failed_tools: Vec<String> = Vec::new();
     let mut ran_tool = false;
     let mut exited = false;
-    let turn = agent.prompt(prompt);
-    tokio::pin!(turn);
-    let mut turn_result: Option<Result<()>> = None;
-    loop {
-        tokio::select! {
-            ev = rx.recv() => match ev {
-                Ok(AgentEvent::Text(t)) => reply.push(st, &t),
-                Ok(AgentEvent::ToolCall { title, status }) => {
-                    ran_tool = true;
-                    reply.mark_tool_break();
-                    let title = title.trim().to_string();
-                    if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
-                        failed_tools.push(title);
+    let mut denials = super::denials::Denials::default();
+    let mut continuations: u32 = 0;
+    let mut interrupted = false;
+    slot.interrupted.store(false, Ordering::SeqCst);
+    let mut next_prompt = Some(prompt);
+    while let Some(prompt) = next_prompt.take() {
+        let mut stop_reason: Option<String> = None;
+        let turn = agent.prompt(prompt);
+        tokio::pin!(turn);
+        let mut turn_result: Option<Result<()>> = None;
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(AgentEvent::Text(t)) => reply.push(st, &t),
+                    Ok(AgentEvent::ToolCall { title, status }) => {
+                        ran_tool = true;
+                        reply.mark_tool_break();
+                        let title = title.trim().to_string();
+                        if status == "failed" && !title.is_empty() && !failed_tools.contains(&title) {
+                            failed_tools.push(title);
+                        }
                     }
-                }
-                Ok(AgentEvent::Usage { total_tokens, cached_tokens, cost_usd, cumulative, .. }) => {
-                    record_coordinator_usage(st, slot, project_id, total_tokens, cached_tokens, cost_usd, cumulative);
-                }
-                Ok(AgentEvent::Error(e)) => problems.push(e),
-                Ok(AgentEvent::TurnEnded { .. }) => break,
-                Ok(AgentEvent::Exited { error }) => {
-                    exited = true;
-                    problems.extend(error);
-                    break;
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            },
-            r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
-            // the turn finished but no terminal event arrived (agent died mid-turn)
-            _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+                    Ok(AgentEvent::PolicyDenied { title, reason }) => {
+                        reply.mark_tool_break();
+                        if agent.denial_needs_steer() {
+                            let (a, r) = (agent.clone(), format!("[swarm] {reason}"));
+                            tokio::spawn(async move {
+                                let _ = a.steer(&r).await;
+                            });
+                        }
+                        denials.push(title, reason);
+                    }
+                    Ok(AgentEvent::Usage { total_tokens, cached_tokens, cost_usd, cumulative, .. }) => {
+                        record_coordinator_usage(st, slot, project_id, total_tokens, cached_tokens, cost_usd, cumulative);
+                    }
+                    Ok(AgentEvent::Error(e)) => problems.push(e),
+                    Ok(AgentEvent::TurnEnded { stop_reason: r }) => {
+                        stop_reason = Some(r);
+                        break;
+                    }
+                    Ok(AgentEvent::Exited { error }) => {
+                        exited = true;
+                        problems.extend(error);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                r = &mut turn, if turn_result.is_none() => turn_result = Some(r),
+                // the turn finished but no terminal event arrived (agent died mid-turn)
+                _ = tokio::time::sleep(Duration::from_secs(2)), if turn_result.is_some() => break,
+            }
         }
+        if turn_result.is_none() && !exited {
+            if let Ok(r) = tokio::time::timeout(Duration::from_secs(2), &mut turn).await {
+                turn_result = Some(r);
+            }
+        }
+        if let Some(Err(e)) = &turn_result {
+            let e = format!("{e:#}");
+            if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
+                problems.push(e);
+            }
+        }
+        interrupted = slot.interrupted.swap(false, Ordering::SeqCst);
+        if !exited
+            && !agent.has_exited()
+            && super::denials::should_continue(&denials, interrupted, stop_reason.as_deref(), &problems, continuations)
+        {
+            continuations += 1;
+            problems.clear();
+            reply.mark_tool_break();
+            next_prompt = Some(denials.continue_prompt());
+        }
+    }
+    if interrupted {
+        // the user stopped this turn on purpose: not an error
+        problems.retain(|p| !super::denials::is_false_cancel(None, std::slice::from_ref(p)));
     }
     reply.finish(st);
     // Persist session id learned during the turn (e.g. Claude stream-json emits session_id on Turn 1).
@@ -1208,15 +1561,13 @@ async fn run_turn(st: &State, slot: &Slot, project_id: i64, message_id: i64, tex
                 .execute("UPDATE projects SET acp_session_id = ?1 WHERE id = ?2", params![sid, project_id]);
         }
     }
-    if let Some(Err(e)) = turn_result {
-        let e = format!("{e:#}");
-        if !problems.iter().any(|p| e.contains(p.as_str()) || p.contains(e.as_str())) {
-            problems.push(e);
-        }
-    }
     if exited || agent.has_exited() {
         // the next message starts it again (resuming the session where possible)
         slot.agent.lock().unwrap().take();
+    }
+    if interrupted && !exited {
+        note(st, project_id, "⏸ Lead interrupted.");
+        return Ok(());
     }
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
@@ -1256,6 +1607,7 @@ mod tests {
             coordinator_tokens_total: 0,
             coordinator_tokens_cached: 0,
             coordinator_cost_usd: 0.0,
+            lead_mode: None,
         };
         let ctx = PromptContext {
             threads: &[],
@@ -1263,9 +1615,12 @@ mod tests {
             memory: Some("this repo is a demo"),
             provisional_name: true,
             harness_models: None,
+            lead_mode: LeadMode::Delegate,
+            board: None,
         };
         let s = system_prompt(&p, &cfg, &ctx);
-        assert!(s.contains("tech-lead coordinator"));
+        assert!(s.contains("tech lead"));
+        assert!(s.contains("Delegate"));
         assert!(s.contains("never change anything in it"));
         assert!(s.contains("forward related work to the thread already on that subject"));
         assert!(s.contains("call `start_thread` when the subject is new"));
@@ -1284,8 +1639,26 @@ mod tests {
         assert!(s.contains("default: gpt-6.2-sol"));
         assert!(s.contains("resume it with `message_thread`"));
         assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
-        let ctx = PromptContext { threads: &[], peer_threads: &[], memory: None, provisional_name: false, harness_models: None };
-        assert!(!system_prompt(&p, &cfg, &ctx).contains("rename_project with"));
+        let ctx = PromptContext {
+            threads: &[],
+            peer_threads: &[],
+            memory: None,
+            provisional_name: false,
+            harness_models: None,
+            lead_mode: LeadMode::Active,
+            board: Some("T1 [pending] Add login form"),
+        };
+        let active = system_prompt(&p, &cfg, &ctx);
+        assert!(!active.contains("rename_project with"));
+        assert!(active.contains("Active Lead"));
+        assert!(active.contains("inside the project folder /tmp/demo"));
+        assert!(active.contains("no active thread owns those files"));
+        assert!(active.contains("T1 [pending] Add login form"));
+        assert!(active.contains("@all"));
+        assert!(!active.contains("never change anything in it"));
+        for t in crate::agent::SWARM_TOOLS {
+            assert!(active.contains(t), "active prompt lacks {t}");
+        }
     }
 
     #[test]

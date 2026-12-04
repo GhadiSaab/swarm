@@ -158,6 +158,88 @@ enum CtlCmd {
     ThreadEffort { project: String, number: i64, effort: String },
     /// Distill thread #<number>'s context into a crisp handoff summary and reset its session cleanly
     Handoff { project: String, number: i64 },
+    /// Switch a project's lead mode: active (works in the repo, safe checks, small edits) | delegate | toggle
+    LeadMode { project: String, mode: String },
+    /// Archive thread #<number> (stops it; hidden from sidebar and lead; messaging it brings it back)
+    Archive { project: String, number: i64 },
+    /// Bring archived thread #<number> back
+    Unarchive { project: String, number: i64 },
+    /// Archive every finished thread of a project (--stale: also errored/interrupted ones)
+    ArchiveDone {
+        project: String,
+        #[arg(long)]
+        stale: bool,
+    },
+    /// Delete thread #<number>: removes its worktree, branch, and transcript
+    DeleteThread {
+        project: String,
+        number: i64,
+        /// also discard changes that were never applied
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop thread #<number> (cancel its work, drop queued messages)
+    Stop { project: String, number: i64 },
+    /// Interrupt thread #<number>'s current turn without stopping the thread
+    Interrupt { project: String, number: i64 },
+    /// Interrupt the project lead's current turn
+    InterruptLead { project: String },
+    /// Move thread #<number> to another harness and/or model in place (same branch, worktree, history)
+    Switch {
+        project: String,
+        number: i64,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// What thread #<number> is doing right now (live output, current tool, idle time, retries)
+    Inspect { project: String, number: i64 },
+    /// The project's task board
+    Tasks { project: String },
+    /// Add a task to the board
+    TaskAdd {
+        project: String,
+        title: String,
+        #[arg(long)]
+        detail: Option<String>,
+        /// task numbers it depends on, comma-separated (e.g. 1,2)
+        #[arg(long, value_delimiter = ',')]
+        deps: Vec<i64>,
+        /// thread number to assign it to
+        #[arg(long)]
+        assign: Option<i64>,
+    },
+    /// Change a board task's status: pending | in_progress | blocked | done
+    TaskSet {
+        project: String,
+        number: i64,
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove a board task
+    TaskRm { project: String, number: i64 },
+    /// The team mailbox (direct messages and broadcasts)
+    Mail { project: String },
+    /// Send a team message as the user: to = @name, #N, @lead, or @all
+    MailSend { project: String, to: String, text: String },
+    /// Approve plan-mode thread #<number>'s plan
+    Approve { project: String, number: i64 },
+    /// Send thread #<number>'s plan back with feedback
+    Revise { project: String, number: i64, feedback: String },
+    /// Turn plan mode on or off for thread #<number>: on | off
+    PlanMode { project: String, number: i64, mode: String },
+    /// Push thread #<number>'s branch and open (or update) its pull request
+    Pr { project: String, number: i64 },
+    /// Remove thread #<number>'s worktree and branch once its PR is merged
+    Cleanup { project: String, number: i64 },
+    /// Continue thread #<number> after a daemon restart interrupted it
+    Resume { project: String, number: i64 },
+    /// Hand the project lead off to a fresh session (summary first)
+    HandoffLead { project: String },
+    /// Disk used by a project's thread worktrees and shared caches
+    Usage { project: String },
     /// Inspect or clean up past thread worktrees (orphans, applied/merged, idle build artifacts, disk budget)
     Gc {
         /// Report what would be freed without deleting anything
@@ -500,6 +582,72 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         CtlCmd::Handoff { project, number } => {
             ipc::Request::HandoffThread { thread: thread_id(project_id(&project)?, number)? }
         }
+        CtlCmd::LeadMode { project, mode } => {
+            let mode = match mode.as_str() {
+                "toggle" => None,
+                m => Some(crate::config::LeadMode::parse(m).ok_or_else(|| anyhow::anyhow!("unknown lead mode {m}: active, delegate or toggle"))?),
+            };
+            ipc::Request::SetLeadMode { project: project_id(&project)?, mode }
+        }
+        CtlCmd::Archive { project, number } => ipc::Request::ArchiveThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Unarchive { project, number } => ipc::Request::UnarchiveThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::ArchiveDone { project, stale } => {
+            ipc::Request::ArchiveFinished { project: project_id(&project)?, include_stale: stale }
+        }
+        CtlCmd::DeleteThread { project, number, force } => {
+            ipc::Request::DeleteThread { id: thread_id(project_id(&project)?, number)?, force }
+        }
+        CtlCmd::Stop { project, number } => ipc::Request::StopThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Interrupt { project, number } => {
+            ipc::Request::InterruptThread { id: thread_id(project_id(&project)?, number)? }
+        }
+        CtlCmd::InterruptLead { project } => ipc::Request::InterruptLead { project: project_id(&project)? },
+        CtlCmd::Switch { project, number, harness, model } => {
+            if harness.is_none() && model.is_none() {
+                bail!("give --harness and/or --model");
+            }
+            ipc::Request::SwitchThread { thread: thread_id(project_id(&project)?, number)?, harness, model }
+        }
+        CtlCmd::Inspect { project, number } => ipc::Request::InspectThread { thread: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Tasks { project } => ipc::Request::ListTasks { project: project_id(&project)? },
+        CtlCmd::TaskAdd { project, title, detail, deps, assign } => {
+            let pid = project_id(&project)?;
+            let assignee = match assign {
+                Some(n) => Some(thread_id(pid, n)?),
+                None => None,
+            };
+            ipc::Request::AddTask { project: pid, title, detail, depends_on: deps, assignee }
+        }
+        CtlCmd::TaskSet { project, number, status, note } => {
+            let status = crate::daemon::tasks::TaskStatus::parse(&status)
+                .ok_or_else(|| anyhow::anyhow!("unknown status {status}: pending, in_progress, blocked, done"))?;
+            ipc::Request::UpdateTask {
+                project: project_id(&project)?,
+                number,
+                patch: crate::daemon::tasks::TaskPatch { status: Some(status), note, ..Default::default() },
+            }
+        }
+        CtlCmd::TaskRm { project, number } => ipc::Request::DeleteTask { project: project_id(&project)?, number },
+        CtlCmd::Mail { project } => ipc::Request::ListMail { project: project_id(&project)? },
+        CtlCmd::MailSend { project, to, text } => ipc::Request::SendMail { project: project_id(&project)?, to, text },
+        CtlCmd::Approve { project, number } => ipc::Request::ApprovePlan { thread: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Revise { project, number, feedback } => {
+            ipc::Request::RevisePlan { thread: thread_id(project_id(&project)?, number)?, feedback }
+        }
+        CtlCmd::Pr { project, number } => ipc::Request::OpenPr { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Cleanup { project, number } => ipc::Request::CleanupMerged { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::Resume { project, number } => ipc::Request::ResumeThread { id: thread_id(project_id(&project)?, number)? },
+        CtlCmd::HandoffLead { project } => ipc::Request::HandoffLead { project: project_id(&project)? },
+        CtlCmd::Usage { project } => ipc::Request::DiskUsage { project: project_id(&project)? },
+        CtlCmd::PlanMode { project, number, mode } => {
+            let on = match mode.as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                "toggle" => None,
+                m => bail!("unknown plan mode {m}: on, off or toggle"),
+            };
+            ipc::Request::SetThreadPlanMode { thread: thread_id(project_id(&project)?, number)?, on }
+        }
         CtlCmd::Gc { dry_run, prune_applied, strip_artifacts, project } => {
             let pid = match project {
                 Some(p) => Some(project_id(&p)?),
@@ -580,7 +728,20 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
                 }
             }
         }
-        ipc::Request::HandoffThread { .. } | ipc::Request::DeleteProject { .. } => {
+        ipc::Request::HandoffThread { .. }
+        | ipc::Request::DeleteProject { .. }
+        | ipc::Request::SetLeadMode { .. }
+        | ipc::Request::ArchiveThread { .. }
+        | ipc::Request::ArchiveFinished { .. }
+        | ipc::Request::DeleteThread { .. }
+        | ipc::Request::SwitchThread { .. }
+        | ipc::Request::ApprovePlan { .. }
+        | ipc::Request::RevisePlan { .. }
+        | ipc::Request::SetThreadPlanMode { .. }
+        | ipc::Request::OpenPr { .. }
+        | ipc::Request::CleanupMerged { .. }
+        | ipc::Request::ResumeThread { .. }
+        | ipc::Request::HandoffLead { .. } => {
             if let ipc::Response::Note(msg) = typed(resp)? {
                 println!("{msg}");
             }
@@ -623,6 +784,52 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             typed(resp)?;
             println!("sent");
         }
+        ipc::Request::ListTasks { .. } => {
+            if let ipc::Response::Tasks(list) = typed(resp)? {
+                for t in list {
+                    let who = t.assignee_label.map(|a| format!(" → {a}")).unwrap_or_default();
+                    let wait = if t.waiting_on.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (waits for {})", crate::daemon::tasks::fmt_nums(&t.waiting_on))
+                    };
+                    println!("T{:<3} {:<12} {}{who}{wait}", t.number, t.status.label(), t.title);
+                }
+            }
+        }
+        ipc::Request::AddTask { .. } | ipc::Request::UpdateTask { .. } => {
+            if let ipc::Response::Task(t) = typed(resp)? {
+                println!("T{} {} — {}", t.number, t.status.label(), t.title);
+            }
+        }
+        ipc::Request::ListMail { .. } => {
+            if let ipc::Response::Mail(list) = typed(resp)? {
+                for m in list {
+                    println!("{} → {}: {}", m.from_label, m.to_label, m.body);
+                }
+            }
+        }
+        ipc::Request::DiskUsage { .. } => {
+            if let ipc::Response::DiskUsage { bytes, worktrees } = typed(resp)? {
+                println!("{} in {worktrees} worktree(s)", daemon::worktree::format_bytes(bytes));
+            }
+        }
+        ipc::Request::DeleteTask { .. } | ipc::Request::SendMail { .. } => {
+            typed(resp)?;
+            println!("ok");
+        }
+        ipc::Request::InspectThread { .. } => {
+            if let ipc::Response::ToolResult(v) = typed(resp)? {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+        }
+        ipc::Request::UnarchiveThread { .. }
+        | ipc::Request::StopThread { .. }
+        | ipc::Request::InterruptThread { .. }
+        | ipc::Request::InterruptLead { .. } => {
+            typed(resp)?;
+            println!("ok");
+        }
         _ => unreachable!(),
     }
     Ok(())
@@ -650,10 +857,16 @@ fn thread_id(project: i64, number: i64) -> Result<i64> {
     let ipc::Response::Threads(list) = ipc::call(&ipc::Request::ListThreads { project })? else {
         bail!("unexpected reply from the daemon");
     };
-    list.iter()
-        .find(|t| t.number == number)
-        .map(|t| t.id)
-        .ok_or_else(|| anyhow::anyhow!("no thread #{number} in this project"))
+    if let Some(t) = list.iter().find(|t| t.number == number) {
+        return Ok(t.id);
+    }
+    // archived threads are hidden from the list but still addressable
+    if let ipc::Response::Threads(archived) = ipc::call(&ipc::Request::ListArchivedThreads { project })? {
+        if let Some(t) = archived.iter().find(|t| t.number == number) {
+            return Ok(t.id);
+        }
+    }
+    Err(anyhow::anyhow!("no thread #{number} in this project"))
 }
 
 fn typed(resp: serde_json::Value) -> Result<ipc::Response> {

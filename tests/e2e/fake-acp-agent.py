@@ -16,6 +16,8 @@ FAKE_MODE:
                PERM <kind> <title>      ask the client for permission; streams
                                         "perm <title> -> allowed|rejected"; an allowed
                                         `PERM edit Write <file>` writes <file>
+               PERMABORT <kind> <title> like PERM, but a rejection ends the whole turn with
+                                        the error "Operation cancelled by user" (copilot)
                SLEEP <seconds>          stay in the turn that long
                SAY <text>               stream "<text>" as a line of the reply
                APPEND <path> <text>     append "<text>\n" to <path> in the session cwd
@@ -136,8 +138,13 @@ def mcp_call(tool, args):
 
 def ask_permission(sid, kind, title):
     pid = f"perm-{time.time()}"
+    tool_call = {"toolCallId": pid, "title": title, "kind": kind}
+    if kind == "edit" and title.startswith("Write "):
+        tool_call["locations"] = [{"path": os.path.join(session_cwd or os.getcwd(), title[6:].strip())}]
+    if kind == "execute":
+        tool_call["rawInput"] = {"command": title}
     send({"jsonrpc": "2.0", "id": pid, "method": "session/request_permission", "params": {
-        "sessionId": sid, "toolCall": {"toolCallId": pid, "title": title, "kind": kind},
+        "sessionId": sid, "toolCall": tool_call,
         "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
                     {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
     while True:
@@ -155,6 +162,26 @@ def ask_permission(sid, kind, title):
     return "rejected"
 
 
+def sleep_cancellable(secs):
+    """Sleep up to `secs`, returning True early when the client sends session/cancel."""
+    import select
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([sys.stdin], [], [], min(0.1, max(0.0, end - time.time())))
+        if r:
+            line = sys.stdin.readline()
+            if not line:
+                return False
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("method") == "session/cancel":
+                return True
+            backlog.append(m)
+    return False
+
+
 session_cwd = None
 modes = [m for m in os.environ.get("FAKE_MODES", "").split(",") if m]
 current_mode = modes[0] if modes else None
@@ -170,7 +197,7 @@ def tools_turn(mid, sid, text):
         if needle in text:
             subprocess.run(cmd, shell=True, cwd=wd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # a new session's prompt carries the transcript: only the latest message counts
-    text = text.split("The user says:\n")[-1]
+    text = text.split("The user says:\n")[-1].split("New thread reports:\n")[-1]
     script = os.environ.get("FAKE_SCRIPT")
     if script:
         entries = json.load(open(script))
@@ -195,6 +222,14 @@ def tools_turn(mid, sid, text):
             note(f"call={tool} {out}")
             if not os.environ.get("FAKE_SCRIPT"):
                 chunk(sid, f"{tool} -> {out}\n")
+        elif l.startswith("PERMABORT "):
+            _, kind, title = l.split(" ", 2)
+            answer = ask_permission(sid, kind, title)
+            if answer != "allowed":
+                note(f"aborted after rejecting {title}")
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Operation cancelled by user"}})
+                return
+            chunk(sid, f"perm {title} -> allowed\n")
         elif l.startswith("PERM "):
             _, kind, title = l.split(" ", 2)
             answer = ask_permission(sid, kind, title)
@@ -204,7 +239,10 @@ def tools_turn(mid, sid, text):
                     f.write("written\n")
             chunk(sid, f"perm {title} -> {answer}\n")
         elif l.startswith("SLEEP "):
-            time.sleep(float(l.split()[1]))
+            if sleep_cancellable(float(l.split()[1])):
+                note("cancelled during SLEEP")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                return
         elif l.startswith("SAY "):
             chunk(sid, l[4:] + "\n")
         elif (l.startswith("APPEND ") or l.startswith("SH ")) and current_mode == "read-only":

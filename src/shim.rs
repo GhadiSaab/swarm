@@ -45,12 +45,107 @@ struct StartThread {
     /// copy, and the user applies the changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     readonly: Option<bool>,
+    /// short team name for it, e.g. "backend" or "researcher" (addressable as @backend); omit to
+    /// derive one from the title
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// true for risky or complex changes: it researches read-only and proposes a plan first;
+    /// you (or the user) approve it with approve_plan or send feedback with reject_plan
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<bool>,
+    /// board task number it starts on (it claims that task)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct AddTask {
+    /// short task title
+    title: String,
+    /// what done means: details, files, constraints
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// task numbers that must be done first, e.g. [1, 2]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depends_on: Option<Vec<i64>>,
+    /// thread to assign it to: number or @name (omit to leave it for any teammate to claim)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignee: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct UpdateTask {
+    /// task number (T<n>)
+    task_id: i64,
+    /// pending, in_progress, blocked, or done
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// replace the dependency list
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depends_on: Option<Vec<i64>>,
+    /// thread number or @name; "none" unassigns
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignee: Option<Value>,
+    /// short note, e.g. why it is blocked
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct TaskRef {
+    /// task number (T<n>)
+    task_id: i64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct ClaimTask {
+    /// a specific task number; omit to claim the next ready one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct CompleteTask {
+    /// task number (T<n>)
+    task_id: i64,
+    /// one line: what was done
+    result: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SendMessage {
+    /// "@lead", "@<name>", "#N", or "@all" to broadcast to the whole team
+    to: String,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct ApprovePlan {
+    /// the thread number (#N) or @name
+    thread_id: Value,
+    /// optional guidance for the implementation
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct RejectPlan {
+    /// the thread number (#N) or @name
+    thread_id: Value,
+    /// what to change in the plan
+    feedback: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct MessageThread {
-    /// the thread number (#N)
-    thread_id: i64,
+    /// the thread number (#N), or its name (@backend)
+    thread_id: Value,
     /// what to tell or ask the thread
     text: String,
 }
@@ -63,8 +158,8 @@ struct ReadThreadRef {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct ThreadRef {
-    /// the thread number (#N)
-    thread_id: i64,
+    /// the thread number (#N), or its name (@backend)
+    thread_id: Value,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -85,6 +180,37 @@ struct NeedsYou {
     thread_id: i64,
     /// the question the user has to answer
     question: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct ArchiveRef {
+    /// the thread number (#N), or "done" to archive every finished thread, or "stale" to also
+    /// archive threads that stopped on an error or were interrupted
+    thread_id: Value,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct DeleteRef {
+    /// the thread number (#N)
+    thread_id: i64,
+    /// also throw away changes that were never applied (only when the user said so)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    force: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SwitchThread {
+    /// the thread number (#N)
+    thread_id: i64,
+    /// agent id to move it to (omit to keep its agent and change only the model)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    /// model id for that agent (omit for the agent's default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// one line on why (shown to the user and the new agent), e.g. "stuck retrying 529s"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -183,6 +309,99 @@ impl Shim {
     async fn mark_needs_you(&self, Parameters(a): Parameters<NeedsYou>) -> Result<String, String> {
         self.call("mark_needs_you", to_value(&a)).await
     }
+
+    #[tool(
+        description = "Peek at what a thread is doing RIGHT NOW, mid-turn: state (thinking, running a tool, \
+                       retrying provider errors, possibly stalled), current tool, seconds since its last output, \
+                       recent output lines and latest text (its chosen direction), failed tools, provider retries, \
+                       blocked calls, and queued messages. Use it to diagnose a slow or stuck thread instead of waiting.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn inspect_thread(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.call("inspect_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Move a thread to another model and/or agent IN PLACE: same thread number, branch, \
+                          worktree, and history. A running or stuck thread is interrupted and continues on the new \
+                          agent with an automatic handoff of its task and recent transcript. Use it when a thread \
+                          stalls or keeps hitting provider errors, or when the user asks to switch it.")]
+    async fn switch_thread(&self, Parameters(a): Parameters<SwitchThread>) -> Result<String, String> {
+        self.call("switch_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Add a task to the project's shared task board. Teammates claim ready tasks \
+                          (pending, dependencies done) automatically when they finish their current work; assign \
+                          it to a thread (number or @name) to give it to that thread.")]
+    async fn add_task(&self, Parameters(a): Parameters<AddTask>) -> Result<String, String> {
+        self.call("add_task", to_value(&a)).await
+    }
+
+    #[tool(description = "Change a board task: status (pending, in_progress, blocked, done), title, detail, \
+                          dependencies, assignee, or note.")]
+    async fn update_task(&self, Parameters(a): Parameters<UpdateTask>) -> Result<String, String> {
+        self.call("update_task", to_value(&a)).await
+    }
+
+    #[tool(
+        description = "The project's task board: every task with status, dependencies (and what it still waits \
+                       for), assignee, and result.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn list_tasks(&self) -> Result<String, String> {
+        self.call("list_tasks", Value::Object(Default::default())).await
+    }
+
+    #[tool(description = "Remove a task from the board.")]
+    async fn delete_task(&self, Parameters(a): Parameters<TaskRef>) -> Result<String, String> {
+        self.call("delete_task", to_value(&a)).await
+    }
+
+    #[tool(description = "Message a teammate by name (@backend), number (#3), or broadcast to the whole team \
+                          (@all). Direct messages wake their recipient; broadcasts reach working teammates now \
+                          and idle ones at their next turn. Everything is shown in the project chat.")]
+    async fn send_message(&self, Parameters(a): Parameters<SendMessage>) -> Result<String, String> {
+        self.call("send_message", to_value(&a)).await
+    }
+
+    #[tool(
+        description = "The team roster (names, threads, status) and recent team mailbox messages.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn read_mailbox(&self) -> Result<String, String> {
+        self.call("read_mailbox", Value::Object(Default::default())).await
+    }
+
+    #[tool(description = "PR-first finish: push a finished thread's branch and open (or update) its pull request \
+                          instead of applying locally — only when the user wants the work shipped as a PR.")]
+    async fn open_pr(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
+        self.call("open_pr", to_value(&a)).await
+    }
+
+    #[tool(description = "Approve a plan-mode thread's proposed plan: it may edit files now and starts \
+                          implementing it.")]
+    async fn approve_plan(&self, Parameters(a): Parameters<ApprovePlan>) -> Result<String, String> {
+        self.call("approve_plan", to_value(&a)).await
+    }
+
+    #[tool(description = "Send a plan-mode thread's plan back with feedback: it stays read-only and revises it.")]
+    async fn reject_plan(&self, Parameters(a): Parameters<RejectPlan>) -> Result<String, String> {
+        self.call("reject_plan", to_value(&a)).await
+    }
+
+    #[tool(description = "Archive a thread the user wants cleaned up: stops it if running and hides it from the \
+                          sidebar and your thread list (transcript, branch, and worktree are kept; messaging it \
+                          brings it back). Pass \"done\" to archive every finished thread, or \"stale\" to also \
+                          archive threads that stopped on an error or were interrupted.")]
+    async fn archive_thread(&self, Parameters(a): Parameters<ArchiveRef>) -> Result<String, String> {
+        self.call("archive_thread", to_value(&a)).await
+    }
+
+    #[tool(description = "Delete a thread for good when the user asks: stops it, removes its worktree, branch, and \
+                          transcript. Refuses threads with unapplied changes unless force=true (only if the user \
+                          explicitly wants those changes thrown away).")]
+    async fn delete_thread(&self, Parameters(a): Parameters<DeleteRef>) -> Result<String, String> {
+        self.call("delete_thread", to_value(&a)).await
+    }
 }
 
 #[tool_router(server_handler)]
@@ -217,6 +436,44 @@ impl ThreadShim {
     )]
     async fn ask_coordinator(&self, Parameters(a): Parameters<AskCoordinator>) -> Result<String, String> {
         self.0.call("ask_coordinator", to_value(&a)).await
+    }
+
+    #[tool(
+        description = "The project's shared task board: tasks with status, dependencies, assignee, and result.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn list_tasks(&self) -> Result<String, String> {
+        self.0.call("list_tasks", Value::Object(Default::default())).await
+    }
+
+    #[tool(description = "Claim a task from the board (the next ready one when task_id is omitted). Only \
+                          pending tasks whose dependencies are done can be claimed; claims never collide.")]
+    async fn claim_task(&self, Parameters(a): Parameters<ClaimTask>) -> Result<String, String> {
+        self.0.call("claim_task", to_value(&a)).await
+    }
+
+    #[tool(description = "Mark your board task done with a one-line result.")]
+    async fn complete_task(&self, Parameters(a): Parameters<CompleteTask>) -> Result<String, String> {
+        self.0.call("complete_task", to_value(&a)).await
+    }
+
+    #[tool(description = "Update your own board task: status (e.g. \"blocked\"), note, or result.")]
+    async fn update_task(&self, Parameters(a): Parameters<UpdateTask>) -> Result<String, String> {
+        self.0.call("update_task", to_value(&a)).await
+    }
+
+    #[tool(description = "Message the lead (@lead), a teammate by name (@backend) or number (#3), or broadcast to \
+                          the whole team (@all). Shown in the project chat.")]
+    async fn send_message(&self, Parameters(a): Parameters<SendMessage>) -> Result<String, String> {
+        self.0.call("send_message", to_value(&a)).await
+    }
+
+    #[tool(
+        description = "The team roster (names, threads, status) and recent mailbox messages to you or the team.",
+        annotations(read_only_hint = true, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn read_mailbox(&self) -> Result<String, String> {
+        self.0.call("read_mailbox", Value::Object(Default::default())).await
     }
 }
 

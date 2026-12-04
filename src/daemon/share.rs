@@ -53,6 +53,61 @@ impl Shares {
     }
 }
 
+/// This machine's stable peer id in room `room_id`: random per room (so rooms can't be linked),
+/// generated once and kept in `$XDG_DATA_HOME/swarm/share-identities.json`.
+pub fn room_identity(room_id: &str) -> String {
+    let path = crate::paths::data_dir().join("share-identities.json");
+    let mut map: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if let Some(id) = map.get(room_id) {
+        return id.clone();
+    }
+    let id = generate_hex_id(8);
+    map.insert(room_id.to_string(), id.clone());
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&map) {
+        let _ = std::fs::write(&path, text);
+    }
+    id
+}
+
+/// Ask the owner of teammate thread `id` (peer_threads row) for its read-only diff.
+pub fn request_peer_diff(st: &State, id: i64) -> Result<()> {
+    let pt = st.db().peer_thread(id).map_err(|_| anyhow!("no teammate thread {id}"))?;
+    let rt = st.shares.get(pt.project_id).ok_or_else(|| anyhow!("this project isn't connected to its shared room"))?;
+    let cfg = rt.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    rt.outbound
+        .send(ShareEvent::DiffRequest { owner_id: pt.owner_id, number: pt.number, from_id: cfg.peer_id })
+        .map_err(|_| anyhow!("the room connection is closed"))?;
+    Ok(())
+}
+
+/// Conflict Radar: when teammate thread `pt` touches files one of our working threads changes,
+/// ask for its diff once per update so the overlap can be inspected read-only.
+fn radar_request_diff(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, pt: &PeerThread) {
+    let peer_files = crate::share::changed_file_paths(pt.changes.as_deref());
+    if peer_files.is_empty() {
+        return;
+    }
+    let mine = st.db().threads(cfg.project_id).unwrap_or_default();
+    let overlaps = mine.iter().any(|t| {
+        crate::share::changed_file_paths(t.changes.as_deref()).iter().any(|f| peer_files.contains(f))
+    });
+    if !overlaps {
+        return;
+    }
+    let fresh = st.db().peer_thread_diff(pt.id).is_some_and(|(_, at)| at >= pt.updated_at);
+    if !fresh {
+        let _ = rt.outbound.send(ShareEvent::DiffRequest {
+            owner_id: pt.owner_id.clone(),
+            number: pt.number,
+            from_id: cfg.peer_id.clone(),
+        });
+    }
+}
+
 fn now() -> i64 {
     projects::now()
 }
@@ -217,16 +272,19 @@ pub async fn join_share(
     };
 
     stop_runtime(st, project_id);
+    let inv_room_id = inv.room_id.clone();
 
     let cfg = ProjectShare {
         project_id,
         mode: "joined".to_string(),
-        room_id: inv.room_id,
+        room_id: inv.room_id.clone(),
         room_key: inv.room_key,
         endpoint: inv.endpoint,
         listen_port: None,
         handle,
-        peer_id: generate_hex_id(8),
+        // the same identity every time this machine (re)joins this room: teammates see one
+        // entry per person across reconnects and rejoins, never duplicates
+        peer_id: room_identity(&inv_room_id),
         share_activity: false,
         enabled: true,
         created_at: now(),
@@ -616,6 +674,24 @@ async fn run_connected(
         );
     }
 
+    // Ask teammates for what was said while we were away (or asleep): chat newer than the last
+    // message we got from them, plus their thread states. Replies are deduped by message id.
+    let since: i64 = st
+        .db()
+        .conn
+        .query_row(
+            "SELECT coalesce(max(created_at), 0) FROM messages WHERE project_id = ?1 AND remote_id IS NOT NULL",
+            [cfg.project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let _ = send_encrypted(
+        &wire,
+        rt,
+        cfg,
+        &ShareEvent::SyncRequest { from_id: cfg.peer_id.clone(), since: (since - 300).max(0) },
+    );
+
     // Drain any buffered events queued while offline.
     for ev in std::mem::take(pending) {
         if send_encrypted(&wire, rt, cfg, &ev).is_err() {
@@ -626,12 +702,16 @@ async fn run_connected(
 
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // a connection that went silent (laptop sleep, dropped Wi-Fi) is reconnected instead of
+    // waiting forever on a half-open socket
+    let mut last_rx = std::time::Instant::now();
     loop {
         tokio::select! {
             line = wire.rx.recv() => {
                 let Some(line) = line else {
                     bail!("room connection closed");
                 };
+                last_rx = std::time::Instant::now();
                 let Ok(msg) = serde_json::from_str::<WireMsg>(&line) else { continue };
                 match msg {
                     WireMsg::Error { message } => bail!("{message}"),
@@ -669,6 +749,9 @@ async fn run_connected(
                 }
             }
             _ = ping.tick() => {
+                if last_rx.elapsed() > Duration::from_secs(70) {
+                    bail!("room connection went silent (no reply in 70s) — reconnecting");
+                }
                 wire.send_msg(&WireMsg::Ping)?;
             }
             _ = shutdown.changed() => {
@@ -699,6 +782,54 @@ fn send_encrypted(
     })
 }
 
+/// A teammate (re)connected and asked what it missed: re-send our own chat messages newer than
+/// `since` (capped) and our threads' states. Receivers dedupe by message id.
+fn resend_since(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, since: i64) {
+    let rows: Vec<MessageView> = {
+        let db = st.db();
+        let mut stmt = match db.conn.prepare(
+            "SELECT id, project_id, role, thread_id, body, created_at, author FROM messages
+             WHERE project_id = ?1 AND scope = 'chat' AND remote_id IS NULL AND created_at >= ?2
+             ORDER BY id DESC LIMIT 300",
+        ) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let r = stmt.query_map(params![cfg.project_id, since], |r| {
+            let role: String = r.get(2)?;
+            Ok(MessageView {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                role: crate::store::Role::parse(&role).unwrap_or(crate::store::Role::System),
+                thread_id: r.get(3)?,
+                body: r.get(4)?,
+                created_at: r.get(5)?,
+                author: r.get(6)?,
+            })
+        });
+        match r {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => return,
+        }
+    };
+    let folder = st.db().project(cfg.project_id).ok().map(|p| p.folder);
+    for m in rows.into_iter().rev() {
+        let _ = rt.outbound.send(ShareEvent::ChatMsg {
+            msg_id: format!("{}:chat:{}", cfg.peer_id, m.id),
+            author_id: cfg.peer_id.clone(),
+            author_handle: cfg.handle.clone(),
+            role: m.role,
+            body: scrub_secrets(&m.body, folder.as_deref()),
+            created_at: m.created_at,
+        });
+    }
+    // (bind first: a `for … in st.db()…` would hold the store lock through the loop)
+    let mine = st.db().threads(cfg.project_id).unwrap_or_default();
+    for t in mine {
+        on_local_thread(st, &t);
+    }
+}
+
 /// Apply an authenticated, decrypted teammate event into local read-only state.
 /// STRICT INVARIANT: NEVER starts local coordinator turns or mutates local threads!
 fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_root: Option<&str>, ev: ShareEvent) {
@@ -727,12 +858,56 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
                     last_seen: timestamp,
                 },
             );
-            if let Ok(updated) = st.db().set_peer_owner_online(cfg.project_id, &peer_id, true) {
+            // a teammate that rejoined with a new identity replaces its old entries (no duplicates)
+            let handle_now = rt.peers.lock().unwrap_or_else(|e| e.into_inner()).get(&peer_id).map(|p| p.handle.clone());
+            if let Some(h) = handle_now {
+                let _ = st.db().merge_peer_identity(cfg.project_id, &h, &peer_id);
+                rt.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, p| id == &peer_id || p.handle != h || p.is_self);
+            }
+            let updated = st.db().set_peer_owner_online(cfg.project_id, &peer_id, true);
+            if let Ok(updated) = updated {
                 for pt in updated {
                     publish_bus(st, Event::PeerThread(pt));
                 }
             }
             publish_bus(st, Event::ShareChanged { project: cfg.project_id, status: status(st, cfg.project_id) });
+        }
+        ShareEvent::SyncRequest { from_id, since } => {
+            if from_id == cfg.peer_id {
+                return;
+            }
+            resend_since(st, rt, cfg, since);
+        }
+        ShareEvent::DiffRequest { owner_id, number, from_id } => {
+            if owner_id != cfg.peer_id || from_id == cfg.peer_id {
+                return;
+            }
+            let row = st.db().thread_by_number(cfg.project_id, number);
+            if let Ok(t) = row {
+                let folder = st.db().project(cfg.project_id).ok().map(|p| p.folder);
+                let wd = threads::workdir_of_thread(&t);
+                let diff = match (wd, folder.as_deref()) {
+                    (Some(wd), Some(f)) => super::worktree::unified_diff(&wd, f, 60_000).unwrap_or_else(|e| format!("(diff unavailable: {e:#})")),
+                    _ => "(no worktree: its changes were applied or cleaned up)".to_string(),
+                };
+                let _ = rt.outbound.send(ShareEvent::DiffReply {
+                    owner_id: cfg.peer_id.clone(),
+                    number,
+                    to_id: from_id,
+                    diff: scrub_secrets(&diff, folder.as_deref()),
+                    updated_at: now(),
+                });
+            }
+        }
+        ShareEvent::DiffReply { owner_id, number, to_id, diff, updated_at } => {
+            if to_id != cfg.peer_id {
+                return;
+            }
+            let pt = st.db().peer_threads(cfg.project_id).unwrap_or_default().into_iter().find(|p| p.owner_id == owner_id && p.number == number);
+            if let Some(pt) = pt {
+                let _ = st.db().save_peer_thread_diff(pt.id, &diff, updated_at.max(pt.updated_at));
+                publish_bus(st, Event::PeerThread(pt));
+            }
         }
         ShareEvent::ChatMsg { msg_id, author_id, author_handle, role, body, created_at } => {
             if author_id == cfg.peer_id {
@@ -787,7 +962,9 @@ fn apply_inbound(st: &State, rt: &RoomRuntime, cfg: &ProjectShare, local_git_roo
                 online: true,
                 updated_at,
             };
-            if let Ok(saved) = st.db().upsert_peer_thread(&pt) {
+            let saved = st.db().upsert_peer_thread(&pt);
+            if let Ok(saved) = saved {
+                radar_request_diff(st, rt, cfg, &saved);
                 publish_bus(st, Event::PeerThread(saved));
             }
         }

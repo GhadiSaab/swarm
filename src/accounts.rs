@@ -491,6 +491,7 @@ mod tests {
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         let dir = PathBuf::from("/tmp/acct-test-iso");
         let e_codex = isolation_env(&mk("codex", Some(Protocol::Codex)), &dir);

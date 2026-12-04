@@ -36,7 +36,7 @@ pub async fn gc(
         let mut out = Vec::new();
         for pid in proj_ids {
             let Ok(p) = db.project(pid) else { continue };
-            for t in db.threads(pid)? {
+            for t in db.all_threads(pid)? {
                 out.push((t, p.folder.clone()));
             }
         }

@@ -213,6 +213,22 @@ PY
 wait_cmd 15 'bob_peer_check | grep -q "done|.*auth\.rs.*|.*Auth middleware complete"' \
   || fail "Bob did not sync @alice#1 cleanly: $(bob_peer_check)"
 
+# ---- Part 3b: Bob leaves and rejoins: same identity (no duplicates) + catch-up on missed chat ----
+bob_id_before="$(bob_cmd share --json status "$pid_b" | jq -r '.peers[] | select(.is_self) | .peer_id')"
+bob_cmd share stop "$pid_b" >/dev/null || fail "Bob could not leave the room"
+wait_cmd 15 '[ "$(alice_cmd share --json status "$pid_a" | jq "[.peers[] | select(.online)] | length")" -le 1 ]' \
+  || fail "Alice still sees Bob online after he left"
+alice_cmd ctl send "$pid_a" "/say Missed while you were away" --json >/dev/null
+sleep 0.5
+bob_cmd join --json "$invite_direct" --handle bob --folder "$repo_b" --project "$pid_b" >/dev/null || fail "Bob could not rejoin"
+wait_cmd 15 'bob_cmd ctl messages "$pid_b" --json | jq -e ".messages[] | select(.body | contains(\"Missed while you were away\"))"' \
+  || fail "Bob did not catch up on chat sent while he was away: $(bob_cmd ctl messages "$pid_b" --json)"
+bob_id_after="$(bob_cmd share --json status "$pid_b" | jq -r '.peers[] | select(.is_self) | .peer_id')"
+[ -n "$bob_id_before" ] && [ "$bob_id_before" = "$bob_id_after" ] || fail "Bob's identity changed on rejoin: $bob_id_before -> $bob_id_after"
+wait_cmd 15 '[ "$(alice_cmd share --json status "$pid_a" | jq "[.peers[] | select(.handle == \"bob\")] | length")" = 1 ]' \
+  || fail "Alice lists Bob more than once after his rejoin: $(alice_cmd share --json status "$pid_a")"
+[ "$(bob_peer_check | wc -l)" = 1 ] || fail "Bob has duplicate @alice#1 entries after rejoining: $(bob_peer_check)"
+
 # Record Alice's coordinator log count AFTER her own thread finished
 sleep 1
 alice_log_after_own="$(wc -l < "$alice_clog")"

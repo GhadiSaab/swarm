@@ -52,6 +52,11 @@ pub struct HarnessDef {
     /// Optional fixed path on the remote host when the repo already lives there (skips sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_path: Option<String>,
+    /// Whether every file write this agent makes goes through a permission request swarm can
+    /// answer (so it may be an Active Lead in the real project folder). `None` = known per agent:
+    /// native claude / codex, copilot, and the claude ACP adapter do; unknown agents don't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gated_writes: Option<bool>,
 }
 
 /// Remote harness definition (stored in `$XDG_DATA_HOME/swarm/remotes.toml` or `config.toml` `[[remotes]]`).
@@ -130,6 +135,27 @@ impl HarnessDef {
 
     /// Resolve the transport protocol. If a user overrode `command` to an ACP adapter
     /// binary (`*-acp`, `--acp`, `acp`) without changing `protocol`, honor ACP.
+    /// May this agent be an Active Lead (work in the real project folder)? Only when swarm sees
+    /// and decides every write: native claude (`can_use_tool`), native codex (read-only sandbox +
+    /// approvals), copilot and the claude ACP adapter (they ask before editing).
+    pub fn writes_are_gated(&self) -> bool {
+        if let Some(g) = self.gated_writes {
+            return g;
+        }
+        match self.effective_protocol() {
+            Protocol::Claude | Protocol::Codex => true,
+            Protocol::Acp => {
+                let bin = self
+                    .command
+                    .first()
+                    .and_then(|c| std::path::Path::new(c).file_name())
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("");
+                matches!(bin, "copilot" | "claude-code-acp" | "claude-agent-acp")
+            }
+        }
+    }
+
     pub fn effective_protocol(&self) -> Protocol {
         let p = self.protocol.unwrap_or(Protocol::Acp);
         if p != Protocol::Acp {
@@ -194,6 +220,47 @@ fn default_max_auto_hops() -> u32 {
     3
 }
 
+/// How the project lead (coordinator) works. Toggled live with Shift+Tab on the project screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeadMode {
+    /// Runs in the project repo: reads, runs safe checks (git, gh, builds, tests), and makes small
+    /// direct edits to files no active thread owns; delegates parallel / heavy work.
+    #[default]
+    Active,
+    /// Orchestration only: never touches code, runs in a scratch folder, delegates everything.
+    Delegate,
+}
+
+impl LeadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeadMode::Active => "active",
+            LeadMode::Delegate => "delegate",
+        }
+    }
+    pub fn parse(s: &str) -> Option<LeadMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" | "active-lead" | "lead" => Some(LeadMode::Active),
+            "delegate" | "delegate-mode" => Some(LeadMode::Delegate),
+            _ => None,
+        }
+    }
+    pub fn toggled(self) -> LeadMode {
+        match self {
+            LeadMode::Active => LeadMode::Delegate,
+            LeadMode::Delegate => LeadMode::Active,
+        }
+    }
+    /// UI wording.
+    pub fn label(self) -> &'static str {
+        match self {
+            LeadMode::Active => "Active Lead",
+            LeadMode::Delegate => "Delegate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Defaults {
     pub coordinator: String,
@@ -204,6 +271,23 @@ pub struct Defaults {
     /// thread reports or check-ins before pausing for the user (resets on every user message).
     #[serde(default = "default_max_auto_hops")]
     pub max_auto_hops: u32,
+    /// How new projects' leads work (`active` or `delegate`).
+    #[serde(default)]
+    pub lead_mode: LeadMode,
+    /// Characters of a thread's finish report the lead reads inline (the rest via read_thread).
+    #[serde(default = "default_report_chars")]
+    pub report_chars: usize,
+    /// Resume threads that a daemon restart interrupted, automatically (false: a Resume button).
+    #[serde(default = "yes_default")]
+    pub resume_after_restart: bool,
+}
+
+fn yes_default() -> bool {
+    true
+}
+
+fn default_report_chars() -> usize {
+    6000
 }
 
 /// Worktree retention, artifact stripping, and disk budget settings.
@@ -220,6 +304,15 @@ pub struct WorktreeSettings {
     pub max_worktrees_gb: u64,
     /// Refuse blind plain-folder copies (non-git projects) larger than this many MB (0 = unlimited).
     pub max_copy_mb: u64,
+    /// Heavy gitignored dependency/cache folders a git worktree links to the project's own copy
+    /// instead of re-creating (re-installing) them per thread.
+    pub share_dirs: Vec<String>,
+    /// Point cargo builds of every thread of a project at one shared target dir (compiled
+    /// dependencies are reused instead of duplicated per worktree; builds take turns on its lock).
+    pub share_cargo_target: bool,
+    /// When a non-git folder is too large to copy for an editing thread, run the thread read-only
+    /// in the real folder (zero-copy) instead of failing.
+    pub zero_copy_fallback: bool,
 }
 
 impl Default for WorktreeSettings {
@@ -229,7 +322,49 @@ impl Default for WorktreeSettings {
             strip_artifacts_after_hours: 6,
             max_worktrees_gb: 8,
             max_copy_mb: 500,
+            share_dirs: vec!["node_modules".into(), ".venv".into(), "venv".into(), "dl".into(), ".gradle".into()],
+            share_cargo_target: true,
+            zero_copy_fallback: true,
         }
+    }
+}
+
+/// Runaway-thread guardrails, in tokens a thread processed (0 = off).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetSettings {
+    /// Warn (transcript, card, chat) when one thread has processed this many tokens.
+    pub warn_tokens: u64,
+    /// Pause the thread (interrupt its turn; it waits for a message) at this many tokens.
+    /// Each message after a pause allows it this many more.
+    pub pause_tokens: u64,
+}
+
+impl Default for BudgetSettings {
+    fn default() -> Self {
+        BudgetSettings { warn_tokens: 2_000_000, pause_tokens: 0 }
+    }
+}
+
+/// Your prices for estimating cost when a harness reports tokens but no cost (USD per million
+/// tokens). `model` matches when it is contained in the model id (first match wins).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelPrice {
+    pub model: String,
+    pub input: f64,
+    #[serde(default)]
+    pub cached_input: Option<f64>,
+    pub output: f64,
+}
+
+impl Config {
+    /// Estimated cost of `input` (uncached), `cached`, and `output` tokens on `model`, from the
+    /// configured `[[pricing]]` table; `None` when no price is configured for it.
+    pub fn estimate_cost(&self, model: Option<&str>, input: u64, cached: u64, output: u64) -> Option<f64> {
+        let m = model?.to_lowercase();
+        let p = self.pricing.iter().find(|p| !p.model.is_empty() && m.contains(&p.model.to_lowercase()))?;
+        let cached_price = p.cached_input.unwrap_or(p.input * 0.1);
+        Some((input as f64 * p.input + cached as f64 * cached_price + output as f64 * p.output) / 1_000_000.0)
     }
 }
 
@@ -291,6 +426,12 @@ pub struct Config {
     pub worktrees: WorktreeSettings,
     #[serde(default)]
     pub share: ShareSettings,
+    /// runaway-thread token guardrails
+    #[serde(default)]
+    pub budget: BudgetSettings,
+    /// your model prices, for cost estimates when a harness reports none
+    #[serde(default)]
+    pub pricing: Vec<ModelPrice>,
 }
 
 /// Deep-merge `over` into `base`. Tables merge recursively; `harnesses`, `accounts`, `remotes` merge by id.
@@ -394,6 +535,7 @@ impl Config {
                 host: Some(rem.host.clone()),
                 remote_dir: rem.remote_dir.clone(),
                 remote_path: rem.remote_path.clone(),
+                gated_writes: None,
             });
         }
         let bases = self.harnesses.clone();
@@ -427,6 +569,7 @@ impl Config {
                 host: base.host.clone(),
                 remote_dir: base.remote_dir.clone(),
                 remote_path: base.remote_path.clone(),
+                gated_writes: base.gated_writes,
             });
         }
     }
@@ -623,6 +766,7 @@ mod tests {
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         assert_eq!(mk("claude", "claude").supported_efforts(), vec!["low", "medium", "high", "xhigh", "max"]);
         assert_eq!(mk("codex", "codex").supported_efforts(), vec!["low", "medium", "high", "xhigh"]);

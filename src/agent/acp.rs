@@ -9,8 +9,8 @@
 //! - agy, opencode and anything else: `session/set_config_option` with id `model`
 
 use super::{
-    build_spawn_command, coordinator_allows, drop_process_group, idle_since, is_auth_text, line_delta, prepare_mcp,
-    readonly_allows, tail_suffix, touch_activity, wait_exit, AgentEvent, AgentOptions, McpServerSpec, PermReply,
+    build_spawn_command, decide, drop_process_group, idle_since, is_auth_text, line_delta, prepare_mcp, tail_suffix,
+    touch_activity, wait_exit, AgentEvent, AgentOptions, McpServerSpec, OwnerCheck, PermReply, PermRequest,
     Permissions, SessionId,
 };
 use crate::config::HarnessDef;
@@ -70,6 +70,7 @@ struct Shared {
     in_turn: AtomicBool,
     exit_emitted: AtomicBool,
     permissions: Permissions,
+    owner: Option<OwnerCheck>,
     pending_perms: Mutex<HashMap<String, PermReply>>,
     perm_seq: AtomicU64,
     stderr_tail: Mutex<VecDeque<String>>,
@@ -321,6 +322,7 @@ impl AcpDriver {
             in_turn: AtomicBool::new(false),
             exit_emitted: AtomicBool::new(false),
             permissions: opts.permissions,
+            owner: opts.owner.clone(),
             pending_perms: Mutex::new(HashMap::new()),
             perm_seq: AtomicU64::new(0),
             stderr_tail: Mutex::new(VecDeque::new()),
@@ -395,32 +397,52 @@ impl AcpDriver {
                             };
                             let _ = responder.respond(RequestPermissionResponse::new(outcome));
                         };
-                        match sh_p.permissions {
-                            Permissions::Allow => reply(true),
-                            Permissions::Deny => reply(false),
-                            Permissions::Coordinator => {
-                                let ok = coordinator_allows(kind.as_deref(), &title);
-                                eprintln!(
-                                    "swarm: coordinator permission {} (kind {}) → {}",
-                                    title,
-                                    kind.as_deref().unwrap_or("none"),
-                                    if ok { "allow" } else { "reject" }
-                                );
-                                reply(ok)
+                        let mut paths: Vec<PathBuf> = req
+                            .tool_call
+                            .fields
+                            .locations
+                            .as_ref()
+                            .map(|ls| ls.iter().map(|l| l.path.clone()).collect())
+                            .unwrap_or_default();
+                        if let Some(content) = &req.tool_call.fields.content {
+                            for c in content {
+                                if let ToolCallContent::Diff(d) = c {
+                                    if !paths.contains(&d.path) {
+                                        paths.push(d.path.clone());
+                                    }
+                                }
                             }
-                            Permissions::ReadOnly => {
-                                let ok = readonly_allows(kind.as_deref(), &title);
-                                eprintln!(
-                                    "swarm: readonly permission {} (kind {}) → {}",
-                                    title,
-                                    kind.as_deref().unwrap_or("none"),
-                                    if ok { "allow" } else { "reject" }
-                                );
-                                reply(ok)
-                            }
-                            Permissions::Ask => {
+                        }
+                        let command = req.tool_call.fields.raw_input.as_ref().and_then(|v| {
+                            v.get("command")
+                                .and_then(|c| match c {
+                                    Value::String(s) => Some(s.clone()),
+                                    Value::Array(a) => Some(
+                                        a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+                                    ),
+                                    _ => None,
+                                })
+                        });
+                        let preq = PermRequest { kind: kind.clone(), title: title.clone(), command, paths };
+                        match decide(sh_p.permissions, &preq, sh_p.owner.as_ref()) {
+                            None => {
                                 sh_p.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
                                 sh_p.emit(AgentEvent::Permission { id, title: title.clone() });
+                            }
+                            Some(d) => {
+                                if !matches!(sh_p.permissions, Permissions::Allow) {
+                                    eprintln!(
+                                        "swarm: {:?} permission {} (kind {}) → {}",
+                                        sh_p.permissions,
+                                        title,
+                                        kind.as_deref().unwrap_or("none"),
+                                        if d.allow { "allow" } else { "reject" }
+                                    );
+                                }
+                                if !d.allow {
+                                    sh_p.emit(AgentEvent::PolicyDenied { title: title.clone(), reason: d.reason });
+                                }
+                                reply(d.allow)
                             }
                         }
                         Ok(())
@@ -933,6 +955,7 @@ mod tests {
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         }
     }
 

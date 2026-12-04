@@ -71,7 +71,7 @@ pub struct Store {
 }
 
 /// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS projects(
   coordinator_effort TEXT,
   coordinator_tokens_total INTEGER NOT NULL DEFAULT 0,
   coordinator_tokens_cached INTEGER NOT NULL DEFAULT 0,
-  coordinator_cost_usd REAL NOT NULL DEFAULT 0.0);
+  coordinator_cost_usd REAL NOT NULL DEFAULT 0.0,
+  lead_mode TEXT);
 CREATE TABLE IF NOT EXISTS threads(
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL, harness TEXT NOT NULL, model TEXT,
@@ -92,7 +93,34 @@ CREATE TABLE IF NOT EXISTS threads(
   number INTEGER NOT NULL DEFAULT 0, kind TEXT, base TEXT, finish TEXT, changes TEXT,
   tokens_total INTEGER NOT NULL DEFAULT 0, tokens_cached INTEGER NOT NULL DEFAULT 0,
   tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, effort TEXT,
-  context_tokens INTEGER NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0);
+  context_tokens INTEGER NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  role TEXT, plan_mode INTEGER NOT NULL DEFAULT 0, plan_state TEXT, pr_url TEXT, task_id INTEGER,
+  budget_state INTEGER NOT NULL DEFAULT 0, budget_base INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT,
+  status TEXT NOT NULL CHECK(status IN ('pending','in_progress','blocked','done')),
+  depends_on TEXT,
+  assignee INTEGER REFERENCES threads(id) ON DELETE SET NULL,
+  created_by TEXT,
+  result TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(project_id, number));
+CREATE TABLE IF NOT EXISTS mail(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  from_ref TEXT NOT NULL,
+  to_ref TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id, number);
+CREATE INDEX IF NOT EXISTS mail_project ON mail(project_id, id);
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -140,6 +168,10 @@ CREATE TABLE IF NOT EXISTS peer_thread_messages(
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   UNIQUE(peer_thread_id, remote_id));
+CREATE TABLE IF NOT EXISTS peer_thread_diffs(
+  peer_thread_id INTEGER PRIMARY KEY REFERENCES peer_threads(id) ON DELETE CASCADE,
+  diff TEXT NOT NULL,
+  updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_project ON messages(project_id, id);
 CREATE INDEX IF NOT EXISTS threads_project ON threads(project_id);
 CREATE INDEX IF NOT EXISTS peer_threads_project ON peer_threads(project_id, updated_at DESC);
@@ -336,6 +368,44 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"))?;
             }
         }
+        // v14: per-project lead mode (NULL = config default) + archived/deleted threads
+        //   archived 0 = visible, 1 = archived (hidden, kept), 2 = deleted (tombstone keeps its #number)
+        let has_lead_mode: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('projects') WHERE name = 'lead_mode'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_lead_mode {
+            conn.execute_batch("ALTER TABLE projects ADD COLUMN lead_mode TEXT;")?;
+        }
+        let has_archived: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'archived'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_archived {
+            conn.execute_batch("ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // v15: agent-teams primitives — thread role (@name), plan-approval gate, PR url, the
+        // board task a thread works on, token-budget warnings; `tasks` and `mail` tables (SCHEMA)
+        for (col, ty) in [
+            ("role", "TEXT"),
+            ("plan_mode", "INTEGER NOT NULL DEFAULT 0"),
+            ("plan_state", "TEXT"),
+            ("pr_url", "TEXT"),
+            ("task_id", "INTEGER"),
+            ("budget_state", "INTEGER NOT NULL DEFAULT 0"),
+            ("budget_base", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has: bool = conn.query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} {ty};"))?;
+            }
+        }
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;")?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store { conn })
@@ -364,6 +434,8 @@ pub struct Project {
     pub coordinator_tokens_cached: u64,
     /// cumulative estimated cost in USD for the coordinator
     pub coordinator_cost_usd: f64,
+    /// per-project lead mode override (None = config default)
+    pub lead_mode: Option<crate::config::LeadMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -419,13 +491,37 @@ pub struct Thread {
     /// the model's context window in tokens, when the harness reports it (0 = unknown)
     #[serde(default)]
     pub context_window: u64,
+    /// 0 = visible, 1 = archived (hidden from the sidebar and the lead), 2 = deleted
+    #[serde(default)]
+    pub archived: i64,
+    /// team name (`@backend`), unique among the project's visible threads
+    #[serde(default)]
+    pub role: Option<String>,
+    /// spawned (or toggled) in plan mode: researches read-only and waits for plan approval
+    #[serde(default)]
+    pub plan_mode: bool,
+    /// `planning` | `awaiting_approval` | `approved` while `plan_mode`
+    #[serde(default)]
+    pub plan_state: Option<String>,
+    /// the pull request opened for its branch, if any
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// the board task (internal id) it is working on
+    #[serde(default)]
+    pub task_id: Option<i64>,
+    /// 0 = under budget, 1 = warned, 2 = paused by the token guardrail
+    #[serde(default)]
+    pub budget_state: i64,
+    /// tokens_total when its current budget window started (after a pause)
+    #[serde(default)]
+    pub budget_base: i64,
     /// the running agent's pid (filled in by the daemon when listing; not stored)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pid: Option<i32>,
 }
 
 const THREAD_COLS: &str =
-    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window";
+    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window, archived, role, plan_mode, plan_state, pr_url, task_id, budget_state, budget_base";
 
 fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     let status: String = r.get(5)?;
@@ -454,6 +550,14 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         cost_usd: r.get::<_, f64>(19).unwrap_or(0.0).max(0.0),
         context_tokens: r.get::<_, i64>(22).unwrap_or(0).max(0) as u64,
         context_window: r.get::<_, i64>(23).unwrap_or(0).max(0) as u64,
+        archived: r.get::<_, i64>(24).unwrap_or(0),
+        role: r.get(25)?,
+        plan_mode: r.get::<_, i64>(26).unwrap_or(0) != 0,
+        plan_state: r.get(27)?,
+        pr_url: r.get(28)?,
+        task_id: r.get(29)?,
+        budget_state: r.get::<_, i64>(30).unwrap_or(0),
+        budget_base: r.get::<_, i64>(31).unwrap_or(0),
         agent_pid: None,
     })
 }
@@ -461,7 +565,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
 impl Store {
     pub fn project(&self, id: i64) -> Result<Project> {
         Ok(self.conn.query_row(
-            "SELECT id, name, folder, coordinator, coordinator_model, acp_session_id, mods, coordinator_effort, coordinator_tokens_total, coordinator_tokens_cached, coordinator_cost_usd FROM projects WHERE id = ?1",
+            "SELECT id, name, folder, coordinator, coordinator_model, acp_session_id, mods, coordinator_effort, coordinator_tokens_total, coordinator_tokens_cached, coordinator_cost_usd, lead_mode FROM projects WHERE id = ?1",
             [id],
             |r| {
                 let mods_raw: Option<String> = r.get(6)?;
@@ -478,13 +582,31 @@ impl Store {
                     coordinator_tokens_total: r.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
                     coordinator_tokens_cached: r.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
                     coordinator_cost_usd: r.get::<_, f64>(10).unwrap_or(0.0).max(0.0),
+                    lead_mode: r.get::<_, Option<String>>(11)?.as_deref().and_then(crate::config::LeadMode::parse),
                 })
             },
         )?)
     }
 
+    /// The project's visible threads (not archived or deleted), oldest first.
     pub fn threads(&self, project: i64) -> Result<Vec<Thread>> {
+        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 AND archived = 0 ORDER BY id");
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([project], row_to_thread)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every thread row of the project, archived and deleted tombstones included.
+    pub fn all_threads(&self, project: i64) -> Result<Vec<Thread>> {
         let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 ORDER BY id");
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([project], row_to_thread)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The project's archived (not deleted) threads, oldest first.
+    pub fn archived_threads(&self, project: i64) -> Result<Vec<Thread>> {
+        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 AND archived = 1 ORDER BY id");
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([project], row_to_thread)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -492,7 +614,7 @@ impl Store {
 
     /// Thread `#number` of `project`.
     pub fn thread_by_number(&self, project: i64, number: i64) -> Result<Thread> {
-        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 AND number = ?2");
+        let sql = format!("SELECT {THREAD_COLS} FROM threads WHERE project_id = ?1 AND number = ?2 AND archived < 2");
         Ok(self.conn.query_row(&sql, [project, number], row_to_thread)?)
     }
 
@@ -618,6 +740,41 @@ impl Store {
             rusqlite::params![pt.project_id, pt.owner_id, pt.number],
             row_to_peer_thread,
         )?)
+    }
+
+    /// A teammate rejoined under a new peer id: move its old entries (same handle) to the new id
+    /// so it isn't listed twice; entries the new id already has replace the old ones.
+    pub fn merge_peer_identity(&self, project: i64, handle: &str, new_owner: &str) -> Result<usize> {
+        let moved = self.conn.execute(
+            "UPDATE OR IGNORE peer_threads SET owner_id = ?1
+             WHERE project_id = ?2 AND lower(owner_handle) = lower(?3) AND owner_id != ?1",
+            rusqlite::params![new_owner, project, handle],
+        )?;
+        let dropped = self.conn.execute(
+            "DELETE FROM peer_threads WHERE project_id = ?1 AND lower(owner_handle) = lower(?2) AND owner_id != ?3",
+            rusqlite::params![project, handle, new_owner],
+        )?;
+        Ok(moved + dropped)
+    }
+
+    /// Stored read-only diff of a teammate thread, if one was received.
+    pub fn peer_thread_diff(&self, peer_thread_id: i64) -> Option<(String, i64)> {
+        self.conn
+            .query_row(
+                "SELECT diff, updated_at FROM peer_thread_diffs WHERE peer_thread_id = ?1",
+                [peer_thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    pub fn save_peer_thread_diff(&self, peer_thread_id: i64, diff: &str, updated_at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO peer_thread_diffs(peer_thread_id, diff, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(peer_thread_id) DO UPDATE SET diff = excluded.diff, updated_at = excluded.updated_at",
+            rusqlite::params![peer_thread_id, diff, updated_at],
+        )?;
+        Ok(())
     }
 
     pub fn set_peer_owner_online(&self, project: i64, owner_id: &str, online: bool) -> Result<Vec<PeerThread>> {
@@ -817,7 +974,7 @@ mod tests {
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 13);
+        assert_eq!(v, 15);
         for col in ["author", "remote_id"] {
             let has: bool = s
                 .conn
@@ -825,7 +982,7 @@ mod tests {
                 .unwrap();
             assert!(has, "messages column {col} missing");
         }
-        for col in ["kind", "base", "finish", "changes", "tokens_total", "tokens_cached", "tokens_out", "cost_usd", "context_tokens", "context_window"] {
+        for col in ["kind", "base", "finish", "changes", "tokens_total", "tokens_cached", "tokens_out", "cost_usd", "context_tokens", "context_window", "archived", "role", "plan_mode", "plan_state", "pr_url", "task_id", "budget_state", "budget_base"] {
             let has: bool = s
                 .conn
                 .query_row("SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1", [col], |r| r.get(0))

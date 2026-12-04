@@ -13,6 +13,9 @@ finish_policy = "manual"        # manual | merge-request | { kind = "local-check
 permission_policy = "auto"      # auto | ask
 ci_fix_attempts = 2
 max_auto_hops = 3               # max autonomous coordinator follow-ups per user request
+lead_mode = "active"            # active (lead reads, runs checks, makes small edits) | delegate (orchestration only); Shift+Tab toggles per project
+report_chars = 6000             # chars of a thread finish report the lead reads inline (full report via read_thread)
+resume_after_restart = true     # continue threads a daemon restart interrupted (false: one-click Resume instead)
 
 [worktrees]
 prune_after_apply = true        # remove worktree + merged branch once Apply succeeds (recreated lazily if resumed)
@@ -90,3 +93,15 @@ name = "OpenCode"
 command = ["opencode", "acp"]
 color = "#e5c07b"
 coordinator = false  # reaches MCP tools only through its execute tool, which coordinators may not use
+
+[budget]
+warn_tokens = 2000000           # warn when one thread has processed this many tokens (0 = off)
+pause_tokens = 0                # pause a thread at this many tokens until you message it (0 = off)
+
+# Your own prices (USD per million tokens) for cost estimates when a harness reports tokens but
+# no cost (e.g. codex). First entry whose `model` is contained in the model id wins.
+# [[pricing]]
+# model = "gpt-6"
+# input = 1.25
+# cached_input = 0.125
+# output = 10.0

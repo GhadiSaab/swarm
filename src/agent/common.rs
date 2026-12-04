@@ -341,6 +341,7 @@ mod tests {
             host: None,
             remote_dir: None,
             remote_path: None,
+            gated_writes: None,
         };
         assert_eq!(h.effective_protocol(), Protocol::Codex);
         h.command = vec!["codex-acp".into()];

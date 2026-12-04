@@ -96,6 +96,12 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        /// team name (`@backend`); derived from the title when empty
+        #[serde(default)]
+        role: Option<String>,
+        /// start in plan mode (read-only research + plan approval before editing)
+        #[serde(default)]
+        plan: bool,
     },
     /// List all configured accounts and their live auth / quota status → `Response::Accounts`.
     ListAccounts,
@@ -225,6 +231,93 @@ pub enum Request {
     },
     /// Open a teammate's read-only thread view → `Response::PeerThreadView`.
     OpenPeerThread { id: i64 },
+    /// Ask a teammate for the read-only diff of their thread (arrives as `Event::PeerThread`) → `Response::Ok`.
+    RequestPeerDiff { id: i64 },
+    /// Switch the project's lead between Active Lead and Delegate mode (`None` toggles) → `Response::Note`.
+    SetLeadMode {
+        project: i64,
+        #[serde(default)]
+        mode: Option<crate::config::LeadMode>,
+    },
+    /// Hide a thread from the sidebar and the lead (stops it if running) → `Response::Note`.
+    ArchiveThread { id: i64 },
+    /// Bring an archived thread back → `Response::Ok`.
+    UnarchiveThread { id: i64 },
+    /// Delete a thread: stop it, remove its worktree/branch and transcript → `Response::Note`.
+    /// Refuses unapplied changes unless `force`.
+    DeleteThread {
+        id: i64,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Archive every finished thread of the project (and stale stopped ones when `include_stale`) → `Response::Note`.
+    ArchiveFinished {
+        project: i64,
+        #[serde(default)]
+        include_stale: bool,
+    },
+    /// The project's archived threads → `Response::Threads`.
+    ListArchivedThreads { project: i64 },
+    /// Move a thread to another harness and/or model in place (same branch, worktree, history),
+    /// resuming running/stuck work with an automatic handoff → `Response::Note`.
+    SwitchThread {
+        thread: i64,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Live mid-turn state of a thread (what `inspect_thread` returns) → `Response::ToolResult`.
+    InspectThread { thread: i64 },
+    /// Continue a thread a daemon restart interrupted → `Response::Note`.
+    ResumeThread { id: i64 },
+    /// Hand the project lead off to a fresh session (summary first) → `Response::Note`.
+    HandoffLead { project: i64 },
+    /// PR-first finish: push thread `id`'s branch and open or update its PR → `Response::Note`.
+    OpenPr { id: i64 },
+    /// After its PR merged: remove thread `id`'s worktree and branch → `Response::Note`.
+    CleanupMerged { id: i64 },
+    /// Disk used by a project's thread worktrees and shared caches → `Response::DiskUsage`.
+    DiskUsage { project: i64 },
+    /// The project's task board → `Response::Tasks`.
+    ListTasks { project: i64 },
+    /// Add a board task (the user adds it; `assignee` = thread internal id) → `Response::Task`.
+    AddTask {
+        project: i64,
+        title: String,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        depends_on: Vec<i64>,
+        #[serde(default)]
+        assignee: Option<i64>,
+    },
+    /// Change board task `number` → `Response::Task`.
+    UpdateTask { project: i64, number: i64, patch: crate::daemon::tasks::TaskPatch },
+    /// Remove board task `number` → `Response::Ok`.
+    DeleteTask { project: i64, number: i64 },
+    /// Recent team mailbox messages → `Response::Mail`.
+    ListMail { project: i64 },
+    /// The user sends a team message (`to` = @name, #N, @lead, @all) → `Response::Ok`.
+    SendMail { project: i64, to: String, text: String },
+    /// Approve a plan-mode thread's plan → `Response::Note`.
+    ApprovePlan { thread: i64 },
+    /// Send a plan back with feedback → `Response::Note`.
+    RevisePlan { thread: i64, feedback: String },
+    /// Turn plan mode on/off for a thread (`None` toggles) → `Response::Note`.
+    SetThreadPlanMode {
+        thread: i64,
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// Rename a thread's team name (`@name`) → `Response::Note`.
+    SetThreadRole { thread: i64, role: String },
+    /// Stop a thread: cancel its work and drop queued messages (status → Done) → `Response::Ok`.
+    StopThread { id: i64 },
+    /// Interrupt a thread's running turn (Esc) without stopping the thread → `Response::Ok`.
+    InterruptThread { id: i64 },
+    /// Interrupt the project lead's running turn → `Response::Ok`.
+    InterruptLead { project: i64 },
     /// Inspect installed harnesses and current onboarding preferences → `Response::Setup`.
     GetSetup,
     /// Persist onboarding / setup wizard choices and reload daemon config → `Response::Setup`.
@@ -265,6 +358,10 @@ pub enum Response {
     Joined { project_id: i64, status: crate::share::ShareStatus },
     PeerThreadView(PeerThreadView),
     Setup(SetupInfo),
+    Tasks(Vec<crate::daemon::tasks::Task>),
+    Task(crate::daemon::tasks::Task),
+    Mail(Vec<crate::daemon::team::Mail>),
+    DiskUsage { bytes: u64, worktrees: u32 },
 }
 
 /// One detected base AI CLI shown on the First-Run / Setup screen.
@@ -296,6 +393,9 @@ pub struct PeerThreadView {
     pub thread: crate::store::PeerThread,
     pub project_name: String,
     pub messages: Vec<crate::store::PeerThreadMessage>,
+    /// the teammate thread's read-only diff (Conflict Radar), when one was received
+    #[serde(default)]
+    pub diff: Option<String>,
 }
 
 /// Result of a worktree garbage-collection / artifact-stripping pass.
@@ -403,6 +503,12 @@ pub struct ProjectView {
     /// live sharing state for this project (inactive by default)
     #[serde(default)]
     pub share: crate::share::ShareStatus,
+    /// how the lead works right now (Shift+Tab toggles)
+    #[serde(default)]
+    pub lead_mode: crate::config::LeadMode,
+    /// archived threads hidden from the sidebar
+    #[serde(default)]
+    pub archived_threads: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,6 +607,10 @@ pub enum Event {
     /// live context size of the agent session (see `AgentEvent::Context`)
     Context { used: u64, window: Option<u64> },
     ModelResolved { model: String },
+    /// swarm's permission policy refused a tool call (the agent is told why and keeps going).
+    PolicyDenied { title: String, reason: String },
+    /// The harness is retrying a transient provider error on its own.
+    Retrying { attempt: u32, message: String },
     TurnEnded { stop_reason: String },
     Exited { error: Option<String> },
     Error { message: String },
@@ -535,6 +645,14 @@ pub enum Event {
     ThreadActivity { project: i64, thread: i64, line: Option<String> },
     /// Project sharing status or live connected peers changed.
     ShareChanged { project: i64, status: crate::share::ShareStatus },
+    /// A task on the project's board was created or changed.
+    Task(crate::daemon::tasks::Task),
+    /// A task was removed from the board.
+    TaskDeleted { project: i64, number: i64 },
+    /// A team mailbox message was sent (direct or broadcast).
+    Mail(crate::daemon::team::Mail),
+    /// The project's lead switched between Active Lead and Delegate mode.
+    LeadModeChanged { project: i64, mode: crate::config::LeadMode },
     /// A teammate's read-only thread was created or updated.
     PeerThread(crate::store::PeerThread),
     /// A teammate's read-only thread emitted a live activity/transcript line.
@@ -557,6 +675,10 @@ impl Event {
             Event::ProjectDeleted { project } => Some(*project),
             Event::CoordinatorChanged { project, .. } => Some(*project),
             Event::ShareChanged { project, .. } => Some(*project),
+            Event::LeadModeChanged { project, .. } => Some(*project),
+            Event::Task(t) => Some(t.project_id),
+            Event::TaskDeleted { project, .. } => Some(*project),
+            Event::Mail(m) => Some(m.project_id),
             Event::PeerThread(pt) => Some(pt.project_id),
             Event::ThreadMessage(m) => Some(m.project_id),
             Event::ThreadActivity { project, .. } => Some(*project),
@@ -579,6 +701,8 @@ impl From<crate::agent::AgentEvent> for Event {
             }
             A::Context { used, window } => Event::Context { used, window },
             A::ModelResolved(model) => Event::ModelResolved { model },
+            A::PolicyDenied { title, reason } => Event::PolicyDenied { title, reason },
+            A::Retrying { attempt, message } => Event::Retrying { attempt, message },
             A::Error(message) => Event::Error { message },
             A::TurnEnded { stop_reason } => Event::TurnEnded { stop_reason },
             A::Exited { error } => Event::Exited { error },

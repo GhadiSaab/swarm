@@ -1,6 +1,7 @@
 //! The TUI: terminal setup, event loop, screen stack, mouse hit-testing.
 //! Talks to the daemon only over its socket (started on demand).
 mod accounts_modal;
+mod board;
 mod clipboard;
 mod commands;
 mod modals;
@@ -82,6 +83,10 @@ enum Msg {
     ThreadNote(i64, Result<String, String>),
     /// Background toast notification (e.g. worktree GC result)
     Toast(String),
+    /// disk used by a project's worktrees: (project, bytes, worktrees)
+    Usage(i64, u64, u32),
+    /// task board + mailbox contents for the Ctrl+T overlay
+    BoardLoaded(i64, Result<(Vec<crate::daemon::tasks::Task>, Vec<crate::daemon::team::Mail>), String>),
     /// something the daemon published (the subscription runs for the TUI's lifetime)
     Daemon(ipc::Event),
 }
@@ -126,6 +131,10 @@ struct App {
     remotes: remotes_modal::RemotesModal,
     /// Opt-in token-saver mods modal (`Ctrl+K` → Token-saver mods)
     mods: mods_modal::ModsModal,
+    /// Ctrl+T: the project's task board and team mailbox
+    board: board::BoardModal,
+    /// when the open project's disk usage was last measured
+    usage_at: Option<Instant>,
     /// E2EE project sharing & join modal (`Ctrl+K` → Share project / Join shared project)
     share_modal: share_modal::ShareModal,
     /// Base harnesses from `HomeInfo` (for "Add account" / "Add remote")
@@ -142,6 +151,8 @@ struct App {
     toast: Option<(String, Instant)>,
     /// Confirmation modal before deleting a project from swarm
     confirm_delete: Option<ConfirmDelete>,
+    /// a thread delete waiting for its confirming second request: (thread id, when)
+    pending_delete: Option<(i64, Instant)>,
     /// Harnesses for which we already triggered background live model discovery this session
     probed_models: std::collections::HashSet<String>,
     quit: bool,
@@ -218,6 +229,8 @@ impl App {
             accounts: accounts_modal::AccountsModal::default(),
             remotes: remotes_modal::RemotesModal::default(),
             mods: mods_modal::ModsModal::default(),
+            board: board::BoardModal::default(),
+            usage_at: None,
             share_modal: share_modal::ShareModal::default(),
             base_harnesses: Vec::new(),
             pending_login: None,
@@ -226,6 +239,7 @@ impl App {
             mouse_capture: true,
             toast: None,
             confirm_delete: None,
+            pending_delete: None,
             probed_models: std::collections::HashSet::new(),
             quit: false,
         }
@@ -654,7 +668,46 @@ impl App {
                 }
             }
             Msg::Toast(msg) => self.show_toast(msg),
+            Msg::Usage(pid, bytes, count) => {
+                if let Some(p) = self.project.as_mut().filter(|p| p.id == pid) {
+                    p.usage = Some((bytes, count));
+                }
+            }
+            Msg::BoardLoaded(pid, r) => {
+                if self.board.project == Some(pid) {
+                    match r {
+                        Ok((tasks, mail)) => {
+                            self.board.set_tasks(tasks);
+                            self.board.set_mail(mail);
+                        }
+                        Err(e) => self.board.notice = Some(e),
+                    }
+                }
+            }
             Msg::Daemon(ev) => {
+                // a teammate thread update may carry a newly received diff: reload its view
+                if let ipc::Event::PeerThread(pt) = &ev {
+                    if self.peer_thread.as_ref().is_some_and(|p| p.id == pt.id) {
+                        self.fetch_peer_thread(pt.id);
+                    }
+                }
+                // a thread finishing changes its worktree: re-measure (at most every 15 s)
+                if let ipc::Event::Thread(t) = &ev {
+                    let pid = self.project.as_ref().map(|p| p.id);
+                    if pid == Some(t.project_id)
+                        && t.status != crate::store::ThreadStatus::Working
+                        && self.usage_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+                    {
+                        self.usage_at = Some(Instant::now());
+                        self.fetch_usage(t.project_id);
+                    }
+                }
+                match &ev {
+                    ipc::Event::Task(t) => self.board.on_task(t.clone()),
+                    ipc::Event::TaskDeleted { project, number } => self.board.on_task_deleted(*project, *number),
+                    ipc::Event::Mail(m) => self.board.on_mail(m.clone()),
+                    _ => {}
+                }
                 if let ipc::Event::ProjectRenamed { project, name } = &ev {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == *project) {
                         p.name = name.clone();
@@ -701,6 +754,19 @@ impl App {
         let summary = self.projects.iter().find(|p| p.id == id).cloned();
         self.project = Some(project::ProjectScreen::new(id, summary));
         self.fetch_project(id);
+        self.fetch_usage(id);
+    }
+
+    /// Measure project `id`'s worktree disk usage in the background (sidebar footer).
+    fn fetch_usage(&self, id: i64) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(Response::DiskUsage { bytes, worktrees }) =
+                ipc::call_with_timeout(&Request::DiskUsage { project: id }, Duration::from_secs(60))
+            {
+                let _ = tx.send(Msg::Usage(id, bytes, worktrees));
+            }
+        });
     }
 
     /// (Re)load project `id`'s screen state from the daemon.
@@ -817,6 +883,10 @@ impl App {
         if self.share_modal.open {
             let area = f.area();
             self.share_modal.draw(f.buffer_mut(), area);
+        }
+        if self.board.open {
+            let area = f.area();
+            self.board.draw(f.buffer_mut(), area);
         }
         if self.palette.open {
             let area = f.area();
