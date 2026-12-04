@@ -14,7 +14,9 @@ pub(crate) use common::{
     build_spawn_command, drop_process_group, fatal_teardown, idle_since, is_auth_text, is_transient_disconnect,
     line_delta, prepare_mcp, tail_suffix, touch_activity, wait_exit, write_ndjson, PermReply,
 };
-pub use permissions::{coordinator_allows, is_safe_readonly_command, readonly_allows, Permissions, SWARM_TOOLS};
+pub use permissions::{coordinator_allows, is_safe_readonly_command, readonly_allows, Permissions};
+#[cfg(test)]
+pub use permissions::SWARM_TOOLS;
 pub(crate) use permissions::is_swarm_tool_name;
 
 use crate::config::{AcpSettings, HarnessDef, Protocol};

@@ -876,7 +876,8 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        // Break on lag so the TUI reconnects and reloads fresh state instead of silently losing events.
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(_) => break,
                     }
                 }

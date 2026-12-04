@@ -463,8 +463,6 @@ pub fn active_mods(st: &State, project: i64) -> Vec<crate::mods::ModId> {
     raw.iter().filter_map(|s| crate::mods::ModId::parse(s)).collect()
 }
 
-/// The instructions a new thread session starts with.
-
 pub fn set_model(st: &State, id: i64, model: Option<&str>) -> Result<()> {
     let requested = model.map(str::trim).filter(|m| !m.is_empty());
     let (project_id, resolved) = {
@@ -518,8 +516,6 @@ pub fn set_effort(st: &State, id: i64, effort: Option<&str>) -> Result<()> {
     coordinator::store_thread_message(st, project_id, id, Role::System, &note);
     Ok(())
 }
-
-/// The thread's live agent, started (and its session resumed or created) when needed.
 
 pub const ASKS: &str = "Asks for your OK: ";
 

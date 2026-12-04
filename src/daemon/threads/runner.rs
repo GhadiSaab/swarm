@@ -91,8 +91,6 @@ fn queued_note(title: &str) -> String {
     format!("Message queued for \"{title}\": it runs when the current step ends.")
 }
 
-/// What the thread transcript shows when a message was injected live into the running turn.
-
 /// A worker thread asks the coordinator for clarification or confirmation on a genuine ambiguity
 /// or tradeoff. The question is delivered to the coordinator immediately; when the thread ends
 /// its turn it pauses in `NeedsYou` ("Waiting for coordinator: …") until resumed by `message_thread`
@@ -146,8 +144,6 @@ pub fn ask_coordinator(
         "instruction": "Your question has been sent to the coordinator. Stop your current turn now and wait — you will be resumed automatically with the answer."
     }))
 }
-
-/// Reset per-thread `coordinator_asks` counters across a project when the user sends a new message.
 
 
 /// The user talks to thread `id` (internal id) from its screen.
@@ -528,8 +524,6 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
 }
 
 /// local-check / merge-request: land a done thread's changes without a click, or send the
-/// failure back to the same thread to fix (at most `ci_fix_attempts` times).
-
 pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModId]) -> String {
     let mod_notes = crate::mods::preamble_notes(mods);
     format!(
@@ -585,8 +579,6 @@ fn thread_shim_spec(project: i64, thread: i64) -> Result<McpServerSpec> {
         env: vec![],
     })
 }
-
-/// Change the model of thread `id` (`None` = harness default). Takes effect on its next turn.
 
 async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHandle>, bool)> {
     let (mut def, acp_settings) = {
