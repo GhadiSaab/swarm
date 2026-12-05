@@ -122,9 +122,13 @@ grep -q 'cancelled during SLEEP' "$alog" || fail "the agent never saw the cancel
 # ---- 5. Shift+Down / Shift+Up cycle lead ⇄ active teammates
 swarm ctl thread-send "$pid" 1 "QUIET_STEP" >/dev/null
 wait_cmd 10 '[ "$(status_of 1 status)" = working ]' || fail "thread did not resume"
+# The CLI reads the daemon directly. Wait for the project pane to receive the
+# thread update before sending a shortcut that uses the TUI's active-thread list.
+wait_for 'Working…' 10 || fail "project pane did not show the resumed thread"
+wait_cmd 10 'transcript 1 | grep -q "going quiet"' || fail "quiet step did not start"
 press S-Down
-wait_for 'Slow job' 5 || fail "Shift+Down did not open the teammate"
-wait_for 'esc interrupt' 5 || fail "thread screen lacks the interrupt hint"
+wait_for 'esc interrupt' 5 || fail "Shift+Down did not open the running teammate"
+assert_screen 'Slow job' || fail "Shift+Down opened the wrong teammate"
 screen | grep -q 'THREADS' && fail "still on the project screen after Shift+Down"
 press S-Down
 wait_for 'THREADS' 5 || fail "Shift+Down from the last teammate did not wrap back to the lead"
