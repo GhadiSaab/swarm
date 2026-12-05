@@ -1,4 +1,4 @@
-//! The coordinator's tools, called through `swarm mcp-shim --project <id>`
+//! The coordinator's tools, called through `swarmy mcp-shim --project <id>`
 //! (`Request::Tool`). Each returns a small JSON value the coordinator reads.
 use super::{coordinator, projects, tasks, team, threads, State};
 use crate::ipc::Event;

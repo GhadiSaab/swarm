@@ -5,7 +5,7 @@
 //! - One unified protocol powering BOTH:
 //!   1. **Direct mode** (embedded hub inside the host's local daemon — zero VPS needed, works over
 //!      Tailscale / WireGuard / LAN), and
-//!   2. **Relay mode** (`swarm relay --listen 0.0.0.0:7433` — tiny always-on zero-knowledge hub).
+//!   2. **Relay mode** (`swarmy relay --listen 0.0.0.0:7433` — tiny always-on zero-knowledge hub).
 //! - Outbound secret redaction so API keys, tokens, and local usernames never leave your machine.
 use crate::store::{PeerThread, Role, ThreadStatus};
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
-/// Default TCP port for `swarm relay` and Direct mode (falls back to OS-assigned if busy).
+/// Default TCP port for `swarmy relay` and Direct mode (falls back to OS-assigned if busy).
 pub const DEFAULT_PORT: u16 = 7433;
 /// Max recent encrypted events replayed to joining/reconnecting peers.
 const MAX_ROOM_HISTORY: usize = 300;
@@ -610,7 +610,7 @@ pub fn default_handle() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Room Hub (powers BOTH Direct Laptop Host AND standalone `swarm relay`)
+// Unified Room Hub (powers BOTH Direct Laptop Host AND standalone `swarmy relay`)
 // ---------------------------------------------------------------------------
 
 struct HubClient {
@@ -623,7 +623,7 @@ struct RoomState {
     history: VecDeque<WireMsg>,
     seen: HashSet<String>,
     clients: HashMap<u64, HubClient>,
-    /// Optional key check (set ONLY in Direct Laptop Host mode; None on zero-knowledge `swarm relay`).
+    /// Optional key check (set ONLY in Direct Laptop Host mode; None on zero-knowledge `swarmy relay`).
     verify_key: Option<String>,
 }
 
@@ -642,7 +642,7 @@ pub struct RoomHub {
 }
 
 impl RoomHub {
-    /// Zero-knowledge multi-room relay hub (`swarm relay`).
+    /// Zero-knowledge multi-room relay hub (`swarmy relay`).
     pub fn new_relay() -> Arc<Self> {
         Arc::new(Self { rooms: Mutex::new(HashMap::new()), allowed_room: None, seq: AtomicU64::new(1) })
     }
@@ -985,13 +985,13 @@ fn send_wire(tx: &mpsc::UnboundedSender<String>, msg: &WireMsg) -> bool {
     tx.send(s).is_ok()
 }
 
-/// Standalone zero-knowledge relay server (`swarm relay --listen 0.0.0.0:7433`).
+/// Standalone zero-knowledge relay server (`swarmy relay --listen 0.0.0.0:7433`).
 pub fn run_relay(listen: &str) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let listener = TcpListener::bind(listen).await.with_context(|| format!("binding relay on {listen}"))?;
         let local = listener.local_addr()?;
-        println!("swarm relay listening on {local} (zero-knowledge E2EE room hub)");
+        println!("swarmy relay listening on {local} (zero-knowledge E2EE room hub)");
         let hub = RoomHub::new_relay();
         let (tx, rx) = watch::channel(false);
         let srv = tokio::spawn(serve_hub(listener, hub, rx));

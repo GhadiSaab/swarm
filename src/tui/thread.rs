@@ -493,7 +493,7 @@ impl ThreadScreen {
         buf.set_style(area, theme::base());
         self.hits.clear();
         if area.width < 24 || area.height < 8 {
-            put(buf, 1, 0, area.right(), &vec![("✧ swarm ✧", theme::bold(theme::GOLD))]);
+            put(buf, 1, 0, area.right(), &vec![("✧ swarmy ✧", theme::bold(theme::GOLD))]);
             return;
         }
         let right = area.right().saturating_sub(2);

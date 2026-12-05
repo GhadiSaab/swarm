@@ -432,7 +432,7 @@ impl App {
                         self.projects = list;
                         self.home.reselect(keep, &self.projects);
                     }
-                    Err(e) => self.home.notice = Some(format!("can't reach swarm's background service: {e}")),
+                    Err(e) => self.home.notice = Some(format!("can't reach Swarmy's background service: {e}")),
                 }
             }
             Msg::HomeInfo(r) => {

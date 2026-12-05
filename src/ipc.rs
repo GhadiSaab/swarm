@@ -80,7 +80,7 @@ pub enum Request {
         thread: i64,
         effort: Option<String>,
     },
-    /// A coordinator or thread tool call relayed by `swarm mcp-shim` → `Response::ToolResult`.
+    /// A coordinator or thread tool call relayed by `swarmy mcp-shim` → `Response::ToolResult`.
     Tool {
         project: i64,
         #[serde(default)]
@@ -889,7 +889,7 @@ impl From<crate::agent::AgentEvent> for Event {
     }
 }
 
-/// Blocking client helper used by `swarm ctl`.
+/// Blocking client helper used by `swarmy ctl`.
 pub fn request_sync(req: &Request) -> Result<Value> {
     request_sync_with_timeout(req, std::time::Duration::from_secs(10))
 }

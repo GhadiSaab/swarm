@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 base="$(git -C "$root" rev-parse --verify "${1:?Pass the protected base commit}^{commit}")"
-candidate="${2:-$root/target/debug/swarm}"
+candidate="${2:-$root/target/debug/swarmy}"
 artifacts="${3:-$root/target/holdout-artifacts}"
 suite="$(mktemp -d "${TMPDIR:-/tmp}/swarm-holdout.XXXXXX")"
 trap 'rm -rf "$suite"' EXIT

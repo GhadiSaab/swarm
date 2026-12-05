@@ -1,4 +1,4 @@
-//! First-run & re-runnable Setup Wizard (`swarm` on first launch, `swarm setup`, or `Ctrl+K` → `Run setup wizard…`).
+//! First-run & re-runnable Setup Wizard (`swarmy` on first launch, `swarmy setup`, or `Ctrl+K` → `Run setup wizard…`).
 //!
 //! Apple-minimal 3-step onboarding over the live starfield:
 //!   1. Your AI Agents — live CLI detection (Claude, Codex, Copilot, Antigravity, OpenCode),
@@ -448,7 +448,7 @@ impl SetupScreen {
                 buf,
                 area,
                 area.y + area.height / 2,
-                &vec![("✧ swarm setup — widen terminal", theme::bold(theme::GOLD))],
+                &vec![("✧ swarmy setup — widen terminal", theme::bold(theme::GOLD))],
             );
             return;
         }
@@ -475,9 +475,9 @@ impl SetupScreen {
         let right = card.right().saturating_sub(3);
         let inner_w = right.saturating_sub(ix);
 
-        // Header: ✧ Welcome to swarm                          Step tabs: 1 Agents · 2 Preferences · 3 Start
+        // Header: ✧ Welcome to swarmy                          Step tabs: 1 Agents · 2 Preferences · 3 Start
         let hy = card.y + 1;
-        put(buf, ix, hy, right, &vec![("✧ ", theme::bold(theme::GOLD)), ("Welcome to swarm", theme::bold(theme::FG))]);
+        put(buf, ix, hy, right, &vec![("✧ ", theme::bold(theme::GOLD)), ("Welcome to swarmy", theme::bold(theme::FG))]);
 
         let skip_lbl = "Skip (esc)";
         let sw = width(skip_lbl);
@@ -661,7 +661,7 @@ impl SetupScreen {
                     let tip = fit(&format!("Install {}: {}", h.name, h.install_hint), inner_w);
                     put(buf, ix, tip_y, right, &vec![(tip.as_str(), theme::fg(theme::GOLD))]);
                 } else {
-                    let tip = fit("Your subscriptions stay 100% local — swarm never shares or proxies keys.", inner_w);
+                    let tip = fit("Your subscriptions stay 100% local — Swarmy never shares or proxies keys.", inner_w);
                     put(buf, ix, tip_y, right, &vec![(tip.as_str(), theme::faint())]);
                 }
             }
@@ -835,7 +835,7 @@ impl SetupScreen {
             ix + 4,
             y + 1,
             right,
-            &vec![("Open swarm in this folder and launch your own projects.", theme::faint())],
+            &vec![("Open Swarmy in this folder and launch your own projects.", theme::faint())],
         );
         self.hits.push((fresh_row, Hit::StartFresh));
         y += 3;

@@ -322,7 +322,7 @@ impl RemotesModal {
             r.y + 1,
             iw,
             &vec![(
-                "Run harnesses on homelab / cloud servers over SSH · full daemon: swarm --remote <host>",
+                "Run harnesses on homelab / cloud servers over SSH · full daemon: swarmy --remote <host>",
                 theme::faint(),
             )],
         );

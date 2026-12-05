@@ -1,6 +1,6 @@
 //! A project's coordinator: one long-lived ACP session per project, cwd = the project
 //! folder. It chats and answers small questions itself; real work goes to threads
-//! through its tools (`swarm mcp-shim`, see `tools.rs`). Its permission requests are
+//! through its tools (`swarmy mcp-shim`, see `tools.rs`). Its permission requests are
 //! answered by `Permissions::Coordinator`: swarm's tools and read-only tools pass,
 //! edits and commands are rejected.
 //!
@@ -1197,7 +1197,7 @@ impl Reply {
     }
 }
 
-/// `swarm mcp-shim --project <id> --socket <path>`: the coordinator's tools.
+/// `swarmy mcp-shim --project <id> --socket <path>`: the coordinator's tools.
 fn shim_spec(project: i64) -> Result<McpServerSpec> {
     let exe = std::env::current_exe()?;
     Ok(McpServerSpec {

@@ -233,7 +233,7 @@ impl App {
         let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         ratatui::restore();
         println!(
-            "\n  Signing in to {} (isolated home: {})\n  Complete the sign-in flow to return to swarm.\n",
+            "\n  Signing in to {} (isolated home: {})\n  Complete the sign-in flow to return to Swarmy.\n",
             acct.name,
             crate::paths::account_dir(&acct.id).display()
         );
@@ -531,7 +531,7 @@ impl App {
         widgets::put(buf, ix, y, right, &vec![(title.as_str(), theme::bold(theme::FG))]);
         y += 2;
 
-        let line1 = widgets::fit("Removes chat history, threads, and isolated swarm worktrees.", iw);
+        let line1 = widgets::fit("Removes chat history, threads, and isolated Swarmy worktrees.", iw);
         widgets::put(buf, ix, y, right, &vec![(line1.as_str(), theme::mute())]);
         y += 1;
         let line2 = widgets::fit("Your actual project folder is never touched:", iw);

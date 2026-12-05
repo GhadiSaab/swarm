@@ -29,5 +29,5 @@ python3 scripts/check-policy.py "$artifacts/clippy.json"
 mkdir -p "$artifacts/unit-data"
 XDG_DATA_HOME="$artifacts/unit-data" cargo test --locked --workspace
 if [ "$mode" = --static ]; then exit 0; fi
-cargo build --locked --bin swarm
-exec bash scripts/run-e2e.sh "$mode" "$root" "${CARGO_TARGET_DIR:-$root/target}/debug/swarm" "$artifacts"
+cargo build --locked --bin swarmy
+exec bash scripts/run-e2e.sh "$mode" "$root" "${CARGO_TARGET_DIR:-$root/target}/debug/swarmy" "$artifacts"

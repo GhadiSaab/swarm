@@ -14,7 +14,7 @@
 set -u
 export LC_ALL=C.UTF-8
 
-E2E_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$(dirname "$0")/lib.sh"
 E2E_TMP="$(mktemp -d "${TMPDIR:-/tmp}/swarm-e2e-share.XXXXXX")"
 E2E_SESSION="swarm-e2e-share"
 E2E_FAILED=0
@@ -51,10 +51,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -z "${E2E_SKIP_BUILD:-}" ]; then
-  (cd "$E2E_ROOT" && cargo build --quiet) || fail "cargo build failed"
-fi
-export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
+e2e_use_binary || fail "could not prepare the Swarmy binary"
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 
 # Set up two isolated user environments (Alice & Bob)

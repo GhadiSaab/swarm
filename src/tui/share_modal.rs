@@ -524,7 +524,7 @@ impl ShareModal {
                 &vec![
                     (r_mark, r_st),
                     ("Always-on Relay          ", if self.relay_mode { theme::bold(theme::FG) } else { theme::mute() }),
-                    ("(tiny `swarm relay` on VPS / homelab · 24/7)", theme::faint()),
+                    ("(tiny `swarmy relay` on VPS / homelab · 24/7)", theme::faint()),
                 ],
             );
             self.hits.push((r_row, Hit::ModeRelay));
@@ -606,7 +606,7 @@ impl ShareModal {
             right,
             &vec![
                 ("Invite link  ", theme::bold(theme::FG)),
-                ("(256-bit E2EE key — paste into `swarm join`)", theme::faint()),
+                ("(256-bit E2EE key — paste into `swarmy join`)", theme::faint()),
             ],
         );
         y += 1;

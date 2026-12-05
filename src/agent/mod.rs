@@ -108,7 +108,7 @@ impl TransportStop {
     }
 }
 
-/// One stdio MCP server offered to the agent (coordinators get `swarm mcp-shim`).
+/// One stdio MCP server offered to the agent (coordinators get `swarmy mcp-shim`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpServerSpec {
     pub name: String,

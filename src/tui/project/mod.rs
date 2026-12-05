@@ -68,7 +68,7 @@ pub(super) const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "archived", arg_hint: None, desc: "Show archived threads (unarchive)", takes_arg: false },
     SlashCommand { name: "sidebar", arg_hint: None, desc: "Toggle threads sidebar", takes_arg: false },
     SlashCommand { name: "setup", arg_hint: None, desc: "Re-run setup wizard", takes_arg: false },
-    SlashCommand { name: "delete", arg_hint: None, desc: "Delete this project from swarm", takes_arg: false },
+    SlashCommand { name: "delete", arg_hint: None, desc: "Delete this project from Swarmy", takes_arg: false },
     SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
 ];
 

@@ -29,8 +29,8 @@ const HOME_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "remotes", arg_hint: None, desc: "Manage remote SSH / homelab harnesses", takes_arg: false },
     SlashCommand { name: "clean", arg_hint: None, desc: "Clean up idle / orphan worktrees", takes_arg: false },
     SlashCommand { name: "help", arg_hint: None, desc: "Open command palette (Ctrl+K)", takes_arg: false },
-    SlashCommand { name: "quit", arg_hint: None, desc: "Quit swarm", takes_arg: false },
-    SlashCommand { name: "exit", arg_hint: None, desc: "Quit swarm", takes_arg: false },
+    SlashCommand { name: "quit", arg_hint: None, desc: "Quit Swarmy", takes_arg: false },
+    SlashCommand { name: "exit", arg_hint: None, desc: "Quit Swarmy", takes_arg: false },
 ];
 
 /// The command word of a prompt that starts like a `/command` (`"/exit"`, `"/foo bar"`), or
@@ -527,7 +527,7 @@ impl Home {
         self.hits.clear();
         let (w, h) = (area.width, area.height);
         if w < 20 || h < 8 {
-            put_centered(buf, area, h / 2, &vec![("✧ swarm ✧", theme::bold(theme::GOLD))]);
+            put_centered(buf, area, h / 2, &vec![("✧ swarmy ✧", theme::bold(theme::GOLD))]);
             self.rows.clear();
             return;
         }
@@ -545,7 +545,7 @@ impl Home {
 
         let mut clear: Vec<Rect> = Vec::new();
 
-        // top-left remote daemon badge when connected via `swarm --remote <host>`
+        // top-left remote daemon badge when connected via `swarmy --remote <host>`
         if let Ok(rhost) = std::env::var("SWARM_REMOTE_HOST") {
             if !rhost.trim().is_empty() && h >= 10 {
                 let label = format!("☁ {rhost}");
@@ -620,7 +620,7 @@ impl Home {
         }
 
         // wordmark + question
-        let mark = put_centered(buf, area, y_mark, &vec![("✧  s w a r m  ✧", theme::bold(theme::GOLD))]);
+        let mark = put_centered(buf, area, y_mark, &vec![("✧  s w a r m y  ✧", theme::bold(theme::GOLD))]);
         clear.push(widgets::pad(mark, 3, 0));
         let q = put_centered(buf, area, y_question, &vec![("What are you working on?", theme::mute())]);
         clear.push(widgets::pad(q, 2, 0));

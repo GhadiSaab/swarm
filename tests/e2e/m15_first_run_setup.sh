@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end verification (zero tokens) for the First-Run & Re-runnable Setup Screen:
-#   1. Brand-new user (no config.toml) launches `swarm` -> opens "Welcome to swarm" Setup wizard automatically.
+#   1. Brand-new user (no config.toml) launches `swarm` -> opens "Welcome to swarmy" Setup wizard automatically.
 #   2. Walks through Step 1 (Agents) -> Step 2 (Handle, Token mode, Permissions) -> Step 3 (Summary + Start fresh).
 #   3. Persists handle, permission_policy, and coordinator into config.toml and lands cleanly on Home.
 #   4. Second launch of `swarm` skips Setup and opens Home directly.
@@ -9,7 +9,7 @@
 set -u
 export LC_ALL=C.UTF-8
 
-E2E_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$(dirname "$0")/lib.sh"
 E2E_TMP="$(mktemp -d "${TMPDIR:-/tmp}/swarm-e2e-setup.XXXXXX")"
 E2E_SESSION="swarm-e2e-setup"
 E2E_FAILED=0
@@ -38,10 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -z "${E2E_SKIP_BUILD:-}" ]; then
-  (cd "$E2E_ROOT" && cargo build --quiet) || fail "cargo build failed"
-fi
-export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
+e2e_use_binary || fail "could not prepare the Swarmy binary"
 
 for who in friend host; do
   mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarm" "$E2E_TMP/$who/run" "$E2E_TMP/$who/repo"
@@ -64,7 +61,7 @@ tmux kill-session -t "$E2E_SESSION" 2>/dev/null
 tmux new-session -d -s "$E2E_SESSION" -x 110 -y 34 -c "$E2E_TMP/friend/repo" \
   "env XDG_DATA_HOME='$E2E_TMP/friend/data' XDG_CONFIG_HOME='$E2E_TMP/friend/config' XDG_RUNTIME_DIR='$E2E_TMP/friend/run' PATH='$PATH' USER='newuser' swarm"
 
-wait_tui 'Welcome to swarm' 15 || fail "First-run setup screen did not appear"
+wait_tui 'Welcome to swarmy' 15 || fail "First-run setup screen did not appear"
 wait_tui '1 Agents' 5 || fail "Step 1 header missing"
 wait_tui 'Continue' 5 || fail "Continue CTA missing"
 
@@ -104,7 +101,7 @@ tmux kill-session -t "$E2E_SESSION" 2>/dev/null
 tmux new-session -d -s "$E2E_SESSION" -x 110 -y 34 -c "$E2E_TMP/friend/repo" \
   "env XDG_DATA_HOME='$E2E_TMP/friend/data' XDG_CONFIG_HOME='$E2E_TMP/friend/config' XDG_RUNTIME_DIR='$E2E_TMP/friend/run' PATH='$PATH' USER='newuser' swarm"
 wait_tui 's w a r m' 12 || fail "Second launch did not open Home directly"
-if tmux capture-pane -t "$E2E_SESSION" -p 2>/dev/null | grep -q 'Welcome to swarm'; then
+if tmux capture-pane -t "$E2E_SESSION" -p 2>/dev/null | grep -q 'Welcome to swarmy'; then
   fail "Second launch unexpectedly showed Setup screen again"
 fi
 tmux send-keys -t "$E2E_SESSION" C-c
@@ -132,7 +129,7 @@ tmux kill-session -t "$E2E_SESSION" 2>/dev/null
 tmux new-session -d -s "$E2E_SESSION" -x 120 -y 38 -c "$E2E_TMP/friend/repo" \
   "env XDG_DATA_HOME='$E2E_TMP/friend/data' XDG_CONFIG_HOME='$E2E_TMP/friend/config' XDG_RUNTIME_DIR='$E2E_TMP/friend/run' PATH='$PATH' swarm setup"
 
-wait_tui 'Welcome to swarm' 12 || fail "`swarm setup` did not open Setup screen"
+wait_tui 'Welcome to swarmy' 12 || fail "`swarm setup` did not open Setup screen"
 # Step 1 -> Step 2 -> Step 3
 tmux send-keys -t "$E2E_SESSION" Enter
 wait_tui 'Display handle' 5 || fail "Step 2 did not open on re-run"

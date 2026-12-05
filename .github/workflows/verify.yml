@@ -40,8 +40,8 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y tmux jq ripgrep
-      - run: cargo build --locked --bin swarm
-      - run: bash scripts/run-e2e.sh --full "$PWD" "$PWD/target/debug/swarm" "$PWD/target/e2e-artifacts"
+      - run: cargo build --locked --bin swarmy
+      - run: bash scripts/run-e2e.sh --full "$PWD" "$PWD/target/debug/swarmy" "$PWD/target/e2e-artifacts"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -59,7 +59,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y tmux jq ripgrep
-      - run: cargo build --locked --bin swarm
+      - run: cargo build --locked --bin swarmy
       - run: bash scripts/verify-holdouts.sh "$SWARM_HOLDOUT_BASE"
         env:
           SWARM_HOLDOUT_BASE: ${{ github.event.pull_request.base.sha }}

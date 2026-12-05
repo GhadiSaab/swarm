@@ -16,7 +16,7 @@ sysdirs="$(dirname "$(command -v tmux)"):$(dirname "$(command -v git)"):$(dirnam
 export PATH="$bin:${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$sysdirs"
 
 tui_start 120 36 "$E2E_TMP"
-wait_for 'Welcome to swarm' 15 || fail "setup wizard not shown on first run"
+wait_for 'Welcome to swarmy' 15 || fail "setup wizard not shown on first run"
 wait_for 'Detected 3 ready AI CLI' 5 || fail "setup did not identify the three available harnesses"
 for harness in Claude Codex Copilot; do
   assert_screen "$harness.*Ready" || fail "setup did not show $harness as ready"
@@ -39,6 +39,6 @@ for _ in $(seq 50); do tmux has-session -t "$E2E_SESSION" 2>/dev/null || break; 
 tui_start 120 36 "$E2E_TMP"
 wait_for 's w a r m' 15 || fail "Home not shown on second run"
 sleep 0.5
-if screen | grep -q 'Welcome to swarm'; then fail "setup wizard shown again"; fi
+if screen | grep -q 'Welcome to swarmy'; then fail "setup wizard shown again"; fi
 press C-c
 echo "PASS m6_first_run"

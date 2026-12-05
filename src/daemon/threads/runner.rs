@@ -718,7 +718,7 @@ pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModI
     )
 }
 
-/// `swarm mcp-shim --project <pid> --thread <tid> --socket <path>`: peer thread tools.
+/// `swarmy mcp-shim --project <pid> --thread <tid> --socket <path>`: peer thread tools.
 fn thread_shim_spec(project: i64, thread: i64) -> Result<McpServerSpec> {
     let exe = std::env::current_exe()?;
     Ok(McpServerSpec {

@@ -579,7 +579,7 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let mut text = String::from(
-            "# swarm config. Everything below is the built-in default, commented out:\n\
+            "# Swarmy config. Everything below is the built-in default, commented out:\n\
              # uncomment and change what you want. Harness entries merge by id.\n\n",
         );
         for line in DEFAULT_TOML.lines().skip_while(|l| l.starts_with('#')) {
@@ -710,7 +710,7 @@ impl Config {
 
         let body = toml::to_string_pretty(&toml::Value::Table(root)).context("serializing swarm config")?;
         let out =
-            format!("# swarm config — edit anytime or re-run `swarm setup` (Ctrl+K → Run setup wizard).\n\n{body}");
+            format!("# Swarmy config — edit anytime or re-run `swarmy setup` (Ctrl+K → Run setup wizard).\n\n{body}");
         std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }

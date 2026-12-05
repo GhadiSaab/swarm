@@ -119,7 +119,7 @@ impl App {
                     });
                     items.push(PaletteItem {
                         label: "Delete this project…".into(),
-                        detail: "Removes swarm history & worktrees (keeps folder)".into(),
+                        detail: "Removes Swarmy history & worktrees (keeps folder)".into(),
                         category: "Project",
                         action: A::DeleteProject(p.id),
                     });
@@ -198,7 +198,7 @@ impl App {
                     if let Some(p) = self.projects.iter().find(|p| p.id == id) {
                         items.push(PaletteItem {
                             label: format!("Delete project · {}…", p.name),
-                            detail: "Removes swarm history & worktrees (keeps folder)".into(),
+                            detail: "Removes Swarmy history & worktrees (keeps folder)".into(),
                             category: "Project",
                             action: A::DeleteProject(p.id),
                         });
@@ -309,7 +309,7 @@ impl App {
             action: A::OpenSetup,
         });
         items.push(PaletteItem {
-            label: "Quit swarm".into(),
+            label: "Quit Swarmy".into(),
             detail: "Ctrl+C".into(),
             category: "App",
             action: A::Quit,

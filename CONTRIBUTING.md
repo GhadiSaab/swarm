@@ -1,4 +1,4 @@
-# Contributing to swarm
+# Contributing to Swarmy
 
 Install the pinned Rust toolchain through rustup. For the Linux end-to-end checks, install
 Git, tmux, jq, ripgrep, Python 3, and the standard GNU command-line tools.
@@ -40,3 +40,26 @@ with tmux, jq, Python 3, and Chromium.
 Repository maintainers should require the three Verify checks and Code Owner approval in the
 default-branch ruleset to make the workflow and holdout policy merge requirements. The holdout
 job records the tested base revision and the candidate binary’s SHA-256 digest.
+
+## Releases
+
+Update the version in the root `Cargo.toml` and refresh `Cargo.lock` with
+`cargo update --workspace`. After the changes land on the default branch, push
+an annotated `vMAJOR.MINOR.PATCH` tag matching the package version, such as `v0.1.0`.
+
+```sh
+git tag -a v0.1.0 -m "Swarmy v0.1.0"
+git push origin v0.1.0
+```
+
+The [Release workflow](.github/workflows/release.yml) runs the full verification
+suite and cross-compiles static Linux binaries for x86-64, ARM64, and ARMv7. It
+runs each binary's version command before packaging it, starts the daemon on
+Alpine, and builds and installs the x86-64 Arch Linux package with Pacman. A
+successful tag run publishes the three archives, the Arch package and
+`SHA256SUMS` to GitHub Releases. Run the workflow manually to build downloadable
+CI artifacts without publishing a release.
+
+The executable is now `swarmy`. Existing config and data still live in the
+`swarm` directories under XDG. After upgrading a running installation, use
+`swarmy ctl daemon-restart` to switch the background daemon to the new executable.

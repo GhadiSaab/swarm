@@ -7,7 +7,7 @@
 //! - `serena`        (`oraios/serena`): LSP semantic code navigation MCP (60-80% on file exploration)
 //! - `context-mode`  (`mksglu/context-mode`): SQLite FTS5 tool/log sandbox MCP (70-90% on logs/web/API)
 //! - `context7`      (`upstash/context7`): version-matched live library docs MCP
-//! - `output-filter` (built-in): zero-dependency `swarm compact-run` log compactor with full raw log saved
+//! - `output-filter` (built-in): zero-dependency `swarmy compact-run` log compactor with full raw log saved
 use crate::agent::McpServerSpec;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,7 @@ impl ModId {
             Self::Serena => "LSP symbol navigation MCP (fetch exact functions instead of whole files)",
             Self::ContextMode => "SQLite FTS5 sandbox MCP for large build logs, API payloads, and web pages",
             Self::Context7 => "Live version-accurate library docs MCP to prevent outdated-API retry loops",
-            Self::OutputFilter => "Built-in zero-dep `swarm compact-run` wrapper (saves full raw log to /tmp)",
+            Self::OutputFilter => "Built-in zero-dep `swarmy compact-run` wrapper (saves full raw log to /tmp)",
         }
     }
 
@@ -378,7 +378,7 @@ pub fn preamble_notes(active: &[ModId]) -> String {
             ModId::OutputFilter => {
                 notes.push(
                     "Token-saver mod `output-filter` is active: ALWAYS wrap noisy build, render, lint, and test \
-                     commands with `swarm compact-run -- <command>` to strip progress spam and ANSI noise while \
+                     commands with `swarmy compact-run -- <command>` to strip progress spam and ANSI noise while \
                      keeping all errors intact (full raw log saved to /tmp)."
                         .to_string(),
                 );
@@ -676,7 +676,7 @@ pub fn ensure_token_saver_prereqs() -> Vec<String> {
         if matches!(check_status(m), ModStatus::Missing { .. }) && m.install_cmd().is_some() {
             match install_mod(m) {
                 Ok(msg) => notes.push(msg),
-                Err(e) => eprintln!("swarm: optional mod {} install skipped: {e:#}", m.as_str()),
+                Err(e) => eprintln!("swarmy: optional mod {} install skipped: {e:#}", m.as_str()),
             }
         }
     }
@@ -785,7 +785,7 @@ pub fn compact_output(raw: &str, max_lines: usize) -> (String, bool) {
     if filtered.len() <= max_lines {
         let mut res = filtered.join("\n");
         if noise_skipped > 0 {
-            res.push_str(&format!("\n[swarm compact-run: omitted {noise_skipped} progress/passing lines]"));
+            res.push_str(&format!("\n[swarmy compact-run: omitted {noise_skipped} progress/passing lines]"));
         }
         return (res, noise_skipped > 0);
     }
@@ -829,7 +829,7 @@ pub fn compact_output(raw: &str, max_lines: usize) -> (String, bool) {
 /// print the compacted output, and return the original exit code.
 pub fn compact_run(cmd: &[String]) -> Result<i32> {
     let Some((prog, args)) = cmd.split_first() else {
-        bail!("usage: swarm compact-run -- <command> [args...]");
+        bail!("usage: swarmy compact-run -- <command> [args...]");
     };
     let out =
         std::process::Command::new(prog).args(args).output().with_context(|| format!("running {}", cmd.join(" ")))?;

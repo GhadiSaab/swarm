@@ -1,9 +1,9 @@
-# swarm default configuration. User overrides live in $XDG_CONFIG_HOME/swarm/config.toml
+# Swarmy default configuration. User overrides live in $XDG_CONFIG_HOME/swarm/config.toml
 # (harness entries merge by id; other keys override).
 
 routing_rules = "heavy coding → codex; cheap lookups and log reading → copilot; planning and writing → claude; docs and research → agy"
 
-# Opt-in token-saver mods (empty = Normal mode, default). Toggle via Ctrl+K → Mods or `swarm mod`.
+# Opt-in token-saver mods (empty = Normal mode, default). Toggle via Ctrl+K → Mods or `swarmy mod`.
 # Available: "rtk", "serena", "context-mode", "context7", "output-filter"
 mods = []
 
@@ -29,7 +29,7 @@ startup_timeout_secs = 60      # initialize / session/new / session/load
 
 # [share]
 # mode = "relay"               # "direct" (default) | "relay"
-# relay = "homelab.ts.net:7433" # default Always-on Relay address (`swarm relay`)
+# relay = "homelab.ts.net:7433" # default Always-on Relay address (`swarmy relay`)
 # handle = "alice"             # default display handle in shared chats
 # share_activity = false       # stream live tool activity by default (off = reports & changed files only)
 

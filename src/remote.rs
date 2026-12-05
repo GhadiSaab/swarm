@@ -190,7 +190,10 @@ pub fn run_remote_sh(host: &str, script: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Probe `host` over SSH: OS/arch, whether `cli_bin`, `rsync`, `python3`, `swarm`, `cargo` exist.
+// Prefer the renamed CLI and allow hosts that still run the original executable.
+const FIND_SWARMY: &str = "command -v swarmy || command -v swarm";
+
+/// Probe `host` over SSH for its OS, architecture, and installed executables.
 pub fn probe_host(host: &str, cli_bin: &str) -> Result<HostProbe> {
     let q_cli = shell_quote(cli_bin);
     let script = format!(
@@ -200,7 +203,7 @@ pub fn probe_host(host: &str, cli_bin: &str) -> Result<HostProbe> {
          echo CLI=$(command -v {q_cli} 2>/dev/null || true); \
          echo RSYNC=$(command -v rsync 2>/dev/null || true); \
          echo PYTHON3=$(command -v python3 2>/dev/null || true); \
-         echo SWARM=$(command -v swarm 2>/dev/null || true); \
+         echo SWARM=$({FIND_SWARMY}); \
          echo CARGO=$(command -v cargo 2>/dev/null || true)"
     );
     let out = run_remote_sh(host, &script)?;
@@ -472,9 +475,8 @@ for line in sys.stdin:
   sys.stdout.flush()
 "#;
 
-/// Rewrite a local `swarm mcp-shim` spec into one executable on a remote host via a
-/// reverse-forwarded Unix socket (`remote_sock`). Uses remote `swarm mcp-shim` if present,
-/// or falls back automatically to `python3 -c REMOTE_MCP_PY` (zero remote swarm install needed!).
+/// Route a local `swarmy mcp-shim` spec through a reverse-forwarded Unix socket.
+/// Use the remote executable when available, with a Python fallback.
 pub fn rewrite_mcp_for_remote(
     specs: &[crate::agent::McpServerSpec],
     remote_sock: &str,
@@ -496,8 +498,8 @@ pub fn rewrite_mcp_for_remote(
             if let Some(proj) = project {
                 let mut sh_cmd = format!(
                     "{REMOTE_PATH_EXPORT}; \
-                     if command -v swarm >/dev/null 2>&1; then \
-                       exec swarm mcp-shim --project {} {} --socket {}; \
+                     if swarmy_bin=$({FIND_SWARMY}); then \
+                       exec \"$swarmy_bin\" mcp-shim --project {} {} --socket {}; \
                      else \
                        exec python3 -u -c {} {} {} {}; \
                      fi",
@@ -569,8 +571,8 @@ pub fn build_remote_tokio_command(
     cmd
 }
 
-/// Active SSH Unix-socket tunnel to a persistent `swarm daemon` running on a remote host
-/// (`swarm --remote <host>`). Cleans up the local forwarded socket on drop.
+/// Active SSH Unix-socket tunnel to a persistent Swarmy daemon on a remote host.
+/// Cleans up the local forwarded socket on drop.
 pub struct RemoteDaemonTunnel {
     pub host: String,
     pub local_socket: PathBuf,
@@ -578,21 +580,23 @@ pub struct RemoteDaemonTunnel {
 }
 
 impl RemoteDaemonTunnel {
-    /// Ensure `swarm daemon` is running on `host`, discover its Unix socket path, and
+    /// Ensure the daemon is running on `host`, discover its Unix socket path, and
     /// open a local forwarded Unix socket via `ssh -N -L`.
     pub fn connect(host: &str) -> Result<RemoteDaemonTunnel> {
         let host = validate_host(host)?;
-        // 1. Verify remote `swarm` exists, start daemon if needed, and ask its socket path.
+        // 1. Find the remote executable and ask for its socket path.
         let remote_sock = run_remote_sh(
             &host,
-            "command -v swarm >/dev/null 2>&1 || { echo 'MISSING_SWARM' >&2; exit 42; }; \
-             swarm ctl status >/dev/null 2>&1 || { nohup swarm daemon >/dev/null 2>&1 </dev/null & sleep 0.6; }; \
-             swarm ctl socket-path",
+            &format!(
+                "swarmy_bin=$({FIND_SWARMY}) || {{ echo 'MISSING_SWARM' >&2; exit 42; }}; \
+                 \"$swarmy_bin\" ctl status >/dev/null 2>&1 || {{ nohup \"$swarmy_bin\" daemon >/dev/null 2>&1 </dev/null & sleep 0.6; }}; \
+                 \"$swarmy_bin\" ctl socket-path"
+            ),
         )
         .map_err(|e| {
             let s = format!("{e:#}");
             if s.contains("MISSING_SWARM") {
-                anyhow!("`swarm` is not installed on {host}. Install it first with: swarm remote bootstrap {host}")
+                anyhow!("`swarmy` is not installed on {host}. Install it first with: swarmy remote bootstrap {host}")
             } else {
                 e
             }
@@ -602,7 +606,7 @@ impl RemoteDaemonTunnel {
             .last()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("could not determine remote swarm socket on {host}"))?
+            .ok_or_else(|| anyhow!("could not determine remote Swarmy socket on {host}"))?
             .to_string();
 
         // 2. Bind a local Unix socket forwarded directly to `remote_sock`.
@@ -674,40 +678,35 @@ impl Drop for RemoteDaemonTunnel {
     }
 }
 
-/// Bootstrap `swarm` onto a remote host (syncs source and builds via remote `cargo install --path .`
-/// if `cargo` is available on the remote host, then starts `swarm daemon`).
+/// Bootstrap Swarmy onto a remote host and start its daemon.
 pub fn bootstrap_remote_daemon(host: &str, local_repo: Option<&Path>) -> Result<String> {
     let host = validate_host(host)?;
-    let probe = probe_host(&host, "swarm")?;
+    let probe = probe_host(&host, "swarmy")?;
     if probe.has_swarm {
-        let sock = run_remote_sh(
-            &host,
-            "swarm ctl status >/dev/null 2>&1 || { nohup swarm daemon >/dev/null 2>&1 </dev/null & sleep 0.6; }; \
-             swarm ctl status",
-        )?;
-        return Ok(format!("swarm is already installed on {host} ({} {}): {}", probe.os, probe.arch, sock.trim()));
+        let sock = run_remote_sh(&host, &format!("swarmy_bin=$({FIND_SWARMY}) && \"$swarmy_bin\" ctl status"))?;
+        return Ok(format!("Swarmy is already installed on {host} ({} {}): {}", probe.os, probe.arch, sock.trim()));
     }
     if !probe.has_cargo {
         bail!(
-            "`swarm` and `cargo` are not installed on {host} ({} {}). Install Rust (`rustup`) or copy a compatible `swarm` binary into ~/.local/bin/swarm on {host}.",
+            "`swarmy` and `cargo` are not installed on {host} ({} {}). Install Rust (`rustup`) or copy a compatible binary into ~/.local/bin/swarmy on {host}.",
             probe.os,
             probe.arch
         );
     }
     let repo = local_repo.filter(|p| p.join("Cargo.toml").exists()).ok_or_else(|| {
-        anyhow!("run `swarm remote bootstrap {host}` from inside the swarm source directory to build remotely")
+        anyhow!("run `swarmy remote bootstrap {host}` from inside the Swarmy source directory to build remotely")
     })?;
     let remote_src = "~/.cache/swarm-src";
     sync_to_remote(&host, repo, remote_src)?;
     let build_out = run_remote_sh(
         &host,
         &format!(
-            "cd {} && cargo install --path . --force && (swarm ctl status >/dev/null 2>&1 || (nohup swarm daemon >/dev/null 2>&1 </dev/null & sleep 0.6)) && swarm ctl status",
+            "cd {} && cargo install --path . --locked --force && swarmy ctl status",
             remote_shell_path(remote_src)
         ),
     )?;
     Ok(format!(
-        "Built and started swarm daemon on {host} ({} {}): {}",
+        "Built and started Swarmy daemon on {host} ({} {}): {}",
         probe.os,
         probe.arch,
         build_out.lines().last().unwrap_or("running").trim()

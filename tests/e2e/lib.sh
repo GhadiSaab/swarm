@@ -8,6 +8,25 @@ E2E_FAILED=0
 
 fail() { echo "FAIL: $*" >&2; E2E_FAILED=1; e2e_teardown; exit 1; }
 
+e2e_use_binary() {
+  if [ -z "${E2E_BIN_DIR:-}" ]; then
+    local build_dir="${CARGO_TARGET_DIR:-$E2E_ROOT/target}"
+    case "$build_dir" in
+      /*) ;;
+      *) build_dir="$E2E_ROOT/$build_dir" ;;
+    esac
+    if [ -z "${E2E_SKIP_BUILD:-}" ]; then
+      (cd "$E2E_ROOT" && cargo build --locked --quiet --bin swarmy) || return 1
+    fi
+    # Keep the original process name for fixture assertions and run the same binary under both names.
+    mkdir -p "$E2E_TMP/bin" &&
+      cp --reflink=auto "$build_dir/debug/swarmy" "$E2E_TMP/bin/swarm" &&
+      ln -s swarm "$E2E_TMP/bin/swarmy" || return 1
+    E2E_BIN_DIR="$E2E_TMP/bin"
+  fi
+  export PATH="$E2E_BIN_DIR:$PATH"
+}
+
 e2e_setup() {
   # Secrets for the copilot harness; sourced silently, never echoed.
   # SWARM_E2E_ENV: optional file of env vars for the real harnesses (e.g. COPILOT_GITHUB_TOKEN)
@@ -19,11 +38,8 @@ e2e_setup() {
   mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME/swarm" "$XDG_RUNTIME_DIR"
   chmod 700 "$XDG_RUNTIME_DIR"
   cp "$E2E_ROOT/tests/e2e/config.test.toml" "$XDG_CONFIG_HOME/swarm/config.toml"
-  if [ -z "${E2E_SKIP_BUILD:-}" ]; then
-    (cd "$E2E_ROOT" && cargo build --quiet) || { echo "build failed" >&2; exit 1; }
-  fi
-  export PATH="${E2E_BIN_DIR:-$E2E_ROOT/target/debug}:$PATH"
   trap e2e_teardown EXIT
+  e2e_use_binary || fail "could not prepare the Swarmy binary"
 }
 
 tui_start() { # <cols> <rows> [cwd]

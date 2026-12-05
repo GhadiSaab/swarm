@@ -1,4 +1,4 @@
-//! `swarm mcp-shim --project <id> [--thread <tid>]`: a stdio MCP server spawned by a
+//! `swarmy mcp-shim --project <id> [--thread <tid>]`: a stdio MCP server spawned by a
 //! coordinator or worker thread. Every tool call is relayed to the daemon over its Unix
 //! socket as `Request::Tool` and the daemon's JSON answer is returned.
 //!

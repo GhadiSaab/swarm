@@ -34,8 +34,9 @@ for cmd in awk bash basename cat chmod cmp cp cut date dd diff dirname du env fa
   ln -s "$path" "$run/bin/$cmd"
 done
 if [ -z "$tmux_bin" ]; then echo "Missing E2E dependency: tmux" >&2; exit 2; fi
-# Keep the same executable throughout the run even if a local build replaces target/debug/swarm.
+# Keep one candidate under both names. Existing fixtures use the original command and process name.
 cp --reflink=auto "$binary" "$run/bin/swarm"
+ln -s swarm "$run/bin/swarmy"
 sha256sum "$run/bin/swarm" | cut -d ' ' -f1 >"$artifacts/binary.sha256"
 for cmd in base64 clear column chromium curl file gzip head less nc openssl printf rsync ss tar tput unzip; do
   path="$(type -P "$cmd" || true)"

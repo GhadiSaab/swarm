@@ -1,0 +1,18 @@
+# Built from the verified x86-64 archive produced by scripts/package-linux.sh.
+pkgname=swarmy
+pkgver="${SWARMY_VERSION:?Set the version of the Linux archive}"
+pkgrel=1
+pkgdesc='Terminal workspace for coding agents and the people who run them'
+arch=('x86_64')
+url='https://github.com/GhadiSaab/swarm'
+license=('MIT')
+depends=('git')
+options=('!strip' '!debug')
+_archive="swarmy-v$pkgver-linux-x86_64"
+source=("$_archive.tar.gz")
+sha256sums=("${SWARMY_ARCHIVE_SHA256:?Set the checksum of the Linux archive}")
+
+package() {
+  install -Dm755 "$srcdir/$_archive/swarmy" "$pkgdir/usr/bin/swarmy"
+  install -Dm644 "$srcdir/$_archive/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
