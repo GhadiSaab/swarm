@@ -6,10 +6,11 @@ This document captures what has been built, how the codebase is structured, key 
 
 ## 1. Current Status
 
-- **Codebase:** ~8,200 lines of Rust (edition 2021, stable toolchain).
+- **Codebase:** ~41,000 lines of Rust (edition 2021, stable toolchain), plus the `crates/swarm-protocol` crate. (Figures below this section date from the M6 handoff; the module map in `CLAUDE.md`/`AGENTS.md` is authoritative.)
 - **Milestones complete:** M0 (ACP probe spike) through M6 (visual polish, resize, first-run, real-agent walkthrough), plus a full final review pass (3 critical + 4 important safety fixes) and a post-review worktree fix (`d69fa04`).
-- **GitHub:** Published as a clean-history private repository (`https://github.com/GhadiSaab/swarm`) with README, screenshots (`docs/media/`), recorded walkthrough GIF, MIT license, and `CONTRIBUTING.md`.
-- **Tests:** 18 automated E2E scenarios (`tests/e2e/m*.sh`, `tests/e2e/final_*.sh`) using a scripted fake ACP agent, plus real-agent tests (`m3_coordinators.sh`, `walkthrough.sh`, and the real part of `m3_threads.sh`) and Rust unit tests (`cargo test`).
+- **Health checks:** `swarmy doctor` probes every agent CLI and the daemon build; see `CHANGELOG.md` for the versioning policy.
+- **GitHub:** Published as a clean-history repository (`https://github.com/GhadiSaab/swarm`) with README, screenshots (`docs/media/`), recorded walkthrough GIF, MIT license, and `CONTRIBUTING.md`.
+- **Tests:** ~100 Rust unit tests and 37 E2E scripts today. Originally: 18 automated E2E scenarios (`tests/e2e/m*.sh`, `tests/e2e/final_*.sh`) using a scripted fake ACP agent, plus real-agent tests (`m3_coordinators.sh`, `walkthrough.sh`, and the real part of `m3_threads.sh`) and Rust unit tests (`cargo test`).
 
 ---
 
