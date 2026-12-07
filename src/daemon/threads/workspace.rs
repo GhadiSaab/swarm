@@ -225,8 +225,8 @@ pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) 
     };
     let folder = st.db().project(t.project_id)?.folder;
     let old_agent = {
-        let slot = st.threads.slots.lock().unwrap().get(&id).cloned();
-        slot.and_then(|s| s.agent.lock().unwrap().take())
+        let slot = st.threads.slots.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+        slot.and_then(|s| s.agent.lock().unwrap_or_else(|e| e.into_inner()).take())
     };
     if let Some(a) = old_agent {
         a.shutdown().await;

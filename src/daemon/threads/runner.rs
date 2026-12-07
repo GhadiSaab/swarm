@@ -26,7 +26,7 @@ pub async fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> 
     let t = get(st, project, number)?;
     let slot = st.threads.slot(t.id);
     slot.peer_hops.store(0, Ordering::SeqCst);
-    slot.awaiting_coordinator.lock().unwrap().take();
+    slot.awaiting_coordinator.lock().unwrap_or_else(|e| e.into_inner()).take();
     let d = deliver(st, t.project_id, t.id, &t.title, text.to_string(), Role::Coordinator).await;
     match d {
         Delivery::Queued => {
@@ -123,7 +123,7 @@ pub fn ask_coordinator(
         );
     }
     slot.asked_this_turn.store(true, Ordering::SeqCst);
-    *slot.awaiting_coordinator.lock().unwrap() = Some(question.to_string());
+    *slot.awaiting_coordinator.lock().unwrap_or_else(|e| e.into_inner()) = Some(question.to_string());
     coordinator::store_thread_message(st, project, src.id, Role::System, &format!("❓ Asked coordinator: {question}"));
     let chat_line = format!("❓ Thread #{} \"{}\" asks coordinator: {question}", src.number, src.title);
     if let Some(m) = coordinator::post(st, project, Some(src.id), Role::System, &chat_line) {
@@ -168,7 +168,7 @@ async fn message_from_user_inner(st: &Arc<State>, id: i64, text: &str, now: bool
     let slot = st.threads.slot(id);
     slot.peer_hops.store(0, Ordering::SeqCst);
     slot.coordinator_asks.store(0, Ordering::SeqCst);
-    slot.awaiting_coordinator.lock().unwrap().take();
+    slot.awaiting_coordinator.lock().unwrap_or_else(|e| e.into_inner()).take();
     if now {
         Ok(deliver_now(st, t.project_id, id, text.to_string(), Role::User).await)
     } else {
@@ -233,9 +233,13 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
     let slot = st.threads.slot(id);
     // Try live mid-turn steering when a turn is active and nothing is queued ahead of it.
     let steer_agent = {
-        let inbox = slot.inbox.lock().unwrap();
+        let inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
         if inbox.running && inbox.queue.is_empty() {
-            slot.agent.lock().unwrap().clone().filter(|a| a.supports_steer() && !a.has_exited())
+            slot.agent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|a| a.supports_steer() && !a.has_exited())
         } else {
             None
         }
@@ -245,7 +249,7 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
             coordinator::store_thread_message(st, project_id, id, from, &text);
             coordinator::store_thread_message(st, project_id, id, Role::System, STEERED_NOTE);
             if from == Role::User {
-                slot.steered_user_notes.lock().unwrap().push(user_steering_summary(&text));
+                slot.steered_user_notes.lock().unwrap_or_else(|e| e.into_inner()).push(user_steering_summary(&text));
             }
             return Delivery::Steered;
         }
@@ -317,7 +321,7 @@ pub(super) fn enqueue(st: &Arc<State>, id: i64, text: String, from: Role) -> boo
 
 pub(super) fn enqueue_item(st: &Arc<State>, id: i64, item: QueuedTurn) -> bool {
     let slot = st.threads.slot(id);
-    let mut inbox = slot.inbox.lock().unwrap();
+    let mut inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
     inbox.queue.push_back(item);
     ensure_working(st, id);
     if inbox.running {
@@ -339,7 +343,7 @@ pub(super) async fn run_inbox(st: &Arc<State>, slot: &Slot, id: i64) {
 async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
     loop {
         let QueuedTurn { text, from, recorded, handoff } = {
-            let mut inbox = slot.inbox.lock().unwrap();
+            let mut inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
             match inbox.queue.pop_front() {
                 Some(t) => {
                     ensure_working(st, id); // e.g. after a failed turn set NeedsYou
@@ -354,13 +358,13 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         let generation = slot.generation.load(Ordering::SeqCst);
         slot.preempting.store(false, Ordering::SeqCst);
         // broadcasts that came in while it was idle are read first
-        let mail = std::mem::take(&mut *slot.pending_mail.lock().unwrap());
+        let mail = std::mem::take(&mut *slot.pending_mail.lock().unwrap_or_else(|e| e.into_inner()));
         let text = if mail.is_empty() || handoff {
             text
         } else {
             format!("[Team mailbox — while you were idle]\n{}\n\n{text}", mail.join("\n\n"))
         };
-        slot.steered_user_notes.lock().unwrap().clear();
+        slot.steered_user_notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         slot.asked_this_turn.store(false, Ordering::SeqCst);
         let user_prompt = (from == Role::User).then(|| user_steering_summary(&text));
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -440,7 +444,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                                 "UPDATE threads SET harness = ?1, acp_session_id = NULL, updated_at = ?2 WHERE id = ?3",
                                 params![sib.id, now(), id],
                             );
-                            let old_agent = slot.agent.lock().unwrap().take();
+                            let old_agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
                             if let Some(a) = old_agent {
                                 a.shutdown().await;
                             }
@@ -462,7 +466,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                     reconnect_attempts += 1;
                     // Save any partial worktree edits already on disk before reconnecting.
                     record_changes(st, id).await;
-                    let old_agent = slot.agent.lock().unwrap().take();
+                    let old_agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some(a) = old_agent {
                         a.shutdown().await;
                     }
@@ -507,7 +511,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
             break r;
         };
-        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        *slot.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         if slot.generation.load(Ordering::SeqCst) != generation {
             continue; // stopped meanwhile: no report
         }
@@ -519,11 +523,11 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                 Ok(_) => {
                     // Tear down the heavy session and clear acp_session_id so the next turn
                     // boots a clean fresh session seeded from the handoff summary just written.
-                    let old_agent = slot.agent.lock().unwrap().take();
+                    let old_agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some(a) = old_agent {
                         a.shutdown().await;
                     }
-                    *slot.last_cum_usage.lock().unwrap() = (0, 0, 0);
+                    *slot.last_cum_usage.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
                     let _ = st.db().conn.execute(
                         "UPDATE threads SET acp_session_id = NULL, context_tokens = 0, updated_at = ?1 WHERE id = ?2",
                         params![now(), id],
@@ -542,7 +546,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                         Role::System,
                         &format!("↺ Thread #{} \"{}\" handed off to a fresh session.", t.number, t.title),
                     );
-                    let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+                    let inbox_empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
                     if inbox_empty {
                         set_status(st, id, ThreadStatus::Done, None);
                     }
@@ -565,9 +569,9 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         // "Thread #N finished" report (even if the coordinator already replied fast and queued the
         // next turn!). If the inbox is still empty, pause in NeedsYou ("Waiting for coordinator: …").
         let asked_coord = slot.asked_this_turn.swap(false, Ordering::SeqCst);
-        let pending_question = slot.awaiting_coordinator.lock().unwrap().take();
+        let pending_question = slot.awaiting_coordinator.lock().unwrap_or_else(|e| e.into_inner()).take();
         if result.is_ok() && asked_coord {
-            let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+            let inbox_empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
             if inbox_empty {
                 let q = pending_question.as_deref().unwrap_or("confirmation");
                 let reason = format!("{WAITING_COORDINATOR}{}", user_steering_summary(q));
@@ -588,7 +592,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED)
             && slot.budget_paused.swap(false, Ordering::SeqCst)
         {
-            let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+            let inbox_empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
             if inbox_empty {
                 set_status(
                     st,
@@ -608,7 +612,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                 Role::System,
                 "⏸ Interrupted by you. The thread keeps its session and changes — send a message to continue.",
             );
-            let inbox_empty = slot.inbox.lock().unwrap().queue.is_empty();
+            let inbox_empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
             if inbox_empty {
                 set_status(st, id, ThreadStatus::NeedsYou, Some("Interrupted — send a message to continue"));
             }
@@ -645,7 +649,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
                 "UPDATE threads SET plan_state = 'awaiting_approval', updated_at = ?1 WHERE id = ?2",
                 params![now(), id],
             );
-            let inbox = slot.inbox.lock().unwrap();
+            let inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if inbox.queue.is_empty() {
                 set_status(st, id, ThreadStatus::NeedsYou, Some("Plan ready — approve it or send feedback"));
             } else {
@@ -653,7 +657,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         } else {
             // decided under the inbox lock: a message queued meanwhile keeps it Working
-            let inbox = slot.inbox.lock().unwrap();
+            let inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
             match (&error, inbox.queue.is_empty()) {
                 (Some(e), _) => set_status(st, id, ThreadStatus::NeedsYou, Some(e)),
                 (None, true) => set_status(st, id, ThreadStatus::Done, None),
@@ -681,7 +685,8 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             if let Some(note) = &user_prompt {
                 direct_notes.push(note.clone());
             }
-            direct_notes.extend(std::mem::take(&mut *slot.steered_user_notes.lock().unwrap()));
+            direct_notes
+                .extend(std::mem::take(&mut *slot.steered_user_notes.lock().unwrap_or_else(|e| e.into_inner())));
             for note in &direct_notes {
                 for_coordinator
                     .push_str(&format!("[User directly told thread #{} \"{}\": {note}]\n", t.number, t.title));
@@ -699,7 +704,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         }
         // board teammates pull their next ready task as soon as they finish one
         let next_task = match (&error, &report_text, planned) {
-            (None, Some(report), false) if slot.inbox.lock().unwrap().queue.is_empty() => {
+            (None, Some(report), false) if slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty() => {
                 super::super::tasks::after_turn(st, id, report)
             }
             _ => None,
@@ -709,7 +714,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             enqueue_item(st, id, QueuedTurn { text: prompt, from: Role::Coordinator, recorded: true, handoff: false });
             continue;
         }
-        let empty = slot.inbox.lock().unwrap().queue.is_empty();
+        let empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
         if error.is_none() && empty && !planned {
             if t.finish.as_deref() == Some("resolving") {
                 // it was fixing a conflict so the user's Apply can go through: try again now
@@ -837,10 +842,10 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     } else {
         Permissions::Allow
     };
-    let current = slot.agent.lock().unwrap().clone();
+    let current = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(a) = current {
         let model_matches = a.harness().model == def.model || (def.model.is_some() && a.active_model() == def.model);
-        let perms_match = slot.perms.lock().unwrap().is_none_or(|p| p == perms);
+        let perms_match = slot.perms.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|p| p == perms);
         if !a.has_exited()
             && a.harness().id == t.harness
             && model_matches
@@ -849,7 +854,7 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         {
             return Ok((a, false));
         }
-        slot.agent.lock().unwrap().take();
+        slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
         a.shutdown().await;
     }
     let dir = if let Some(host) = def.host.clone().filter(|h| !h.trim().is_empty()) {
@@ -911,15 +916,15 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         }
     }
     let agent = Arc::new(agent);
-    *slot.last_cum_usage.lock().unwrap() = (0, 0, 0);
-    *slot.perms.lock().unwrap() = Some(perms);
-    *slot.agent.lock().unwrap() = Some(agent.clone());
+    *slot.last_cum_usage.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
+    *slot.perms.lock().unwrap_or_else(|e| e.into_inner()) = Some(perms);
+    *slot.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.clone());
     Ok((agent, fresh))
 }
 
 fn record_usage(st: &State, slot: &Slot, id: i64, total: u64, cached: u64, out: u64, cost: f64, cumulative: bool) {
     let (dtot, dcached, dout) = if cumulative {
-        let mut prev = slot.last_cum_usage.lock().unwrap();
+        let mut prev = slot.last_cum_usage.lock().unwrap_or_else(|e| e.into_inner());
         let dt = total.saturating_sub(prev.0);
         let dc = cached.saturating_sub(prev.1);
         let do_ = out.saturating_sub(prev.2);
@@ -970,7 +975,7 @@ fn check_budget(st: &State, slot: &Slot, id: i64) {
     let used = t.tokens_total.saturating_sub(t.budget_base.max(0) as u64);
     if budget.pause_tokens > 0 && used >= budget.pause_tokens && t.budget_state < 2 {
         let _ = st.db().conn.execute("UPDATE threads SET budget_state = 2 WHERE id = ?1", [id]);
-        let agent = slot.agent.lock().unwrap().clone();
+        let agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(a) = agent {
             slot.budget_paused.store(true, Ordering::SeqCst);
             slot.interrupted.store(true, Ordering::SeqCst);
@@ -1100,12 +1105,12 @@ impl Segment {
 /// Any agent event: the turn is alive. Clears a stall warning shown earlier.
 fn touch_live(st: &State, slot: &Slot, project: i64, thread: i64) {
     let was_stalled = {
-        let mut live = slot.live.lock().unwrap();
+        let mut live = slot.live.lock().unwrap_or_else(|e| e.into_inner());
         live.last_event = Some(Instant::now());
         std::mem::take(&mut live.stall_noted)
     };
     if was_stalled {
-        let line = slot.activity.lock().unwrap().clone();
+        let line = slot.activity.lock().unwrap_or_else(|e| e.into_inner()).clone();
         publish(st, Event::ThreadActivity { project, thread, line });
     }
 }
@@ -1115,7 +1120,7 @@ fn touch_live(st: &State, slot: &Slot, project: i64, thread: i64) {
 fn note_retry(st: &State, slot: &Slot, project: i64, thread: i64, attempt: u32, message: &str) {
     let short = user_steering_summary(message);
     {
-        let mut live = slot.live.lock().unwrap();
+        let mut live = slot.live.lock().unwrap_or_else(|e| e.into_inner());
         live.retries.push((attempt, short.clone()));
         live.line(format!("↻ retry {attempt}: {short}"));
     }
@@ -1137,7 +1142,7 @@ fn note_retry(st: &State, slot: &Slot, project: i64, thread: i64, attempt: u32, 
 }
 
 fn set_activity(st: &State, slot: &Slot, project: i64, thread: i64, line: Option<String>) {
-    let mut a = slot.activity.lock().unwrap();
+    let mut a = slot.activity.lock().unwrap_or_else(|e| e.into_inner());
     if *a != line {
         *a = line.clone();
         drop(a);
@@ -1207,7 +1212,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     slot.interrupted.store(false, Ordering::SeqCst);
     {
         let now = Instant::now();
-        *slot.live.lock().unwrap() =
+        *slot.live.lock().unwrap_or_else(|e| e.into_inner()) =
             super::Live { turn_started: Some(now), last_event: Some(now), ..Default::default() };
     }
     let mut next_prompt = Some(prompt);
@@ -1226,10 +1231,10 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                         all.push_str(&x);
                         final_text.push_str(&x);
                         seg.push(st, &x);
-                        slot.live.lock().unwrap().text(&x);
+                        slot.live.lock().unwrap_or_else(|e| e.into_inner()).text(&x);
                         if x.trim_start().starts_with("Info: Response was interrupted") {
                             // copilot's own retry after a transient provider error
-                            let attempt = slot.live.lock().unwrap().retries.len() as u32 + 1;
+                            let attempt = slot.live.lock().unwrap_or_else(|e| e.into_inner()).retries.len() as u32 + 1;
                             note_retry(st, slot, t.project_id, id, attempt, x.trim());
                         }
                     }
@@ -1249,7 +1254,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                             "completed" | "failed" => {
                                 set_activity(st, slot, t.project_id, id, None);
                                 {
-                                    let mut live = slot.live.lock().unwrap();
+                                    let mut live = slot.live.lock().unwrap_or_else(|e| e.into_inner());
                                     live.end_text();
                                     let mark = if status == "failed" { "✗" } else { "•" };
                                     live.line(format!("{mark} {title}"));
@@ -1278,7 +1283,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                             seg.end(st);
                             let shown = e.0.strip_prefix(t.workdir.as_deref().unwrap_or("/nonexistent")).unwrap_or(&e.0);
                             {
-                                let mut live = slot.live.lock().unwrap();
+                                let mut live = slot.live.lock().unwrap_or_else(|e| e.into_inner());
                                 live.end_text();
                                 live.line(format!("✎ {} +{} −{}", shown.display(), e.1, e.2));
                             }
@@ -1295,7 +1300,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                         flush_tool(&mut pending_tool);
                         let ask = format!("{ASKS}{}", title.trim());
                         // shown live on the thread screen with Allow / Deny; the answer is recorded
-                        *slot.perm.lock().unwrap() = Some((perm_id, title.trim().to_string()));
+                        *slot.perm.lock().unwrap_or_else(|e| e.into_inner()) = Some((perm_id, title.trim().to_string()));
                         set_status(st, id, ThreadStatus::NeedsYou, Some(&ask));
                     }
                     Ok(AgentEvent::PolicyDenied { title, reason }) => {
@@ -1312,7 +1317,7 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
                             });
                         }
                         {
-                            let mut live = slot.live.lock().unwrap();
+                            let mut live = slot.live.lock().unwrap_or_else(|e| e.into_inner());
                             live.end_text();
                             live.line(format!("⊘ blocked {title}"));
                             live.denials.push(format!("{title}: {reason}"));
@@ -1414,14 +1419,14 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
     seg.end(st);
     flush_tool(&mut pending_tool);
     set_activity(st, slot, t.project_id, id, None);
-    slot.perm.lock().unwrap().take();
+    slot.perm.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(sid) = agent.session_id().filter(|s| !s.is_empty()) {
         if t.acp_session_id.as_deref() != Some(sid.as_str()) {
             let _ = st.db().conn.execute("UPDATE threads SET acp_session_id = ?1 WHERE id = ?2", params![sid, id]);
         }
     }
     if exited || agent.has_exited() {
-        slot.agent.lock().unwrap().take();
+        slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
         // say it plainly; the details follow
         let name = st.cfg().harness(&t.harness).map(|h| h.name.clone()).unwrap_or_else(|| t.harness.clone());
         problems.insert(0, format!("{name} stopped unexpectedly"));

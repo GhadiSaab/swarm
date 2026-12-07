@@ -68,7 +68,7 @@ impl Shared {
         }
     }
     fn stderr_text(&self) -> String {
-        self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+        self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -76,8 +76,8 @@ struct TurnGuard<'a>(&'a Shared);
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
         self.0.in_turn.store(false, Ordering::SeqCst);
-        *self.0.turn_done.lock().unwrap() = None;
-        *self.0.active_turn_id.lock().unwrap() = None;
+        *self.0.turn_done.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -156,7 +156,7 @@ impl CodexDriver {
         let stderr_done = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
-                let mut t = sh.stderr_tail.lock().unwrap();
+                let mut t = sh.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                 t.push_back(l);
                 if t.len() > 20 {
                     t.pop_front();
@@ -213,7 +213,7 @@ impl CodexDriver {
                     (None, true) => {
                         // Response to our ClientRequest
                         if let Some(id) = v["id"].as_u64() {
-                            if let Some(tx) = p_read.lock().unwrap().remove(&id) {
+                            if let Some(tx) = p_read.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 if let Some(err) = v.get("error") {
                                     let msg =
                                         err["message"].as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
@@ -267,7 +267,7 @@ impl CodexDriver {
                 }
             }
             if !found.is_empty() {
-                *d.discovered_models.lock().unwrap() = found;
+                *d.discovered_models.lock().unwrap_or_else(|e| e.into_inner()) = found;
             }
         }
 
@@ -283,7 +283,7 @@ impl CodexDriver {
     }
 
     pub fn session_id(&self) -> Option<SessionId> {
-        self.session.lock().unwrap().clone()
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn harness(&self) -> &HarnessDef {
@@ -291,11 +291,11 @@ impl CodexDriver {
     }
 
     pub fn discovered_models(&self) -> Vec<String> {
-        self.discovered_models.lock().unwrap().clone()
+        self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn active_model(&self) -> Option<String> {
-        self.active_model.lock().unwrap().clone()
+        self.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn pid(&self) -> i32 {
@@ -328,9 +328,9 @@ impl CodexDriver {
         if let Some(m) =
             resp["model"].as_str().or_else(|| resp["thread"]["model"].as_str()).map(str::trim).filter(|m| !m.is_empty())
         {
-            *self.active_model.lock().unwrap() = Some(m.to_string());
+            *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.to_string());
         }
-        *self.session.lock().unwrap() = Some(sid.clone());
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
         Ok(sid)
     }
 
@@ -352,22 +352,22 @@ impl CodexDriver {
         if let Some(m) =
             resp["model"].as_str().or_else(|| resp["thread"]["model"].as_str()).map(str::trim).filter(|m| !m.is_empty())
         {
-            *self.active_model.lock().unwrap() = Some(m.to_string());
+            *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.to_string());
         }
-        *self.session.lock().unwrap() = Some(id);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
         Ok(())
     }
 
     pub async fn prompt(&self, text: String) -> Result<()> {
         let tid = self.session_id().ok_or_else(|| anyhow!("no session: call new_session or load_session first"))?;
-        self.shared.open_tools.lock().unwrap().clear();
-        self.shared.tool_titles.lock().unwrap().clear();
+        self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.shared.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.shared.had_agent_msg.store(false, Ordering::SeqCst);
         self.shared.got_delta_for_item.store(false, Ordering::SeqCst);
         self.shared.retries.store(0, Ordering::SeqCst);
 
         let (done_tx, mut done_rx) = oneshot::channel();
-        *self.shared.turn_done.lock().unwrap() = Some(done_tx);
+        *self.shared.turn_done.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_tx);
         self.shared.in_turn.store(true, Ordering::SeqCst);
         let _guard = TurnGuard(&self.shared);
         self.shared.touch();
@@ -385,7 +385,7 @@ impl CodexDriver {
         match self.call("turn/start", params, self.opts.startup_timeout).await {
             Ok(resp) => {
                 if let Some(turn_id) = resp["turn"]["id"].as_str() {
-                    *self.shared.active_turn_id.lock().unwrap() = Some(turn_id.to_string());
+                    *self.shared.active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn_id.to_string());
                 }
             }
             Err(e) => {
@@ -425,8 +425,8 @@ impl CodexDriver {
                     bail!("agent exited during the turn{}", tail_suffix(&self.shared.stderr_text()));
                 }
                 _ = tokio::time::sleep(wait) => {
-                    if !self.shared.pending_perms.lock().unwrap().is_empty()
-                        || !self.shared.open_tools.lock().unwrap().is_empty()
+                    if !self.shared.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                        || !self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                     {
                         self.shared.touch();
                         continue;
@@ -453,7 +453,13 @@ impl CodexDriver {
             bail!("no active turn to steer");
         }
         let tid = self.session_id().ok_or_else(|| anyhow!("no active session"))?;
-        let turn_id = self.shared.active_turn_id.lock().unwrap().clone().ok_or_else(|| anyhow!("no active turn id"))?;
+        let turn_id = self
+            .shared
+            .active_turn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| anyhow!("no active turn id"))?;
         self.call(
             "turn/steer",
             json!({
@@ -470,7 +476,9 @@ impl CodexDriver {
 
     pub fn cancel(&self) {
         let Some(tid) = self.session_id() else { return };
-        let Some(turn_id) = self.shared.active_turn_id.lock().unwrap().clone() else { return };
+        let Some(turn_id) = self.shared.active_turn_id.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let stdin = self.stdin.clone();
         tokio::spawn(async move {
@@ -506,7 +514,7 @@ impl CodexDriver {
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().unwrap().insert(id, tx);
+        self.pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         let msg = if params.is_null() {
             json!({ "id": id, "method": method })
         } else {
@@ -520,12 +528,12 @@ impl CodexDriver {
                 Ok(Ok(Err(e))) => Err(e),
                 Ok(Err(_)) => Err(anyhow!("codex closed during {method}{}", tail_suffix(&self.shared.stderr_text()))),
                 Err(_) => {
-                    self.pending_rpc.lock().unwrap().remove(&id);
+                    self.pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     Err(anyhow!("{method} timed out after {}s", timeout.as_secs()))
                 }
             },
             _ = wait_exit(&mut exited) => {
-                self.pending_rpc.lock().unwrap().remove(&id);
+                self.pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 Err(anyhow!("agent exited during {method}{}", tail_suffix(&self.shared.stderr_text())))
             }
         }
@@ -610,7 +618,8 @@ fn handle_server_request(
     } else if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         let title = params["reason"].as_str().unwrap_or("edit files").to_string();
         let item_id = params["itemId"].as_str().or_else(|| params["callId"].as_str()).unwrap_or("");
-        let mut paths = sh.change_paths.lock().unwrap().get(item_id).cloned().unwrap_or_default();
+        let mut paths =
+            sh.change_paths.lock().unwrap_or_else(|e| e.into_inner()).get(item_id).cloned().unwrap_or_default();
         if paths.is_empty() {
             // legacy `applyPatchApproval` carries the changes map inline
             if let Some(m) = params["fileChanges"].as_object().or_else(|| params["changes"].as_object()) {
@@ -638,7 +647,7 @@ fn handle_server_request(
     match decide(sh.permissions, &preq, sh.owner.as_ref()) {
         None => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
-            sh.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
+            sh.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Box::new(reply));
             sh.emit(AgentEvent::Permission { id, title });
         }
         Some(d) => {
@@ -682,11 +691,11 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
                             .as_array()
                             .map(|a| a.iter().filter_map(|c| c["path"].as_str().map(PathBuf::from)).collect())
                             .unwrap_or_default();
-                        sh.change_paths.lock().unwrap().insert(id.clone(), paths);
+                        sh.change_paths.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), paths);
                     }
                     if !id.is_empty() {
-                        sh.open_tools.lock().unwrap().insert(id.clone());
-                        sh.tool_titles.lock().unwrap().insert(id, title.clone());
+                        sh.open_tools.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
+                        sh.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id, title.clone());
                     }
                     sh.emit(AgentEvent::ToolCall { title, status: "in_progress".into() });
                 }
@@ -724,9 +733,14 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
                 }
                 "commandExecution" | "mcpToolCall" | "fileChange" => {
                     if !id.is_empty() {
-                        sh.open_tools.lock().unwrap().remove(id);
+                        sh.open_tools.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                     }
-                    let title = sh.tool_titles.lock().unwrap().remove(id).unwrap_or_else(|| item_title(kind, item));
+                    let title = sh
+                        .tool_titles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id)
+                        .unwrap_or_else(|| item_title(kind, item));
                     let failed =
                         item["status"].as_str() == Some("failed") || item.get("error").is_some_and(|e| !e.is_null());
                     sh.emit(AgentEvent::ToolCall { title, status: if failed { "failed" } else { "completed" }.into() });
@@ -766,7 +780,7 @@ fn handle_notification(sh: &Shared, method: &str, params: &Value) {
                 .filter(|e| !e.is_null())
                 .map(|e| e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string()));
             let err = if status == "failed" && err.is_none() { Some("codex turn failed".to_string()) } else { err };
-            if let Some(tx) = sh.turn_done.lock().unwrap().take() {
+            if let Some(tx) = sh.turn_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = tx.send((status, err));
             }
         }

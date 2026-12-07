@@ -400,18 +400,22 @@ pub struct Coordinators {
 
 impl Coordinators {
     fn slot(&self, project: i64) -> Arc<Slot> {
-        self.slots.lock().unwrap().entry(project).or_default().clone()
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).entry(project).or_default().clone()
     }
 
     pub fn busy(&self, project: i64) -> bool {
-        self.slots.lock().unwrap().get(&project).is_some_and(|s| s.queued.load(Ordering::SeqCst) > 0)
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&project)
+            .is_some_and(|s| s.queued.load(Ordering::SeqCst) > 0)
     }
 
     /// Account for a coordinator `start_thread`/`message_thread` call. During user turns this is
     /// unrestricted; during report/check-in turns it enforces `max_hops` so the coordinator can
     /// review/chain work or answer thread check-ins without ever looping unattended.
     pub fn consume_auto_hop(&self, project: i64, max_hops: u32) -> Result<()> {
-        let Some(slot) = self.slots.lock().unwrap().get(&project).cloned() else {
+        let Some(slot) = self.slots.lock().unwrap_or_else(|e| e.into_inner()).get(&project).cloned() else {
             return Ok(());
         };
         if !slot.in_report_turn.load(Ordering::SeqCst) {
@@ -429,18 +433,18 @@ impl Coordinators {
     }
 
     fn all(&self) -> Vec<Arc<Slot>> {
-        self.slots.lock().unwrap().values().cloned().collect()
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
     }
 
     /// Stop coordinators idle for longer than `IDLE_STOP`.
     pub async fn stop_idle(&self) {
         for s in self.all() {
-            let idle = s.last_used.lock().unwrap().is_some_and(|t| t.elapsed() >= IDLE_STOP);
+            let idle = s.last_used.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() >= IDLE_STOP);
             if !idle || s.queued.load(Ordering::SeqCst) > 0 {
                 continue;
             }
             let Ok(_turn) = s.turn.try_lock() else { continue };
-            let agent = s.agent.lock().unwrap().take();
+            let agent = s.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(a) = agent {
                 a.shutdown().await;
             }
@@ -449,9 +453,9 @@ impl Coordinators {
 
     /// Stop and remove a single project's coordinator (used when deleting a project).
     pub async fn stop_project(&self, project: i64) {
-        let slot = self.slots.lock().unwrap().remove(&project);
+        let slot = self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&project);
         if let Some(s) = slot {
-            let agent = s.agent.lock().unwrap().take();
+            let agent = s.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(a) = agent {
                 a.cancel();
                 a.shutdown().await;
@@ -461,7 +465,8 @@ impl Coordinators {
 
     /// Stop every coordinator agent (daemon exit).
     pub async fn stop_all(&self) {
-        let agents: Vec<Arc<AgentHandle>> = self.all().iter().filter_map(|s| s.agent.lock().unwrap().take()).collect();
+        let agents: Vec<Arc<AgentHandle>> =
+            self.all().iter().filter_map(|s| s.agent.lock().unwrap_or_else(|e| e.into_inner()).take()).collect();
         // in parallel: each shutdown may wait up to 2 s
         let tasks: Vec<_> = agents.into_iter().map(|a| tokio::spawn(async move { a.shutdown().await })).collect();
         for t in tasks {
@@ -707,7 +712,7 @@ pub fn start_turn(st: &Arc<State>, project: i64, message_id: i64, text: String) 
 /// Reports arriving while a turn runs go together in one turn after it.
 pub fn deliver_report(st: &Arc<State>, project: i64, message_id: i64, text: String) {
     let slot = st.coordinators.slot(project);
-    slot.reports.lock().unwrap().push((message_id, text));
+    slot.reports.lock().unwrap_or_else(|e| e.into_inner()).push((message_id, text));
     if !slot.report_turn_queued.swap(true, Ordering::SeqCst) {
         queue_turn(st, project, Turn::Reports);
     }
@@ -718,7 +723,7 @@ fn queue_turn(st: &Arc<State>, project: i64, turn: Turn) {
     if slot.queued.fetch_add(1, Ordering::SeqCst) == 0 {
         publish(st, Event::CoordinatorBusy { project, busy: true });
     }
-    let mut worker = slot.worker.lock().unwrap();
+    let mut worker = slot.worker.lock().unwrap_or_else(|e| e.into_inner());
     let tx = worker.get_or_insert_with(|| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(run_worker(st.clone(), slot.clone(), project, rx));
@@ -737,7 +742,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
             let _turn = slot.turn.lock().await;
             if matches!(turn, Turn::Handoff) {
                 run_handoff(&st, &slot, project).await;
-                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                *slot.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 drop(_turn);
                 if slot.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
                     publish(&st, Event::CoordinatorBusy { project, busy: false });
@@ -749,7 +754,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                 Turn::User { message_id, text } => Some((message_id, text, false)),
                 Turn::Reports => {
                     slot.report_turn_queued.store(false, Ordering::SeqCst);
-                    let reports = std::mem::take(&mut *slot.reports.lock().unwrap());
+                    let reports = std::mem::take(&mut *slot.reports.lock().unwrap_or_else(|e| e.into_inner()));
                     let first = reports.first().map(|(id, _)| *id);
                     first.map(|first| {
                         let bodies: Vec<String> = reports.into_iter().map(|(_, t)| t).collect();
@@ -784,7 +789,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                                         "UPDATE projects SET coordinator = ?1, acp_session_id = NULL WHERE id = ?2",
                                         params![sib.id, project],
                                     );
-                                    let old_agent = slot.agent.lock().unwrap().take();
+                                    let old_agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
                                     if let Some(a) = old_agent {
                                         a.shutdown().await;
                                     }
@@ -810,7 +815,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                             }
                             if !retried_disconnect && crate::agent::is_transient_disconnect(&err_s) {
                                 retried_disconnect = true;
-                                let old_agent = slot.agent.lock().unwrap().take();
+                                let old_agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
                                 if let Some(a) = old_agent {
                                     a.shutdown().await;
                                 }
@@ -830,7 +835,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
                 }
                 slot.in_report_turn.store(false, Ordering::SeqCst);
             }
-            *slot.last_used.lock().unwrap() = Some(Instant::now());
+            *slot.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         if slot.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
             publish(&st, Event::CoordinatorBusy { project, busy: false });
@@ -841,7 +846,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
 /// One handoff turn: ask the live lead for its summary, save it, drop the session.
 async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
     let Ok(p) = st.db().project(project) else { return };
-    if p.acp_session_id.is_none() && slot.agent.lock().unwrap().is_none() {
+    if p.acp_session_id.is_none() && slot.agent.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
         note(st, project, "The lead has no session to hand off yet.");
         return;
     }
@@ -875,7 +880,7 @@ async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
                 let _ = std::fs::create_dir_all(d);
             }
             let _ = std::fs::write(&f, summary.trim());
-            if let Some(a) = slot.agent.lock().unwrap().take() {
+            if let Some(a) = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 tokio::spawn(async move { a.shutdown().await });
             }
             let _ = st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project]);
@@ -983,11 +988,11 @@ pub fn set_coordinator_effort(st: &State, project: i64, effort: Option<&str>) ->
 
 /// Interrupt the lead's running turn (Esc on the project screen). Queued turns still run.
 pub fn interrupt(st: &State, project: i64) -> Result<()> {
-    let slot = st.coordinators.slots.lock().unwrap().get(&project).cloned();
+    let slot = st.coordinators.slots.lock().unwrap_or_else(|e| e.into_inner()).get(&project).cloned();
     let Some(slot) = slot.filter(|s| s.queued.load(Ordering::SeqCst) > 0) else {
         bail!("the lead isn't working right now");
     };
-    let agent = slot.agent.lock().unwrap().clone();
+    let agent = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(agent) = agent else {
         bail!("the lead is still starting — try again in a moment");
     };
@@ -1040,7 +1045,7 @@ pub fn set_lead_mode(st: &State, project: i64, mode: LeadMode) -> Result<LeadMod
         st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project])?;
         let slot = st.coordinators.slot(project);
         if slot.queued.load(Ordering::SeqCst) == 0 {
-            if let Some(a) = slot.agent.lock().unwrap().take() {
+            if let Some(a) = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 tokio::spawn(async move { a.shutdown().await });
             }
         }
@@ -1243,17 +1248,17 @@ async fn agent_for(st: &Arc<State>, slot: &Slot, project: &Project) -> Result<(A
     if def.base_harness.is_some() {
         let _ = crate::accounts::ensure_account_dir(&def.id);
     }
-    let current = slot.agent.lock().unwrap().clone();
+    let current = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(a) = current {
         if !a.has_exited()
             && a.harness().id == project.coordinator
             && a.harness().model == def.model
             && a.harness().effort == def.effort
-            && *slot.mode.lock().unwrap() == Some(mode)
+            && *slot.mode.lock().unwrap_or_else(|e| e.into_inner()) == Some(mode)
         {
             return Ok((a, false));
         }
-        slot.agent.lock().unwrap().take();
+        slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
         a.shutdown().await;
     }
     if !super::harness_available(&def) {
@@ -1302,9 +1307,9 @@ async fn agent_for(st: &Arc<State>, slot: &Slot, project: &Project) -> Result<(A
     }
     st.record_models(&project.coordinator, agent.discovered_models());
     let agent = Arc::new(agent);
-    *slot.last_cum_usage.lock().unwrap() = (0, 0);
-    *slot.mode.lock().unwrap() = Some(mode);
-    *slot.agent.lock().unwrap() = Some(agent.clone());
+    *slot.last_cum_usage.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    *slot.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
+    *slot.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.clone());
     Ok((agent, fresh))
 }
 
@@ -1318,7 +1323,7 @@ fn record_coordinator_usage(
     cumulative: bool,
 ) {
     let (dtot, dcached) = if cumulative {
-        let mut prev = slot.last_cum_usage.lock().unwrap();
+        let mut prev = slot.last_cum_usage.lock().unwrap_or_else(|e| e.into_inner());
         let dt = total.saturating_sub(prev.0);
         let dc = cached.saturating_sub(prev.1);
         if total >= prev.0 {
@@ -1566,7 +1571,7 @@ async fn run_turn(
     }
     if exited || agent.has_exited() {
         // the next message starts it again (resuming the session where possible)
-        slot.agent.lock().unwrap().take();
+        slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     if interrupted && !exited {
         note(st, project_id, "⏸ Lead interrupted.");

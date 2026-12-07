@@ -30,7 +30,7 @@ pub(crate) fn spawn_stderr_tailer(stderr: ChildStderr, tail: Arc<Mutex<VecDeque<
                     eprintln!("{prefix}: {line}");
                 }
             }
-            let mut q = tail.lock().unwrap();
+            let mut q = tail.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() >= STDERR_TAIL_LINES {
                 q.pop_front();
             }

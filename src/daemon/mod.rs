@@ -1330,7 +1330,19 @@ fn set_mods(st: &State, project: Option<i64>, mods: Option<Vec<String>>) -> Resu
     mods_state_for(st, project)
 }
 
+/// Log every panic (thread, location, backtrace) to stderr, which is the daemon log. A panic in a
+/// connection or agent task then leaves a trace instead of silently dropping that task.
+fn install_panic_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let bt = std::backtrace::Backtrace::force_capture();
+        eprintln!("swarm: PANIC in thread '{name}' (build {}): {info}\n{bt}", crate::BUILD_ID);
+    }));
+}
+
 pub fn run() -> Result<()> {
+    install_panic_logger();
     let sock = paths::socket();
     let rt_dir = paths::runtime_dir();
     std::fs::create_dir_all(&rt_dir)?;

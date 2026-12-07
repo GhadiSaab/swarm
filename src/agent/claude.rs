@@ -64,7 +64,7 @@ impl Shared {
         }
     }
     fn stderr_text(&self) -> String {
-        self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+        self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -72,7 +72,7 @@ struct TurnGuard<'a>(&'a Shared);
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
         self.0.in_turn.store(false, Ordering::SeqCst);
-        *self.0.turn_done.lock().unwrap() = None;
+        *self.0.turn_done.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -230,7 +230,7 @@ impl ClaudeDriver {
         let stderr_done = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
-                let mut t = sh.stderr_tail.lock().unwrap();
+                let mut t = sh.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                 t.push_back(l);
                 if t.len() > 20 {
                     t.pop_front();
@@ -270,7 +270,7 @@ impl ClaudeDriver {
                     continue;
                 };
                 if let Some(sid) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
-                    *sh_read.session.lock().unwrap() = Some(sid.to_string());
+                    *sh_read.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.to_string());
                 }
                 let live_model = if v["type"].as_str() == Some("system") && v["subtype"].as_str() == Some("init") {
                     v["model"].as_str()
@@ -280,7 +280,7 @@ impl ClaudeDriver {
                     None
                 };
                 if let Some(m) = live_model.map(str::trim).filter(|m| !m.is_empty() && !m.starts_with('<')) {
-                    let mut cur = sh_read.active_model.lock().unwrap();
+                    let mut cur = sh_read.active_model.lock().unwrap_or_else(|e| e.into_inner());
                     if cur.as_deref() != Some(m) {
                         *cur = Some(m.to_string());
                         drop(cur);
@@ -290,7 +290,7 @@ impl ClaudeDriver {
                 match v["type"].as_str() {
                     Some("control_response") => {
                         let rid = v["response"]["request_id"].as_str().unwrap_or_default().to_string();
-                        if let Some(tx) = cp_read.lock().unwrap().remove(&rid) {
+                        if let Some(tx) = cp_read.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid) {
                             let _ = tx.send(v["response"].clone());
                         }
                     }
@@ -333,7 +333,7 @@ impl ClaudeDriver {
             }
         }
         if !found.is_empty() {
-            *d.discovered_models.lock().unwrap() = found;
+            *d.discovered_models.lock().unwrap_or_else(|e| e.into_inner()) = found;
         }
         Ok(d)
     }
@@ -347,7 +347,7 @@ impl ClaudeDriver {
     }
 
     pub fn session_id(&self) -> Option<SessionId> {
-        self.shared.session.lock().unwrap().clone()
+        self.shared.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn harness(&self) -> &HarnessDef {
@@ -355,11 +355,11 @@ impl ClaudeDriver {
     }
 
     pub fn discovered_models(&self) -> Vec<String> {
-        self.discovered_models.lock().unwrap().clone()
+        self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn active_model(&self) -> Option<String> {
-        self.shared.active_model.lock().unwrap().clone()
+        self.shared.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn pid(&self) -> i32 {
@@ -375,18 +375,18 @@ impl ClaudeDriver {
     }
 
     pub async fn load_session(&self, id: SessionId) -> Result<()> {
-        *self.shared.session.lock().unwrap() = Some(id);
+        *self.shared.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
         Ok(())
     }
 
     pub async fn prompt(&self, text: String) -> Result<()> {
-        self.shared.open_tools.lock().unwrap().clear();
-        self.shared.tool_titles.lock().unwrap().clear();
-        self.shared.pending_edits.lock().unwrap().clear();
+        self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.shared.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.shared.pending_edits.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.shared.got_text_delta.store(false, Ordering::SeqCst);
 
         let (done_tx, mut done_rx) = oneshot::channel();
-        *self.shared.turn_done.lock().unwrap() = Some(done_tx);
+        *self.shared.turn_done.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_tx);
         self.shared.in_turn.store(true, Ordering::SeqCst);
         let _guard = TurnGuard(&self.shared);
         self.shared.touch();
@@ -426,8 +426,8 @@ impl ClaudeDriver {
                     bail!("agent exited during the turn{}", tail_suffix(&self.shared.stderr_text()));
                 }
                 _ = tokio::time::sleep(wait) => {
-                    if !self.shared.pending_perms.lock().unwrap().is_empty()
-                        || !self.shared.open_tools.lock().unwrap().is_empty()
+                    if !self.shared.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                        || !self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                     {
                         self.shared.touch();
                         continue;
@@ -500,7 +500,7 @@ impl ClaudeDriver {
     async fn control_request(&self, req: Value, timeout: Duration) -> Result<Value> {
         let rid = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
-        self.ctrl_pending.lock().unwrap().insert(rid.clone(), tx);
+        self.ctrl_pending.lock().unwrap_or_else(|e| e.into_inner()).insert(rid.clone(), tx);
         write_ndjson(&self.stdin, &json!({ "type": "control_request", "request_id": rid, "request": req })).await?;
         let mut exited = self.exited.clone();
         tokio::select! {
@@ -508,12 +508,12 @@ impl ClaudeDriver {
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(_)) => Err(anyhow!("claude closed during control_request{}", tail_suffix(&self.shared.stderr_text()))),
                 Err(_) => {
-                    self.ctrl_pending.lock().unwrap().remove(&rid);
+                    self.ctrl_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
                     Err(anyhow!("claude initialize timed out after {}s", timeout.as_secs()))
                 }
             },
             _ = wait_exit(&mut exited) => {
-                self.ctrl_pending.lock().unwrap().remove(&rid);
+                self.ctrl_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
                 Err(anyhow!("agent exited during initialize{}", tail_suffix(&self.shared.stderr_text())))
             }
         }
@@ -613,7 +613,7 @@ fn handle_control_request(
     match decision {
         None => {
             let id = format!("perm-{}", sh.perm_seq.fetch_add(1, Ordering::Relaxed) + 1);
-            sh.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
+            sh.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Box::new(reply));
             sh.emit(AgentEvent::Permission { id, title });
         }
         Some(d) => {
@@ -707,10 +707,10 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                     let input = &block["input"];
                     let title = claude_tool_title(name, input);
                     if !id.is_empty() {
-                        sh.open_tools.lock().unwrap().insert(id.clone());
-                        sh.tool_titles.lock().unwrap().insert(id.clone(), title.clone());
+                        sh.open_tools.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
+                        sh.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), title.clone());
                         if let Some(edit) = extract_file_edit(name, input) {
-                            sh.pending_edits.lock().unwrap().insert(id, edit);
+                            sh.pending_edits.lock().unwrap_or_else(|e| e.into_inner()).insert(id, edit);
                         }
                     }
                     sh.emit(AgentEvent::ToolCall { title, status: "in_progress".into() });
@@ -722,12 +722,14 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                 if block["type"].as_str() == Some("tool_result") {
                     let id = block["tool_use_id"].as_str().unwrap_or("");
                     if !id.is_empty() {
-                        sh.open_tools.lock().unwrap().remove(id);
+                        sh.open_tools.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                     }
-                    let title = sh.tool_titles.lock().unwrap().remove(id).unwrap_or_default();
+                    let title = sh.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
                     let is_err = block["is_error"].as_bool().unwrap_or(false);
                     sh.emit(AgentEvent::ToolCall { title, status: if is_err { "failed" } else { "completed" }.into() });
-                    if let Some((path, added, removed)) = sh.pending_edits.lock().unwrap().remove(id) {
+                    if let Some((path, added, removed)) =
+                        sh.pending_edits.lock().unwrap_or_else(|e| e.into_inner()).remove(id)
+                    {
                         if !is_err {
                             sh.emit(AgentEvent::FileEdit { path, added, removed });
                         }
@@ -762,7 +764,7 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                 } else {
                     format!("claude turn failed ({subtype})")
                 };
-                if let Some(tx) = sh.turn_done.lock().unwrap().take() {
+                if let Some(tx) = sh.turn_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send((subtype, Some(msg)));
                 }
             } else {
@@ -770,7 +772,7 @@ fn handle_stream_message(sh: &Shared, v: &Value) {
                     sh.emit(AgentEvent::Text(result_text.to_string()));
                 }
                 let reason = if subtype == "success" { "end_turn".to_string() } else { subtype };
-                if let Some(tx) = sh.turn_done.lock().unwrap().take() {
+                if let Some(tx) = sh.turn_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send((reason, None));
                 }
             }

@@ -90,7 +90,7 @@ impl Shared {
         }
     }
     fn stderr_text(&self) -> String {
-        self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+        self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     fn on_update(&self, u: SessionUpdate) {
@@ -112,14 +112,14 @@ impl Shared {
             SessionUpdate::ToolCall(tc) => {
                 let id = tc.tool_call_id.0.to_string();
                 self.track_tool(&id, &enum_str(&tc.status));
-                self.tool_titles.lock().unwrap().insert(id, tc.title.clone());
+                self.tool_titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tc.title.clone());
                 self.emit(AgentEvent::ToolCall { title: tc.title, status: enum_str(&tc.status) });
                 self.emit_diffs(&tc.content);
             }
             SessionUpdate::ToolCallUpdate(u) => {
                 let id = u.tool_call_id.0.to_string();
                 let title = {
-                    let mut titles = self.tool_titles.lock().unwrap();
+                    let mut titles = self.tool_titles.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(t) = &u.fields.title {
                         titles.insert(id.clone(), t.clone());
                     }
@@ -139,7 +139,7 @@ impl Shared {
                     self.emit(AgentEvent::Context { used: u.used, window: (u.size > 0).then_some(u.size) });
                 }
                 if u.used > 0 || cost > 0.0 {
-                    *self.last_usage_update.lock().unwrap() = Some((u.used, cost));
+                    *self.last_usage_update.lock().unwrap_or_else(|e| e.into_inner()) = Some((u.used, cost));
                 }
             }
             _ => {}
@@ -147,7 +147,7 @@ impl Shared {
     }
 
     fn track_tool(&self, id: &str, status: &str) {
-        let mut open = self.open_tools.lock().unwrap();
+        let mut open = self.open_tools.lock().unwrap_or_else(|e| e.into_inner());
         match status {
             "completed" | "failed" => {
                 open.remove(id);
@@ -337,7 +337,7 @@ impl AcpDriver {
         let stderr_done = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
-                let mut t = sh.stderr_tail.lock().unwrap();
+                let mut t = sh.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                 t.push_back(l);
                 if t.len() > 20 {
                     t.pop_front();
@@ -428,7 +428,10 @@ impl AcpDriver {
                         let preq = PermRequest { kind: kind.clone(), title: title.clone(), command, paths };
                         match decide(sh_p.permissions, &preq, sh_p.owner.as_ref()) {
                             None => {
-                                sh_p.pending_perms.lock().unwrap().insert(id.clone(), Box::new(reply));
+                                sh_p.pending_perms
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(id.clone(), Box::new(reply));
                                 sh_p.emit(AgentEvent::Permission { id, title: title.clone() });
                             }
                             Some(d) => {
@@ -497,7 +500,7 @@ impl AcpDriver {
     }
 
     pub fn session_id(&self) -> Option<SessionId> {
-        self.session.lock().unwrap().clone()
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn harness(&self) -> &HarnessDef {
@@ -505,17 +508,17 @@ impl AcpDriver {
     }
 
     pub fn discovered_models(&self) -> Vec<String> {
-        self.discovered_models.lock().unwrap().clone()
+        self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn active_model(&self) -> Option<String> {
-        self.active_model.lock().unwrap().clone()
+        self.active_model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn record_models(&self, resp: &Value) {
         let found = extract_models(resp);
         if !found.is_empty() {
-            *self.discovered_models.lock().unwrap() = found;
+            *self.discovered_models.lock().unwrap_or_else(|e| e.into_inner()) = found;
         }
         let cur = resp["models"]["currentModelId"]
             .as_str()
@@ -528,7 +531,7 @@ impl AcpDriver {
             .map(str::trim)
             .filter(|m| !m.is_empty());
         if let Some(m) = cur {
-            *self.active_model.lock().unwrap() = Some(m.to_string());
+            *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.to_string());
         }
     }
 
@@ -582,7 +585,7 @@ impl AcpDriver {
         }
         self.apply_effort(&sid, &resp).await;
         self.apply_read_only(&sid, &resp).await?;
-        *self.session.lock().unwrap() = Some(sid.clone());
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
         Ok(sid)
     }
 
@@ -667,7 +670,7 @@ impl AcpDriver {
         }
         self.apply_effort(&id.to_string(), &resp).await;
         self.apply_read_only(&id.to_string(), &resp).await?;
-        *self.session.lock().unwrap() = Some(id);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
         Ok(())
     }
 
@@ -702,14 +705,14 @@ impl AcpDriver {
                     })?;
                 if resp["models"]["currentModelId"].as_str() == Some(pick) {
                     eprintln!("swarm: {} model `{pick}` already current", self.def.id);
-                    *self.active_model.lock().unwrap() = Some(pick.to_string());
+                    *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(pick.to_string());
                     return Ok(());
                 }
                 eprintln!("swarm: {} model -> `{pick}` via session/set_model", self.def.id);
                 let req = UntypedMessage::new("session/set_model", json!({ "sessionId": sid, "modelId": pick }))
                     .map_err(|e| anyhow!("{e:?}"))?;
                 self.call_typed(req, Some(self.opts.startup_timeout), "session/set_model").await?;
-                *self.active_model.lock().unwrap() = Some(pick.to_string());
+                *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(pick.to_string());
                 Ok(())
             }
             Kind::Agy | Kind::OpenCode | Kind::Other => {
@@ -721,7 +724,7 @@ impl AcpDriver {
                     .and_then(|o| o["currentValue"].as_str());
                 if current == Some(pick.as_str()) {
                     eprintln!("swarm: {} model `{pick}` already current", self.def.id);
-                    *self.active_model.lock().unwrap() = Some(pick);
+                    *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(pick);
                     return Ok(());
                 }
                 eprintln!("swarm: {} model -> `{pick}` via session/set_config_option", self.def.id);
@@ -739,7 +742,7 @@ impl AcpDriver {
                         }
                     },
                 )?;
-                *self.active_model.lock().unwrap() = Some(pick);
+                *self.active_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(pick);
                 Ok(())
             }
         }
@@ -751,9 +754,9 @@ impl AcpDriver {
             agent_client_protocol::v1::schema::SessionId::from(sid),
             vec![ContentBlock::Text(TextContent::new(text))],
         );
-        self.shared.open_tools.lock().unwrap().clear();
-        *self.shared.last_usage_update.lock().unwrap() = None;
-        let stale = self.stale_turn.lock().unwrap().take();
+        self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.shared.last_usage_update.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let stale = self.stale_turn.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(stale) = stale {
             let _ = tokio::time::timeout(self.opts.startup_timeout, stale).await;
         }
@@ -769,7 +772,7 @@ impl AcpDriver {
                 r = &mut fut => {
                     return match r {
                         Ok(resp) => {
-                            let upd = self.shared.last_usage_update.lock().unwrap().take();
+                            let upd = self.shared.last_usage_update.lock().unwrap_or_else(|e| e.into_inner()).take();
                             let mut emitted = false;
                             if let Ok(v) = serde_json::to_value(&resp) {
                                 let u = v.get("usage").or_else(|| v.pointer("/_meta/usage"));
@@ -829,7 +832,7 @@ impl AcpDriver {
                     bail!("agent exited during the turn{}", tail_suffix(&self.shared.stderr_text()));
                 }
                 _ = tokio::time::sleep(wait) => {
-                    if !self.shared.pending_perms.lock().unwrap().is_empty() || !self.shared.open_tools.lock().unwrap().is_empty() {
+                    if !self.shared.pending_perms.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || !self.shared.open_tools.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                         self.shared.touch();
                         continue;
                     }
@@ -837,7 +840,7 @@ impl AcpDriver {
                         self.shared.in_turn.store(false, Ordering::SeqCst);
                         self.cancel();
                         let limit = self.opts.startup_timeout;
-                        *self.stale_turn.lock().unwrap() = Some(tokio::spawn(async move {
+                        *self.stale_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(tokio::spawn(async move {
                             let _ = tokio::time::timeout(limit, fut).await;
                         }));
                         let msg = format!("no activity from {} for {}s, turn ended", self.def.id, idle.as_secs());
@@ -880,7 +883,7 @@ impl AcpDriver {
 
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Relaxed);
-        if let Some(s) = self.stop.lock().unwrap().take() {
+        if let Some(s) = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = s.send(());
         }
         unsafe { libc::killpg(self.pid, libc::SIGTERM) };
@@ -915,7 +918,7 @@ impl AcpDriver {
         let msg = format!("{e:#}");
         if !self.shared.shutting_down.swap(true, Ordering::Relaxed) {
             self.shared.emit_exited(Some(msg.clone()));
-            if let Some(s) = self.stop.lock().unwrap().take() {
+            if let Some(s) = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = s.send(());
             }
             unsafe { libc::killpg(self.pid, libc::SIGTERM) };

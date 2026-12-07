@@ -43,11 +43,11 @@ pub async fn gc(
     let known_workdirs = st.db().workspace_paths()?;
 
     let busy_ids: std::collections::HashSet<i64> = {
-        let slots = st.threads.slots.lock().unwrap();
+        let slots = st.threads.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .iter()
             .filter_map(|(&tid, slot)| {
-                let inbox = slot.inbox.lock().unwrap();
+                let inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 (inbox.running || !inbox.queue.is_empty()).then_some(tid)
             })
             .collect()
