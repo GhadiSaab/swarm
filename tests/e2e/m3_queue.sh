@@ -116,6 +116,7 @@ wait_cmd 15 'ctl thread-messages "$pid" 2 | jq -e ".messages | any(.role == \"th
 order_now="$(ctl thread-messages "$pid" 2 | jq -r '.messages[] | select(.role == "thread") | .body' | grep -oE 'slow never|urgent first|queued second' | tr '\n' ',')"
 [ "$order_now" = "urgent first,queued second," ] || fail "urgent Ctrl+S did not preempt active+queued turns: $order_now"
 
-press Escape; wait_for 'Urgent lane' 5 || true
+wait_for 'esc back to the project' 10 || fail "thread #2 did not return to idle"
+press Escape; wait_for '← Projects' 10 || fail "Esc did not return to project screen"
 press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
 echo "PASS m3_queue"

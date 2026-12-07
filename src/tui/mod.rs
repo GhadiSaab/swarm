@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::SetTitle;
 use ratatui::{DefaultTerminal, Frame};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -190,7 +191,7 @@ pub fn run(force_setup: bool) -> Result<()> {
         prev(info);
     }));
     let mut term = ratatui::init();
-    let res = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)
+    let res = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste, SetTitle("swarmy"))
         .map_err(anyhow::Error::from)
         .and_then(|_| {
             let mut app = App::new(cwd);

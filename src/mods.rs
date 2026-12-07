@@ -57,7 +57,7 @@ impl ModId {
             Self::Serena => "Serena LSP",
             Self::ContextMode => "Context Mode",
             Self::Context7 => "Context7 Docs",
-            Self::OutputFilter => "Swarm Output Filter",
+            Self::OutputFilter => "Swarmy Output Filter",
         }
     }
 

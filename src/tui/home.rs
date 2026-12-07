@@ -904,12 +904,13 @@ fn project_star(p: &ProjectSummary, tick: u64) -> (&'static str, Style) {
 }
 
 fn draw_help(buf: &mut ratatui::buffer::Buffer, area: Rect) {
-    let lines: [(&str, &str); 10] = [
+    let lines: [(&str, &str); 11] = [
         ("⏎", "start a new project, or open the highlighted project"),
         ("↑↓", "pick a project (or click it)"),
         ("d", "delete the highlighted project (with confirmation)"),
         ("ctrl+k", "open command palette from any screen"),
         ("ctrl+b", "toggle the project threads sidebar"),
+        ("ctrl+s", "send a message now inside a thread (skip the queue)"),
         ("tab", "pick coordinator on Home, or flip Active / Done threads"),
         ("shift+⏎", "insert a new line in the chat composer (or ctrl+j)"),
         ("esc", "go back, or clear what you typed"),

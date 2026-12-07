@@ -8,6 +8,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/package-linux.sh
+      - scripts/package-macos.sh
       - scripts/package-arch.sh
       - packaging/arch/PKGBUILD
       - Cargo.toml
@@ -72,6 +73,34 @@ jobs:
             dist/*.pkg.tar.zst
           if-no-files-found: error
 
+  macos:
+    name: macOS / ${{ matrix.target }}
+    runs-on: macos-14
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Add Rust target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+      - name: Build and package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/package-macos.sh "$TARGET" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   verify:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     name: Verify the tagged revision
@@ -86,7 +115,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [linux, verify]
+    needs: [linux, macos, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -94,7 +123,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: linux-*
+          pattern: '*'
           merge-multiple: true
           path: dist
       - name: Publish packages and checksums
@@ -107,6 +136,8 @@ jobs:
             "swarmy-$GITHUB_REF_NAME-linux-aarch64.tar.gz"
             "swarmy-$GITHUB_REF_NAME-linux-armv7.tar.gz"
             "swarmy-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+            "swarmy-$GITHUB_REF_NAME-macos-arm64.tar.gz"
+            "swarmy-$GITHUB_REF_NAME-macos-x86_64.tar.gz"
             "swarmy-${GITHUB_REF_NAME#v}-1-x86_64.pkg.tar.zst"
           )
           sha256sum "${packages[@]}" > SHA256SUMS

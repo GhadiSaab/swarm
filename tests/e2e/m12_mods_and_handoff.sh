@@ -95,7 +95,7 @@ wait_for 'Token-saver mode' 5 || fail "Token-saver mode missing from Ctrl+K pale
 press Enter
 wait_for 'Mode  Normal' 5 || fail "Mods modal did not open in Normal mode"
 wait_for 'Token Saver' 5 || fail "Token Saver bundle toggle missing"
-wait_for 'Swarm Output Filter' 5 || fail "Output Filter mod missing in modal"
+wait_for 'Swarmy Output Filter' 5 || fail "Output Filter mod missing in modal"
 # Press 't' to switch to lean Token Saver (zero MCP overhead: rtk + output-filter)
 press t
 wait_for 'Mode  ★ Token Saver' 15 || fail "t did not activate lean Token Saver mode"
