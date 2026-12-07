@@ -14,6 +14,7 @@ permission_policy = "auto"      # auto | ask
 ci_fix_attempts = 2
 max_auto_hops = 3               # max autonomous coordinator follow-ups per user request
 lead_mode = "active"            # active (lead reads, runs checks, makes small edits) | delegate (orchestration only); Shift+Tab toggles per project
+workspace_mode = "worktree"     # worktree (isolated per thread) | shared (all threads edit the live project folder together)
 report_chars = 6000             # chars of a thread finish report the lead reads inline (full report via read_thread)
 resume_after_restart = true     # continue threads a daemon restart interrupted (false: one-click Resume instead)
 

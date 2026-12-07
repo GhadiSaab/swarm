@@ -86,6 +86,7 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                 plan: args.plan.unwrap_or(false),
                 task_number: args.task_id.map(|number| number.0),
                 branch: args.branch,
+                shared: args.shared,
             };
             let t = threads::start(
                 st,

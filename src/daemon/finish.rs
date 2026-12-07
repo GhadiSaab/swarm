@@ -538,7 +538,12 @@ mod tests {
             &repo,
             1,
             "Rebase Issue 41",
-            worktree::PrepareOpts { readonly: false, max_copy_mb: 500, from_branch: Some("fix/issue-41") },
+            worktree::PrepareOpts {
+                readonly: false,
+                shared: false,
+                max_copy_mb: 500,
+                from_branch: Some("fix/issue-41"),
+            },
         )?;
         let wt_branch = wd.branch().context("missing worktree branch")?.to_owned();
         git(wd.path(), &["fetch", "-q", "origin", "main"])?;

@@ -130,7 +130,7 @@ pub async fn gc(
             if t.status == ThreadStatus::Working || busy_ids.contains(&t.id) {
                 continue;
             }
-            let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct) else {
+            let Some(wd) = workdir_of(t)?.filter(|w| w.kind().is_isolated()) else {
                 continue;
             };
             if !wd.path().exists() {
@@ -252,7 +252,7 @@ pub async fn gc(
             if t.changes.is_some() {
                 continue;
             }
-            let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct && w.path().exists()) else {
+            let Some(wd) = workdir_of(t)?.filter(|w| w.kind().is_isolated() && w.path().exists()) else {
                 continue;
             };
             let wd_chk = wd.clone();
@@ -287,7 +287,7 @@ pub async fn gc(
         if pruned_ids.contains(&t.id) || t.changes.is_none() {
             continue;
         }
-        if let Some(wd) = workdir_of(t)?.filter(|w| w.kind() != worktree::Kind::Direct && w.path().exists()) {
+        if let Some(wd) = workdir_of(t)?.filter(|w| w.kind().is_isolated() && w.path().exists()) {
             let p = wd.path().to_path_buf();
             let sz = tokio::task::spawn_blocking(move || worktree::dir_size(&p)).await.unwrap_or(0);
             report.kept_unapplied += 1;

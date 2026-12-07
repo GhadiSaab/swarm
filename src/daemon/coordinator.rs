@@ -154,12 +154,13 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            on another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
          \n\
          Your tools (swarm MCP server):\n\
-         - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?, branch?): new thread. title = 2-5 words naming the \
+         - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?, branch?, shared?): new thread. title = 2-5 words naming the \
            subject; harness = one of the agent ids below; task = the delegation brief (the thread does not see \
            this conversation); model = exact model id from that agent's listed models (never invent one; \
-           omit to use its default). Always omit `readonly` and `plan` by default so threads get their own \
-           isolated writable worktree (nothing touches the user's checkout until Apply) — ONLY set \
-           `readonly=true` or `plan=true` when the user explicitly asks for read-only or plan mode. \
+           omit to use its default). Always omit `readonly` and `plan` by default so threads can edit freely \
+           — ONLY set `readonly=true` or `plan=true` when the user explicitly asks for read-only or plan mode. \
+           shared = true to edit directly in the live project folder alongside teammates (instant collaboration, \
+           no worktree or Apply needed; omit to follow `[defaults].workspace_mode`). \
            branch = optional existing git branch or PR/MR source branch to check out as the \
            starting point and update later via open_pr (use this whenever fixing, reviewing, or rebasing an \
            existing branch or PR/MR).\n\

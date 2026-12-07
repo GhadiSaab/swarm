@@ -350,6 +350,8 @@ pub struct StartOpts {
     pub task_number: Option<i64>,
     /// existing branch (local or origin/<branch>) to start from and push PR/MR updates back to
     pub branch: Option<String>,
+    /// run directly in the shared live project folder (`None` follows `[defaults].workspace_mode`)
+    pub shared: Option<bool>,
 }
 
 /// Create a thread and start its first turn with `task`, sent by `from` (the
@@ -463,13 +465,20 @@ pub fn start(
         (p.name, p.folder)
     };
     let wt_cfg = st.cfg().worktrees.clone();
+    let default_shared = st.cfg().defaults.workspace_mode == crate::config::WorkspaceMode::Shared;
+    let use_shared = !readonly && target_branch.is_none() && opts.shared.unwrap_or(default_shared);
     let mut prepared = worktree::prepare_with(
         project,
         &project_name,
         &folder,
         number,
         title,
-        worktree::PrepareOpts { readonly, from_branch: target_branch.as_deref(), max_copy_mb: wt_cfg.max_copy_mb },
+        worktree::PrepareOpts {
+            readonly,
+            shared: use_shared,
+            from_branch: target_branch.as_deref(),
+            max_copy_mb: wt_cfg.max_copy_mb,
+        },
     );
     let mut fallback_note = None;
     if let Err(e) = &prepared {

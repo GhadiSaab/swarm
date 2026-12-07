@@ -602,7 +602,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     effort.as_deref(),
                     false,
                     store::Role::User,
-                    threads::StartOpts { role, plan, task_number: None, branch: None },
+                    threads::StartOpts { role, plan, task_number: None, branch: None, shared: None },
                 )
                 .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await

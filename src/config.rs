@@ -268,6 +268,17 @@ impl LeadMode {
     }
 }
 
+/// Where worker threads run by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceMode {
+    /// Each editing thread gets its own isolated git worktree (or copy), merged back on Apply.
+    #[default]
+    Worktree,
+    /// All editing threads work directly in the shared project folder together (no worktrees, no Apply).
+    Shared,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Defaults {
     pub coordinator: String,
@@ -281,6 +292,9 @@ pub struct Defaults {
     /// How new projects' leads work (`active` or `delegate`).
     #[serde(default)]
     pub lead_mode: LeadMode,
+    /// Where new worker threads work (`worktree` = isolated per thread, `shared` = live project folder).
+    #[serde(default)]
+    pub workspace_mode: WorkspaceMode,
     /// Characters of a thread's finish report the lead reads inline (the rest via read_thread).
     #[serde(default = "default_report_chars")]
     pub report_chars: usize,

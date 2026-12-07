@@ -22,6 +22,8 @@ pub enum Kind {
     Copy,
     /// the project folder itself (read-only threads)
     Direct,
+    /// the project folder itself (writable shared checkout — teammates collaborate live)
+    Shared,
 }
 
 impl Kind {
@@ -30,6 +32,7 @@ impl Kind {
             Kind::Git => "git",
             Kind::Copy => "copy",
             Kind::Direct => "direct",
+            Kind::Shared => "shared",
         }
     }
 
@@ -39,12 +42,17 @@ impl Kind {
             Some("copy") => Ok(Self::Copy),
             // Older rows had no explicit kind and were treated as read-only.
             Some("direct") | None => Ok(Self::Direct),
+            Some("shared") => Ok(Self::Shared),
             Some(other) => bail!("unknown workspace kind {other:?}; repair the thread's workspace record"),
         }
     }
 
     pub fn is_writable(stored: Option<&str>) -> bool {
-        matches!(stored, Some("git" | "copy"))
+        matches!(stored, Some("git" | "copy" | "shared"))
+    }
+
+    pub fn is_isolated(self) -> bool {
+        matches!(self, Self::Git | Self::Copy)
     }
 }
 
@@ -53,6 +61,7 @@ enum WorkspaceKind {
     Git { branch: String, base: String },
     Copy,
     ReadOnly,
+    Shared,
 }
 
 /// A workspace returned by preparation or decoded from a persisted thread.
@@ -86,9 +95,10 @@ impl Workdir {
             },
             Kind::Copy => WorkspaceKind::Copy,
             Kind::Direct => WorkspaceKind::ReadOnly,
+            Kind::Shared => WorkspaceKind::Shared,
         };
         let wd = Self { project: thread.project_id, path, workspace, note: None };
-        if kind != Kind::Direct {
+        if kind.is_isolated() {
             wd.validate_managed(&wd.path)?;
         }
         Ok(Some(wd))
@@ -103,20 +113,21 @@ impl Workdir {
             WorkspaceKind::Git { .. } => Kind::Git,
             WorkspaceKind::Copy => Kind::Copy,
             WorkspaceKind::ReadOnly => Kind::Direct,
+            WorkspaceKind::Shared => Kind::Shared,
         }
     }
 
     pub fn branch(&self) -> Option<&str> {
         match &self.workspace {
             WorkspaceKind::Git { branch, .. } => Some(branch),
-            WorkspaceKind::Copy | WorkspaceKind::ReadOnly => None,
+            WorkspaceKind::Copy | WorkspaceKind::ReadOnly | WorkspaceKind::Shared => None,
         }
     }
 
     pub fn base(&self) -> Option<&str> {
         match &self.workspace {
             WorkspaceKind::Git { base, .. } => Some(base),
-            WorkspaceKind::Copy | WorkspaceKind::ReadOnly => None,
+            WorkspaceKind::Copy | WorkspaceKind::ReadOnly | WorkspaceKind::Shared => None,
         }
     }
 
@@ -127,7 +138,7 @@ impl Workdir {
     pub fn writable(self) -> Option<WritableWorkspace> {
         match self.workspace {
             WorkspaceKind::Git { .. } | WorkspaceKind::Copy => Some(WritableWorkspace(self)),
-            WorkspaceKind::ReadOnly => None,
+            WorkspaceKind::ReadOnly | WorkspaceKind::Shared => None,
         }
     }
 
@@ -288,6 +299,7 @@ pub fn normalize_branch_name(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrepareOpts<'a> {
     pub readonly: bool,
+    pub shared: bool,
     pub from_branch: Option<&'a str>,
     pub max_copy_mb: u64,
 }
@@ -310,7 +322,7 @@ pub fn prepare(
         folder,
         number,
         title,
-        PrepareOpts { readonly, from_branch: None, max_copy_mb },
+        PrepareOpts { readonly, shared: false, from_branch: None, max_copy_mb },
     )
 }
 
@@ -351,6 +363,14 @@ pub fn prepare_with(
             project: project_id,
             path: folder.to_path_buf(),
             workspace: WorkspaceKind::ReadOnly,
+            note: None,
+        });
+    }
+    if opts.shared {
+        return Ok(Workdir {
+            project: project_id,
+            path: folder.to_path_buf(),
+            workspace: WorkspaceKind::Shared,
             note: None,
         });
     }
@@ -574,7 +594,7 @@ fn resolve_review_base(top: &Path, stored_base: &str) -> String {
 /// The files the thread changed so far.
 pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
     match wd.kind() {
-        Kind::Direct => Ok(Vec::new()),
+        Kind::Direct | Kind::Shared => Ok(Vec::new()),
         Kind::Git => {
             let base = wd.base().ok_or_else(|| anyhow!("no base commit"))?;
             let top = wd.git_root()?;
@@ -643,7 +663,7 @@ pub fn apply(workspace: &WritableWorkspace, folder: &Path, title: &str) -> Resul
     let wd = &workspace.0;
     wd.validate_managed(&wd.path)?;
     match wd.kind() {
-        Kind::Direct => Ok(ApplyOutcome::Nothing),
+        Kind::Direct | Kind::Shared => Ok(ApplyOutcome::Nothing),
         Kind::Git => apply_git(wd, folder, title),
         Kind::Copy => apply_copy(wd, folder),
     }
@@ -1011,6 +1031,17 @@ pub fn unified_diff(wd: &Workdir, project_folder: &Path, max_chars: usize) -> Re
     };
     match wd.kind() {
         Kind::Direct => Ok("(read-only thread: no file changes)".to_string()),
+        Kind::Shared => {
+            if let Ok(top) = git(project_folder, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) {
+                let stat = git(&top, &["diff", "--stat"]).unwrap_or_default();
+                let body = git(&top, &["diff", "--no-color", "-U3"]).unwrap_or_default();
+                if stat.trim().is_empty() && body.trim().is_empty() {
+                    return Ok("(shared checkout: no uncommitted git diff)".to_string());
+                }
+                return Ok(clip(format!("{stat}\n\n{body}")));
+            }
+            Ok("(shared checkout: edits are live in the project folder)".to_string())
+        }
         Kind::Git => {
             if !wd.path.exists() {
                 return Ok("(worktree was cleaned up after apply)".to_string());
@@ -1074,7 +1105,7 @@ pub fn remove(workspace: &WritableWorkspace, project_folder: &Path, force_branch
     let wd = &workspace.0;
     wd.validate_managed(&wd.path)?;
     match wd.kind() {
-        Kind::Direct => Ok(0),
+        Kind::Direct | Kind::Shared => Ok(0),
         Kind::Git => {
             let wt_root = if wd.path.exists() { wd.git_root()? } else { wd.path.clone() };
             let bytes = dir_size(&wt_root);
@@ -1538,7 +1569,7 @@ mod tests {
             &repo,
             1,
             "Rebase MR 96",
-            PrepareOpts { readonly: false, max_copy_mb: 500, from_branch: Some("fix/mr-96") },
+            PrepareOpts { readonly: false, shared: false, max_copy_mb: 500, from_branch: Some("fix/mr-96") },
         )?;
         assert_eq!(wd.kind(), Kind::Git);
         assert_ne!(wd.branch(), Some("fix/mr-96"));
@@ -1562,6 +1593,33 @@ mod tests {
         assert!(!udiff.contains("base-v2"), "rebased main commit leaked into unified_diff:\n{udiff}");
 
         remove(&wd.writable().context("missing writable workspace")?, &repo, true)?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_workspace_uses_project_folder_and_never_exposes_isolated_mutations() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("swarm-wt-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+
+        let wd = prepare_with(
+            99907,
+            "shared-test",
+            &root,
+            1,
+            "Collaborate live",
+            PrepareOpts { readonly: false, shared: true, from_branch: None, max_copy_mb: 500 },
+        )?;
+        assert_eq!(wd.kind(), Kind::Shared);
+        assert_eq!(wd.path(), root.as_path());
+        assert!(Kind::is_writable(Some(wd.kind().as_str())));
+        assert!(!wd.kind().is_isolated());
+        assert_eq!(Kind::parse(Some("shared"))?, Kind::Shared);
+        // Critical safety guard: shared real checkout must never be handed to isolated apply/remove.
+        assert!(wd.clone().writable().is_none());
+        assert!(diff(&wd)?.is_empty());
+
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

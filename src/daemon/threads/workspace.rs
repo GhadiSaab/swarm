@@ -122,7 +122,7 @@ pub(super) fn workdir_of(t: &Thread) -> Result<Option<worktree::Workdir>> {
 pub(super) async fn record_changes(st: &State, id: i64) {
     let Ok(t) = st.db().thread(id) else { return };
     let Ok(Some(wd)) = workdir_of(&t) else { return };
-    if wd.kind() == worktree::Kind::Direct {
+    if !wd.kind().is_isolated() {
         return;
     }
     let diff = tokio::task::spawn_blocking(move || worktree::diff(&wd))
@@ -168,7 +168,7 @@ pub(super) fn file_list(files: &[std::path::PathBuf]) -> String {
 /// from current `HEAD` if it was pruned after an earlier Apply/GC).
 pub(super) async fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
     let t = st.db().thread(id)?;
-    if worktree::Kind::parse(t.kind.as_deref())? == worktree::Kind::Direct {
+    if !worktree::Kind::parse(t.kind.as_deref())?.is_isolated() {
         return Ok(t);
     }
     if workdir_of(&t)?.is_some_and(|workspace| workspace.path().is_dir()) {
@@ -185,6 +185,7 @@ pub(super) async fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
             &t.title,
             worktree::PrepareOpts {
                 readonly: false,
+                shared: false,
                 from_branch: t.target_branch.as_deref(),
                 max_copy_mb: wt_cfg.max_copy_mb,
             },
@@ -333,7 +334,7 @@ pub async fn apply(st: &Arc<State>, id: i64) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
     let wd =
         workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree (already applied/cleaned up)", t.number))?;
-    if wd.kind() == worktree::Kind::Direct {
+    if !wd.kind().is_isolated() {
         bail!("\"{}\" works in the project folder itself: there is nothing to apply", t.title);
     }
     if t.status == ThreadStatus::Working && t.finish.as_deref() != Some("resolving") {

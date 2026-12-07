@@ -39,6 +39,11 @@ pub struct StartThread {
     /// the worktree from and push updates back to via open_pr; omit for new work from HEAD
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// true to run directly in the shared project folder alongside teammates (instant live
+    /// collaboration, no worktree or Apply needed); false to force an isolated worktree;
+    /// omit to follow `[defaults].workspace_mode`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -791,6 +791,10 @@ pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModI
                 .to_string(),
             worktree::Kind::Direct => " This is the user's real project folder: read and report, do not change files."
                 .to_string(),
+            worktree::Kind::Shared => " This is the shared live project folder — teammates and the user work here \
+                 together. Edit files directly, coordinate with active peers via send_message/read_thread, and never \
+                 revert edits made by another teammate."
+                .to_string(),
         },
     )
 }
@@ -833,7 +837,9 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     // a read-only thread works in the user's real folder, and a thread in plan mode only
     // researches until its plan is approved: read-only mode + strict read-only permission rules
     // (reads, swarm peer tools, and verified read-only inspection commands), whatever the policy
-    let direct = worktree::Kind::parse(t.kind.as_deref())? == worktree::Kind::Direct;
+    let kind = worktree::Kind::parse(t.kind.as_deref())?;
+    let direct = kind == worktree::Kind::Direct;
+    let isolated = kind.is_isolated();
     let planning = t.plan_mode && t.plan_state.as_deref() != Some("approved");
     let perms = if direct || planning {
         Permissions::ReadOnly
@@ -876,7 +882,10 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
         AgentOptions::from_settings(&acp_settings, perms)
     };
     // one cargo target dir per project: compiled dependencies are shared, not rebuilt per worktree
-    if !direct && !def.is_remote() && st.cfg().worktrees.share_cargo_target && !def.env.contains_key("CARGO_TARGET_DIR")
+    if isolated
+        && !def.is_remote()
+        && st.cfg().worktrees.share_cargo_target
+        && !def.env.contains_key("CARGO_TARGET_DIR")
     {
         let is_cargo = dir.ancestors().take(4).any(|d| d.join("Cargo.toml").is_file());
         if is_cargo && std::env::var_os("CARGO_TARGET_DIR").is_none() {
