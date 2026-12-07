@@ -621,11 +621,8 @@ impl App {
                 }
                 if self.habitat.open {
                     let (_, bots) = self.habitat_bots();
-                    let sel_id = bots.get(self.habitat.selected).map(|b| b.id);
-                    let a = self.habitat.on_key(k, bots.len(), sel_id);
-                    if let super::habitat::HabitatAction::OpenThread(tid) = a {
-                        self.open_thread(tid);
-                    }
+                    let a = self.habitat.on_key(k, &bots);
+                    self.habitat_act(a);
                     return;
                 }
                 // Ctrl+G: Swarmy Live Habitat (from the project or any of its threads)
@@ -750,9 +747,9 @@ impl App {
                     return;
                 }
                 if self.habitat.open {
-                    if let super::habitat::HabitatAction::OpenThread(tid) = self.habitat.on_mouse(m) {
-                        self.open_thread(tid);
-                    }
+                    let (_, bots) = self.habitat_bots();
+                    let a = self.habitat.on_mouse(m, &bots);
+                    self.habitat_act(a);
                     return;
                 }
                 if self.accounts.open {
@@ -811,6 +808,10 @@ impl App {
                 }
                 if self.board.open {
                     self.board.on_paste(&s);
+                    return;
+                }
+                if self.habitat.open {
+                    self.habitat.on_paste(&s);
                     return;
                 }
                 if self.accounts.open {
@@ -872,6 +873,7 @@ impl App {
             project::Action::OpenThread(t) => self.open_thread(t),
             project::Action::OpenPeerThread(pt) => self.open_peer_thread(pt),
             project::Action::OpenShare => self.open_share_modal(),
+            project::Action::OpenHabitat => self.habitat.open(),
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
             project::Action::NewThread { harness, task, model, effort } => self.project_call(
                 id,
@@ -959,6 +961,32 @@ impl App {
         }
     }
 
+    pub(super) fn habitat_act(&mut self, a: super::habitat::HabitatAction) {
+        use super::habitat::HabitatAction as A;
+        match a {
+            A::None | A::Close => {}
+            A::OpenThread(tid) => self.open_thread(tid),
+            A::Apply(tid) => {
+                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
+                    self.show_toast("Applying thread changes…".into());
+                    self.project_call(pid, Request::ApplyThread { id: tid }, ProjectUpdate::None);
+                }
+            }
+            A::OpenPr(tid) => {
+                self.show_toast("Pushing and opening the pull request…".into());
+                self.call_toast(Request::OpenPr { id: tid });
+            }
+            A::Interrupt(tid) => {
+                self.show_toast("Interrupting bot…".into());
+                self.call_toast_err(Request::InterruptThread { id: tid });
+            }
+            A::SendNow { thread, text } => {
+                self.show_toast("⚡ Sent now to bot!".into());
+                self.call_toast_err(Request::SendToThread { thread, text, now: true });
+            }
+        }
+    }
+
     /// Build live habitat bots for the active project's threads.
     pub(super) fn habitat_bots(&self) -> (String, Vec<super::habitat::HabitatBot>) {
         let Some(p) = self.project.as_ref() else {
@@ -979,10 +1007,12 @@ impl App {
                 model: t.model.clone(),
                 status: t.status,
                 finish: t.finish.clone(),
+                has_unapplied: t.has_unapplied_changes(),
+                can_pr: t.kind.as_deref() == Some("git") && t.branch.is_some(),
                 tokens_total: t.tokens_total,
                 tokens_cached: t.tokens_cached,
                 cost_usd: t.cost_usd,
-                changed_files: crate::share::changed_file_paths(t.changes.as_deref()).len(),
+                changed_paths: crate::share::changed_file_paths(t.changes.as_deref()),
             })
             .collect();
         (p.name().to_string(), bots)

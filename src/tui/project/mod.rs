@@ -88,6 +88,8 @@ pub enum Action {
     OpenPeerThread(i64),
     /// open the Project Sharing modal
     OpenShare,
+    /// open the Swarmy Live Habitat modal (`Ctrl+G`)
+    OpenHabitat,
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
     NewThread {
@@ -137,6 +139,7 @@ pub(super) enum Hit {
     Card(usize),
     PeerThread(i64),
     SharePill,
+    OpenHabitat,
     NewThread,
     OpenThread(i64),
     Apply(i64),
@@ -909,6 +912,7 @@ impl ProjectScreen {
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
                     Some(Hit::LeadMode) => return Action::ToggleLeadMode,
                     Some(Hit::CleanDisk) => return Action::CleanDisk,
+                    Some(Hit::OpenHabitat) => return Action::OpenHabitat,
                     Some(Hit::Tab(tab)) => self.switch_tab(tab),
                     Some(Hit::Mention(ti)) => {
                         if let Some((at, _)) = self.input.active_mention() {

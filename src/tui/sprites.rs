@@ -1,14 +1,11 @@
-//! 24-bit Truecolor Half-Block (`▀`) pixel framebuffer and animated pixel-art mascots
-//! for every coding-agent harness (Claude, Codex, Copilot, Antigravity, OpenCode, Gemini).
-//!
-//! Each terminal cell renders TWO independent 24-bit RGB pixels (`fg` = top, `bg` = bottom)
-//! using Unicode Upper Half Block (`▀`), delivering crisp solid-color pixel art with shading,
-//! highlights, drop shadows, and glowing accents across every modern terminal and tmux.
+//! 24-bit Truecolor Half-Block (`▀`) pixel framebuffer and unmistakable, iconic
+//! pixel-art mascots for every coding-agent harness (Claude, Codex, Copilot,
+//! Antigravity, OpenCode, Gemini) plus activity-driven visual states.
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
-/// 24-bit RGB pixel with simple alpha blending helpers.
+/// 24-bit RGB pixel with alpha blending helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
@@ -43,7 +40,7 @@ impl Rgb {
     }
 }
 
-/// A 2D RGB pixel buffer whose height is `2 * cell_rows` so it flushes cleanly to `▀` cells.
+/// 2D RGB pixel buffer whose pixel height is `2 * cell_rows` for `▀` half-block output.
 pub struct PixelCanvas {
     pub w: usize,
     pub h: usize,
@@ -112,6 +109,28 @@ impl PixelCanvas {
         }
     }
 
+    /// Draw an anti-aliased dotted/dashed energy beam between two points (for delegation & conflict arcs).
+    pub fn beam(&mut self, from: (i32, i32), to: (i32, i32), color: Rgb, tick: u64, pulse_only: bool) {
+        let (x0, y0) = from;
+        let (x1, y1) = to;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let steps = dx.abs().max(dy.abs()).max(1);
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let px = (x0 as f32 + dx as f32 * t).round() as i32;
+            let py = (y0 as f32 + dy as f32 * t).round() as i32;
+            let wave = (s - (tick as i32 * 2)).rem_euclid(8);
+            if wave == 0 {
+                self.blend(px, py, color.brighten(0.55), 0.95);
+            } else if wave == 1 {
+                self.blend(px, py, color, 0.55);
+            } else if !pulse_only && (s % 2 == 0) {
+                self.blend(px, py, color, 0.22);
+            }
+        }
+    }
+
     /// Flush the pixel buffer into `rect` of a Ratatui `Buffer` using `▀` half-blocks.
     pub fn flush(&self, buf: &mut Buffer, rect: Rect) {
         let cols = (rect.width as usize).min(self.w);
@@ -152,22 +171,24 @@ impl PixelCanvas {
     }
 }
 
-/// Distinct animated pixel-art mascot family per coding-agent harness.
+/// Distinct iconic pixel-art mascot family per coding-agent harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessMascot {
-    /// Claude: warm terracotta spark-crab/bot with lively legs & antennae.
+    /// Claude: iconic terracotta 8-ray starburst/asterisk with warm glow & animated feet.
     Claude,
-    /// Codex / OpenAI: emerald hexagonal hovering drone with glowing core.
+    /// Codex / OpenAI: crisp emerald/white OpenAI hexagonal blossom knot.
     Codex,
-    /// GitHub Copilot: sky-blue aviator visor-bot with glowing cyan twin lenses.
+    /// GitHub Copilot: unmistakable rounded aviator goggles / glowing cyan twin-lens visor.
     Copilot,
-    /// Antigravity: levitating golden-cyan star orb with orbiting energy beads.
+    /// Antigravity: bold levitating golden-blue delta `A` arch with orbiting energy ring.
     Antigravity,
-    /// OpenCode: violet terminal CRT cube-bot with glowing `>_` face.
+    /// OpenCode: sleek dark-slate terminal chassis with glowing violet-white `>_` prompt.
     OpenCode,
-    /// Gemini: shimmering sapphire-cyan 4-point star spirit with twin eyes.
+    /// Gemini: crisp 4-point concave blue-to-violet gradient star spark.
     Gemini,
-    /// Custom / other harness: silver-tinted swarm bot in its configured color.
+    /// Project Lead: golden crowned command orb (`@lead`).
+    Lead,
+    /// Custom / other harness: clean swarm bot in its configured color.
     Generic,
 }
 
@@ -195,46 +216,53 @@ impl HarnessMascot {
     pub fn palette(self, configured: Color) -> SpritePalette {
         match self {
             Self::Claude => SpritePalette {
-                primary: Rgb(0xe2, 0x7d, 0x52),
-                highlight: Rgb(0xf7, 0xb2, 0x86),
-                shadow: Rgb(0x9e, 0x48, 0x28),
-                eye: Rgb(0x18, 0x12, 0x16),
-                accent: Rgb(0xff, 0xd8, 0x9b),
+                primary: Rgb(0xd9, 0x77, 0x57),   // iconic Claude terracotta
+                highlight: Rgb(0xf5, 0xb0, 0x8b), // warm coral-peach highlight
+                shadow: Rgb(0x8c, 0x3f, 0x24),    // deep rust shadow
+                eye: Rgb(0x16, 0x10, 0x14),
+                accent: Rgb(0xff, 0xe4, 0xc4),
             },
             Self::Codex => SpritePalette {
-                primary: Rgb(0x4c, 0xc7, 0x93),
-                highlight: Rgb(0x9b, 0xf2, 0xc8),
-                shadow: Rgb(0x21, 0x73, 0x54),
-                eye: Rgb(0x0d, 0x1f, 0x19),
-                accent: Rgb(0xd6, 0xff, 0xec),
+                primary: Rgb(0x10, 0xa3, 0x7f),   // iconic OpenAI emerald
+                highlight: Rgb(0xe8, 0xff, 0xf6), // crisp white-mint knot strokes
+                shadow: Rgb(0x0b, 0x52, 0x42),
+                eye: Rgb(0x09, 0x1c, 0x17),
+                accent: Rgb(0x78, 0xf0, 0xc4),
             },
             Self::Copilot => SpritePalette {
-                primary: Rgb(0x5b, 0x95, 0xf5),
-                highlight: Rgb(0xa6, 0xcb, 0xff),
-                shadow: Rgb(0x2d, 0x4f, 0x94),
-                eye: Rgb(0x6b, 0xf0, 0xff),
-                accent: Rgb(0xd4, 0xe8, 0xff),
+                primary: Rgb(0x3b, 0x6e, 0xd4),   // GitHub Copilot indigo-blue helmet
+                highlight: Rgb(0x88, 0xb8, 0xff), // metallic rim
+                shadow: Rgb(0x16, 0x20, 0x38),    // dark visor cavity
+                eye: Rgb(0x52, 0xf2, 0xff),       // bright glowing cyan goggles
+                accent: Rgb(0xd6, 0xf8, 0xff),
             },
             Self::Antigravity => SpritePalette {
-                primary: Rgb(0xe5, 0xc0, 0x7b),
-                highlight: Rgb(0xff, 0xec, 0xb8),
-                shadow: Rgb(0x8c, 0x6b, 0x35),
-                eye: Rgb(0x14, 0x18, 0x24),
-                accent: Rgb(0x66, 0xe0, 0xff),
+                primary: Rgb(0x4c, 0x9b, 0xff),   // crisp blue delta arch
+                highlight: Rgb(0xf5, 0xc9, 0x69), // warm golden orbital ring
+                shadow: Rgb(0x21, 0x41, 0x82),
+                eye: Rgb(0x0f, 0x15, 0x24),
+                accent: Rgb(0x7a, 0xf0, 0xff),
             },
             Self::OpenCode => SpritePalette {
-                primary: Rgb(0xa8, 0x6d, 0xe0),
-                highlight: Rgb(0xd6, 0xb0, 0xff),
-                shadow: Rgb(0x5d, 0x35, 0x87),
-                eye: Rgb(0x6b, 0xff, 0xb8),
-                accent: Rgb(0xf2, 0xd8, 0xff),
+                primary: Rgb(0x23, 0x26, 0x38),   // sleek dark terminal body
+                highlight: Rgb(0xb8, 0x84, 0xf5), // violet bezel
+                shadow: Rgb(0x13, 0x15, 0x22),
+                eye: Rgb(0x6b, 0xff, 0xb8), // glowing mint `>_` prompt
+                accent: Rgb(0xe9, 0xd4, 0xff),
             },
             Self::Gemini => SpritePalette {
-                primary: Rgb(0x58, 0xb4, 0xf5),
-                highlight: Rgb(0xc2, 0xe8, 0xff),
-                shadow: Rgb(0x2f, 0x5c, 0xb5),
-                eye: Rgb(0x10, 0x16, 0x28),
-                accent: Rgb(0xb5, 0x8c, 0xff),
+                primary: Rgb(0x4d, 0x9e, 0xff),   // Gemini blue
+                highlight: Rgb(0xc4, 0x99, 0xff), // Gemini violet-pink tip
+                shadow: Rgb(0x28, 0x4c, 0xa8),
+                eye: Rgb(0xff, 0xff, 0xff), // bright star core
+                accent: Rgb(0x7a, 0xd8, 0xff),
+            },
+            Self::Lead => SpritePalette {
+                primary: Rgb(0xe5, 0xc0, 0x7b),
+                highlight: Rgb(0xff, 0xf0, 0xc4),
+                shadow: Rgb(0x80, 0x62, 0x30),
+                eye: Rgb(0x14, 0x16, 0x20),
+                accent: Rgb(0x6b, 0xd1, 0x9c),
             },
             Self::Generic => {
                 let p = Rgb::from_color(configured);
@@ -265,9 +293,10 @@ pub enum BotPose {
     Walk,
     Work,
     Alert,
+    Social,
 }
 
-/// Parameters for drawing a pixel-art mascot on a `PixelCanvas`.
+/// Parameters for drawing a 14×12 iconic pixel-art mascot on a `PixelCanvas`.
 #[derive(Clone, Copy)]
 pub struct MascotSpec {
     pub cx: i32,
@@ -280,7 +309,7 @@ pub struct MascotSpec {
     pub seed: i64,
 }
 
-/// Draw a 10×9 truecolor pixel-art mascot anchored with bottom-center at `(spec.cx, spec.ground_y)`.
+/// Draw a 14×12 truecolor iconic harness mascot anchored with bottom-center at `(spec.cx, spec.ground_y)`.
 pub fn draw_mascot(c: &mut PixelCanvas, spec: MascotSpec) {
     let pal = spec.mascot.palette(spec.configured_color);
     let phase = spec.tick.wrapping_add((spec.seed.unsigned_abs() * 7) % 31);
@@ -302,9 +331,18 @@ pub fn draw_mascot(c: &mut PixelCanvas, spec: MascotSpec) {
                 0
             }
         }
+        BotPose::Social => {
+            if (phase / 3).is_multiple_of(2) {
+                -1
+            } else {
+                0
+            }
+        }
         BotPose::Idle => {
-            if matches!(spec.mascot, HarnessMascot::Codex | HarnessMascot::Antigravity | HarnessMascot::Gemini)
-                && (phase / 3).is_multiple_of(2)
+            if matches!(
+                spec.mascot,
+                HarnessMascot::Codex | HarnessMascot::Antigravity | HarnessMascot::Gemini | HarnessMascot::Lead
+            ) && (phase / 3).is_multiple_of(2)
             {
                 -1
             } else {
@@ -314,24 +352,26 @@ pub fn draw_mascot(c: &mut PixelCanvas, spec: MascotSpec) {
     };
 
     // Ground contact shadow ellipse
-    c.blend_rect(spec.cx - 3, spec.ground_y, 7, 1, Rgb(0x05, 0x07, 0x0c), 0.65);
-    c.blend_rect(spec.cx - 2, spec.ground_y, 5, 1, Rgb(0x05, 0x07, 0x0c), 0.35);
+    c.blend_rect(spec.cx - 5, spec.ground_y, 11, 1, Rgb(0x04, 0x06, 0x0b), 0.65);
+    c.blend_rect(spec.cx - 3, spec.ground_y, 7, 1, Rgb(0x04, 0x06, 0x0b), 0.35);
 
     // Subtle ambient aura when working or alerting
     if spec.pose == BotPose::Work {
-        c.glow(spec.cx as f32, (spec.ground_y - 4 + hover) as f32, 6.5, pal.primary, 0.22);
+        c.glow(spec.cx as f32, (spec.ground_y - 6 + hover) as f32, 8.5, pal.primary, 0.24);
     } else if spec.pose == BotPose::Alert {
-        c.glow(spec.cx as f32, (spec.ground_y - 5 + hover) as f32, 7.0, Rgb(0xf0, 0x71, 0x8a), 0.30);
+        c.glow(spec.cx as f32, (spec.ground_y - 6 + hover) as f32, 9.0, Rgb(0xf0, 0x71, 0x8a), 0.32);
+    } else if spec.mascot == HarnessMascot::Lead {
+        c.glow(spec.cx as f32, (spec.ground_y - 6 + hover) as f32, 8.0, pal.primary, 0.18);
     }
 
-    // 10-wide x 9-tall sprite grid, top-left at (x0, y0)
-    let x0 = spec.cx - 5;
-    let y0 = spec.ground_y - 9 + hover;
+    // 14-wide x 12-tall iconic sprite grid, top-left at (x0, y0)
+    let x0 = spec.cx - 7;
+    let y0 = spec.ground_y - 12 + hover;
     let grid = sprite_grid(spec.mascot, spec.pose, step, blink);
 
     for (ry, row) in grid.iter().enumerate() {
         for (rx, ch) in row.chars().enumerate() {
-            let sx = if spec.facing_right { rx } else { 9usize.saturating_sub(rx) };
+            let sx = if spec.facing_right { rx } else { 13usize.saturating_sub(rx) };
             let col = match ch {
                 '.' => continue,
                 'P' => pal.primary,
@@ -339,161 +379,228 @@ pub fn draw_mascot(c: &mut PixelCanvas, spec: MascotSpec) {
                 'S' => pal.shadow,
                 'E' => pal.eye,
                 'A' => pal.accent,
-                'W' => Rgb(0xf4, 0xf7, 0xff),
+                'W' => Rgb(0xf8, 0xfa, 0xff),
                 _ => continue,
             };
             c.set(x0 + sx as i32, y0 + ry as i32, col);
         }
     }
 
-    // Floating Antigravity orbiting energy beads
+    // Orbiting energy ring beads for Antigravity
     if spec.mascot == HarnessMascot::Antigravity {
         let angle = (phase as f32) * 0.45;
-        let ox = (angle.cos() * 5.2).round() as i32;
-        let oy = (angle.sin() * 2.0).round() as i32;
-        c.set(spec.cx + ox, spec.ground_y - 5 + hover + oy, pal.accent);
-        c.set(spec.cx - ox, spec.ground_y - 5 + hover - oy, pal.highlight);
+        let ox = (angle.cos() * 7.2).round() as i32;
+        let oy = (angle.sin() * 2.2).round() as i32;
+        c.set(spec.cx + ox, spec.ground_y - 6 + hover + oy, pal.highlight);
+        c.set(spec.cx - ox, spec.ground_y - 6 + hover - oy, pal.accent);
     }
 
-    // Alert exclamation mark above head when waiting for user
+    // Floating alert `!` badge when waiting for user
     if spec.pose == BotPose::Alert {
-        let ay = y0 - 4;
-        c.fill_rect(spec.cx - 1, ay, 3, 3, Rgb(0xf0, 0x71, 0x8a));
+        let ay = y0 - 5;
+        c.fill_rect(spec.cx - 2, ay, 5, 4, Rgb(0xf0, 0x71, 0x8a));
         c.set(spec.cx, ay, Rgb(0xff, 0xf8, 0xf8));
         c.set(spec.cx, ay + 1, Rgb(0xff, 0xf8, 0xf8));
-        c.set(spec.cx, ay + 3, Rgb(0xf0, 0x71, 0x8a));
+        c.set(spec.cx, ay + 3, Rgb(0xff, 0xf8, 0xf8));
+    } else if spec.pose == BotPose::Social {
+        // Tiny speech-dot bubble while chatting with another idle bot
+        let sy = y0 - 3;
+        let dot = (phase / 2) % 3;
+        c.fill_rect(spec.cx - 2, sy, 5, 2, Rgb(0x24, 0x2c, 0x42));
+        for d in 0..3 {
+            let col = if d as u64 == dot { Rgb(0xe5, 0xc0, 0x7b) } else { Rgb(0x6b, 0x76, 0x94) };
+            c.set(spec.cx - 2 + (d * 2), sy, col);
+        }
     }
 }
 
-/// 10×9 pixel-art sprite matrices per harness and animation state.
-/// Legend: `.` transparent, `P` primary, `H` highlight, `S` shadow, `E` eye/visor, `A` accent, `W` white glint.
-fn sprite_grid(mascot: HarnessMascot, pose: BotPose, step: bool, blink: bool) -> [&'static str; 9] {
+/// 14×12 iconic pixel-art sprite matrices per harness.
+/// Legend: `.` transparent, `P` primary, `H` highlight, `S` shadow, `E` eye/prompt, `A` accent, `W` white glint.
+fn sprite_grid(mascot: HarnessMascot, pose: BotPose, step: bool, blink: bool) -> [&'static str; 12] {
     match mascot {
         HarnessMascot::Claude => {
-            // Iconic cute terracotta Claude spark-bot with antennae & animated feet
-            let eyes = if blink { "..PP..PP.." } else { "..PE..EP.." };
-            let arms = match pose {
-                BotPose::Work if step => "A.PPPPPP.A",
-                BotPose::Work => ".APPPPPPA.",
-                BotPose::Alert => "A.PPPPPP.A",
-                _ => "..PPPPPP..",
-            };
-            let legs = match (pose, step) {
-                (BotPose::Walk, true) => "..S.SS.S..",
-                (BotPose::Walk, false) => ".S..SS..S.",
-                (BotPose::Alert, _) => ".S.S..S.S.",
-                _ => "..S.S.S.S.",
-            };
-            ["...A..A...", "..HHHHHH..", ".HPHPPPHP.", arms, eyes, ".PPPPPPPP.", "..SPPPPS..", legs, ".........."]
-        }
-        HarnessMascot::Codex => {
-            // Emerald hovering hex-core drone with pulsing inner ring
-            let core = if pose == BotPose::Work && step { "..PAWWAP.." } else { "..PAAAP..." };
-            let eyes = if blink { "..PPPPPP.." } else { "..PE..EP.." };
-            let thruster = if step { "....AA...." } else { "...A..A..." };
-            ["...HHHH...", "..HPPPPH..", ".HPPPPPPH.", eyes, core, ".SPPPPPPS.", "..SSSSSS..", thruster, ".........."]
-        }
-        HarnessMascot::Copilot => {
-            // Sky-blue pilot visor-bot with glowing cyan twin lenses
-            let visor = if blink {
-                ".PSSSSSSP."
-            } else if pose == BotPose::Work && step {
-                ".PWEPPEWP."
-            } else {
-                ".PEEPPEEP."
-            };
-            let legs = match (pose, step) {
-                (BotPose::Walk, true) => "...S..S...",
-                (BotPose::Walk, false) => "..S....S..",
-                _ => "...S..S...",
+            // Iconic Claude terracotta radiating starburst emblem + lively feet!
+            let rays_top = if pose == BotPose::Work && step { "..H...AA...H.." } else { "...H..HH..H..." };
+            let rays_mid = if pose == BotPose::Work && step { "AA.HPPPPPPPH.A" } else { ".H.HPPPPPPPH.H" };
+            let eyes = if blink { "..PPPPPPPPPP.." } else { "..PPPEPPPEPP.." };
+            let feet = match (pose, step) {
+                (BotPose::Walk, true) => "...SS....SS...",
+                (BotPose::Walk, false) => "....SS..SS....",
+                (BotPose::Alert, _) => "..SS......SS..",
+                _ => "...SS....SS...",
             };
             [
-                "..AAAAAA..",
-                ".HHHHHHHH.",
-                "HPPPSSPPPH",
-                visor,
-                ".PSSSSSSP.",
-                "..PPPPPP..",
-                "..SPPPPS..",
-                legs,
-                "..........",
+                "......HH......",
+                rays_top,
+                "....HPPPP.....",
+                "..HHPPPPPPPH..",
+                rays_mid,
+                eyes,
+                ".HHPPPPPPPPHH.",
+                "..SPPPPPPPPS..",
+                "....SPPPPS....",
+                "..S..SPPS..S..",
+                feet,
+                "..............",
+            ]
+        }
+        HarnessMascot::Codex => {
+            // Iconic OpenAI/Codex emerald badge with crisp white-mint hexagonal knot!
+            let knot_a = if pose == BotPose::Work && step { "..PAAWWWWAA..." } else { "..PPHWWWWPPH.." };
+            let knot_b = if blink { "..PPHPPPPPH..." } else { "..PPHPEEPPHP.." };
+            let jet = if step { ".....AAAA....." } else { "....AA..AA...." };
+            [
+                "....PPPPPP....",
+                "..PPPHHHHP....",
+                ".PPHH....HHPP.",
+                ".PPH..HH..HPP.",
+                knot_a,
+                knot_b,
+                ".PPH..HH..HPP.",
+                ".PPHH....HHPP.",
+                "..SSPHHHHPSS..",
+                "....SSSSSS....",
+                jet,
+                "..............",
+            ]
+        }
+        HarnessMascot::Copilot => {
+            // Unmistakable GitHub Copilot aviator visor helmet with glowing cyan twin goggles!
+            let goggles = if blink {
+                ".PSSSSSSSSSSP."
+            } else if pose == BotPose::Work && step {
+                ".PSWEEPSWEEPS."
+            } else {
+                ".PSEEEPPSEEEP."
+            };
+            let goggles2 = if blink { ".PSSSSSSSSSSP." } else { ".PSEEEPPSEEEP." };
+            let feet = match (pose, step) {
+                (BotPose::Walk, true) => "...SS....SS...",
+                (BotPose::Walk, false) => "....SS..SS....",
+                _ => "...SS....SS...",
+            };
+            [
+                "....AAAAAA....",
+                "..HHHHHHHHHH..",
+                ".HPPPSSSSPPPH.",
+                "HPPSSSSSSSSPPH",
+                goggles,
+                goggles2,
+                ".PSSSSSSSSSSP.",
+                "..PPPPPPPPPP..",
+                "...SPPPPPPS...",
+                "....SSSSSS....",
+                feet,
+                "..............",
             ]
         }
         HarnessMascot::Antigravity => {
-            // Floating golden-cyan diamond-core bot with levitation trail
-            let eyes = if blink { "..PPPPPP.." } else { "..PE..EP.." };
-            let trail = if step { "....AA...." } else { "....A....." };
+            // Bold blue levitating delta `A` arch with glowing cyan core & orbiting gold ring!
+            let core = if pose == BotPose::Work && step { "....PPAWPP...." } else { "....PPAAAP...." };
+            let trail = if step { ".....AAAA....." } else { "......AA......" };
             [
-                "....HH....",
-                "...HAAH...",
-                "..HPPPP...",
-                ".HPPPPPPH.",
-                eyes,
-                ".SPPPPPPS.",
-                "..SPPPPS..",
-                "...SSSS...",
+                "......HH......",
+                ".....HPPP.....",
+                "....HPPPP.....",
+                "...HPP..PP....",
+                "..HPP....PP...",
+                "..HPP....PP...",
+                ".HPPPPPPPPP...",
+                core,
+                ".SSPP....PPSS.",
+                ".SSS......SSS.",
                 trail,
+                "..............",
             ]
         }
         HarnessMascot::OpenCode => {
-            // Violet CRT terminal cube-bot with glowing green `>_` face
-            let face = if blink {
-                ".PSSSSSSP."
-            } else if step && pose == BotPose::Work {
-                ".PSE.EESP."
+            // Sleek dark terminal CRT square with glowing violet border and mint `>_` prompt!
+            let prompt1 = if blink { ".HSSSSSSSSSSH." } else { ".HSE..SSSSSSH." };
+            let prompt2 = if blink {
+                ".HSSSSSSSSSSH."
+            } else if pose == BotPose::Work && step {
+                ".HS.EE..EEEEH."
             } else {
-                ".PSE.E.SP."
+                ".HS.EE..EEE.H."
             };
-            let legs = match (pose, step) {
-                (BotPose::Walk, true) => "..S....S..",
-                (BotPose::Walk, false) => "...S..S...",
-                _ => "..S....S..",
+            let prompt3 = if blink { ".HSSSSSSSSSSH." } else { ".HSE..SSSSSSH." };
+            let feet = match (pose, step) {
+                (BotPose::Walk, true) => "...HH....HH...",
+                (BotPose::Walk, false) => "....HH..HH....",
+                _ => "...HH....HH...",
             };
             [
-                "..........",
-                ".HHHHHHHH.",
-                ".HSSSSSSH.",
-                face,
-                ".PSSSSSSP.",
-                ".PPPPPPPP.",
-                ".SSSSSSSS.",
-                legs,
-                "..........",
+                "..............",
+                ".HHHHHHHHHHHH.",
+                ".HSSSSSSSSSSH.",
+                ".HSSSSSSSSSSH.",
+                prompt1,
+                prompt2,
+                prompt3,
+                ".HSSSSSSSSSSH.",
+                ".HPPPPPPPPPPH.",
+                ".HHHHHHHHHHHH.",
+                feet,
+                "..............",
             ]
         }
         HarnessMascot::Gemini => {
-            // Shimmering 4-point star spirit
-            let eyes = if blink { ".HPPPPPPH." } else { ".HPPEEPPH." };
-            let glow = if step { "....AA...." } else { "....HH...." };
+            // Iconic sharp 4-point concave Gemini star with blue-to-violet gradient & bright white core!
+            let tip = if pose == BotPose::Work && step { "......WW......" } else { "......HH......" };
+            let core = if blink { "....PPPPP....." } else { "...PPWWWWPP..." };
             [
-                glow,
-                "...HAAH...",
-                "..HPPPP...",
-                "AHPPPPPPHA",
+                tip,
+                "......HH......",
+                ".....HHHH.....",
+                "....HHPPPH....",
+                "..AAPPPPPPPAA.",
+                "AAHPPWWWWPPHAA",
+                core,
+                "..AAPPPPPPPAA.",
+                "....SSPPPS....",
+                ".....SSSS.....",
+                "......SS......",
+                "..............",
+            ]
+        }
+        HarnessMascot::Lead => {
+            // Golden crowned tech-lead command orb (`@lead`)
+            let eyes = if blink { "..PPPPPPPPPP.." } else { "..PPPEPPPEPP.." };
+            [
+                "..H...HH...H..",
+                "..HH.HHHH.HH..",
+                "..HHHHHHHHHH..",
+                ".HPPPPPPPPPPH.",
+                ".HPPPPPPPPPPH.",
                 eyes,
-                "ASPPPPPPSA",
-                "..SPPPPS..",
-                "...SSSS...",
-                "....S.....",
+                ".PPPPPPPPPPPP.",
+                "..SPPPPPPPPS..",
+                "...SPPPPPPS...",
+                "....SSSSSS....",
+                ".....AAAA.....",
+                "..............",
             ]
         }
         HarnessMascot::Generic => {
-            let eyes = if blink { "..PPPPPP.." } else { "..PE..EP.." };
-            let legs = match (pose, step) {
-                (BotPose::Walk, true) => "..S....S..",
-                (BotPose::Walk, false) => "...S..S...",
-                _ => "..S....S..",
+            let eyes = if blink { "..PPPPPPPPPP.." } else { "..PPPEPPPEPP.." };
+            let feet = match (pose, step) {
+                (BotPose::Walk, true) => "...SS....SS...",
+                (BotPose::Walk, false) => "....SS..SS....",
+                _ => "...SS....SS...",
             };
             [
-                "....AA....",
-                "..HHHHHH..",
-                ".HPPPPPPH.",
+                ".....AAAA.....",
+                "...HHHHHHHH...",
+                "..HPPPPPPPP...",
+                ".HPPPPPPPPPPH.",
                 eyes,
-                ".PPPPPPPP.",
-                "..PPPPPP..",
-                "..SSSSSS..",
-                legs,
-                "..........",
+                ".PPPPPPPPPPPP.",
+                ".PPPPPPPPPPPP.",
+                "..SPPPPPPPPS..",
+                "...SSSSSSSS...",
+                feet,
+                "..............",
+                "..............",
             ]
         }
     }
@@ -507,12 +614,12 @@ mod tests {
     fn maps_harnesses_and_renders_truecolor_half_blocks() {
         for h in ["claude", "codex", "copilot", "antigravity", "opencode", "gemini", "custom"] {
             let m = HarnessMascot::for_harness(h);
-            let mut canvas = PixelCanvas::new(12, 6, Rgb(0x0d, 0x0f, 0x14));
+            let mut canvas = PixelCanvas::new(16, 8, Rgb(0x0d, 0x0f, 0x14));
             draw_mascot(
                 &mut canvas,
                 MascotSpec {
-                    cx: 6,
-                    ground_y: 10,
+                    cx: 8,
+                    ground_y: 14,
                     mascot: m,
                     configured_color: Color::Rgb(0xe5, 0xc0, 0x7b),
                     pose: BotPose::Work,
@@ -521,10 +628,10 @@ mod tests {
                     seed: 1,
                 },
             );
-            let area = Rect::new(0, 0, 12, 6);
+            let area = Rect::new(0, 0, 16, 8);
             let mut buf = Buffer::empty(area);
             canvas.flush(&mut buf, area);
-            assert_eq!(buf[(6, 3)].symbol(), "▀");
+            assert_eq!(buf[(8, 4)].symbol(), "▀");
         }
     }
 }

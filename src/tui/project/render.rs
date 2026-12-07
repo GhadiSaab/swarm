@@ -838,6 +838,7 @@ impl ProjectScreen {
                 iw,
                 &vec![("✧ LIVE HABITAT", theme::fg(theme::GOLD_DIM)), (" · Ctrl+G", theme::faint())],
             );
+            self.hits.push((Rect::new(ix, stage_y + 1, avail_w, 1), Hit::OpenHabitat));
             let mut order: Vec<usize> = (0..self.threads.len()).collect();
             order.sort_by_key(|&idx| (self.threads[idx].status == ThreadStatus::Done, self.threads[idx].number));
             let bots: Vec<super::super::habitat::HabitatBot> = order
@@ -856,15 +857,19 @@ impl ProjectScreen {
                         model: t.model.clone(),
                         status: t.status,
                         finish: t.finish.clone(),
+                        has_unapplied: t.has_unapplied_changes(),
+                        can_pr: t.kind.as_deref() == Some("git") && t.branch.is_some(),
                         tokens_total: t.tokens_total,
                         tokens_cached: t.tokens_cached,
                         cost_usd: t.cost_usd,
-                        changed_files: crate::share::changed_file_paths(t.changes.as_deref()).len(),
+                        changed_paths: crate::share::changed_file_paths(t.changes.as_deref()),
                     }
                 })
                 .collect();
             let stage_rect = Rect::new(ix, stage_y + 2, avail_w, stage_h);
-            super::super::habitat::render_sidebar_habitat(buf, stage_rect, &bots, tick);
+            for (hit_r, tid) in super::super::habitat::render_sidebar_habitat(buf, stage_rect, &bots, tick) {
+                self.hits.push((hit_r, Hit::OpenThread(tid)));
+            }
         }
     }
 
