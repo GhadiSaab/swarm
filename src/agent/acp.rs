@@ -20,7 +20,7 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, JsonRpcRequest, UntypedMessage};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -292,6 +292,9 @@ impl AcpDriver {
                 }
                 _ => {}
             }
+        }
+        if !def.is_remote() {
+            args = drop_unsupported_flags(&def.id, prog, base_args, args, &def.env).await;
         }
         let (mcp, remote_mcp_sock) = prepare_mcp(def, mcp);
         let mut extra_env = std::collections::BTreeMap::new();
@@ -998,5 +1001,129 @@ mod tests {
         }
         assert_eq!(exits, 1);
         assert!(h.has_exited());
+    }
+}
+
+/// `--help` output per (program, base args, binary mtime), so a CLI upgrade re-probes.
+static HELP_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Option<String>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn help_text(prog: &str, base_args: &[String], env: &BTreeMap<String, String>) -> Option<String> {
+    let mtime = which_path(prog)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{prog}\0{}\0{mtime}", base_args.join("\0"));
+    if let Some(v) = HELP_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return v.clone();
+    }
+    let mut c = tokio::process::Command::new(prog);
+    c.args(base_args).arg("--help").envs(env).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(10), c.output()).await.ok().and_then(|r| r.ok());
+    let text = out.map(|o| {
+        let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
+        t.push('\n');
+        t.push_str(&String::from_utf8_lossy(&o.stderr));
+        t
+    });
+    // a help page that lists no long flags at all is not trustworthy evidence
+    let text = text.filter(|t| t.contains("--"));
+    HELP_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, text.clone());
+    text
+}
+
+fn which_path(prog: &str) -> Option<std::path::PathBuf> {
+    if prog.contains('/') {
+        return Some(prog.into());
+    }
+    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(prog)).find(|p| p.is_file()))
+}
+
+/// Whether `help` documents the long flag `name` (exact token, not a prefix of a longer flag).
+fn help_lists_flag(help: &str, name: &str) -> bool {
+    help.match_indices(name).any(|(i, _)| {
+        let before_ok = i == 0 || !help[..i].ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_');
+        let after = &help[i + name.len()..];
+        before_ok && !after.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// Remove long flags swarm appended that the installed CLI no longer documents, so a vendor CLI
+/// change degrades a feature (with a log line) instead of killing the agent at startup.
+/// User-configured `command` args are never touched. If `--help` can't be read, nothing changes.
+async fn drop_unsupported_flags(
+    id: &str,
+    prog: &str,
+    base_args: &[String],
+    args: Vec<String>,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    if args.len() <= base_args.len() {
+        return args;
+    }
+    let Some(help) = help_text(prog, base_args, env).await else { return args };
+    filter_flags(id, &help, base_args.len(), args)
+}
+
+fn filter_flags(id: &str, help: &str, keep: usize, args: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = args[..keep].to_vec();
+    let added = &args[keep..];
+    let mut i = 0;
+    while i < added.len() {
+        let tok = &added[i];
+        if let Some(stripped) = tok.strip_prefix("--") {
+            let name = format!("--{}", stripped.split('=').next().unwrap_or(""));
+            if !help_lists_flag(help, &name) {
+                let takes_value = !tok.contains('=') && added.get(i + 1).is_some_and(|n| !n.starts_with('-'));
+                let dropped = if takes_value { format!("{tok} {}", added[i + 1]) } else { tok.clone() };
+                eprintln!(
+                    "swarm: {id}: `{prog_flag}` is not supported by the installed CLI; skipping it",
+                    prog_flag = dropped
+                );
+                i += if takes_value { 2 } else { 1 };
+                continue;
+            }
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod flag_probe_tests {
+    use super::*;
+
+    const AGY_ACP_HELP: &str =
+        "Flags:\n  --add-dir   Add a directory\n  --dangerously-skip-permissions    Auto-approve\n  \
+        --include-default-customizations  Include default customizations (default true)\n";
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn drops_flags_the_cli_does_not_document() {
+        let args =
+            v(&["acp", "--effort", "high", "--include-default-customizations=false", "--dangerously-skip-permissions"]);
+        assert_eq!(
+            filter_flags("agy", AGY_ACP_HELP, 1, args),
+            v(&["acp", "--include-default-customizations=false", "--dangerously-skip-permissions"])
+        );
+    }
+
+    #[test]
+    fn never_touches_configured_args_or_short_flags() {
+        let args = v(&["acp", "--bogus-user-flag", "-c", "model=\"x\""]);
+        assert_eq!(filter_flags("agy", AGY_ACP_HELP, 2, args.clone()), args);
+    }
+
+    #[test]
+    fn flag_match_is_exact() {
+        assert!(help_lists_flag("  --effort  level", "--effort"));
+        assert!(!help_lists_flag("  --effort-level  x", "--effort"));
+        assert!(!help_lists_flag("  --no-effort", "--effort"));
     }
 }
