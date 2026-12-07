@@ -4,6 +4,8 @@ mod accounts_modal;
 mod board;
 mod clipboard;
 mod commands;
+mod deck;
+mod emblem;
 mod home;
 mod modals;
 mod mods_modal;
@@ -134,6 +136,8 @@ struct App {
     mods: mods_modal::ModsModal,
     /// Ctrl+T: the project's task board and team mailbox
     board: board::BoardModal,
+    /// Ctrl+G: the project's Swarmy 3D Mission Deck
+    deck: deck::DeckModal,
     /// when the open project's disk usage was last measured
     usage_at: Option<Instant>,
     /// E2EE project sharing & join modal (`Ctrl+K` → Share project / Join shared project)
@@ -233,6 +237,7 @@ impl App {
             remotes: remotes_modal::RemotesModal::default(),
             mods: mods_modal::ModsModal::default(),
             board: board::BoardModal::default(),
+            deck: deck::DeckModal::default(),
             usage_at: None,
             share_modal: share_modal::ShareModal::default(),
             base_harnesses: Vec::new(),
@@ -300,6 +305,9 @@ impl App {
     /// Home animates (twinkle, pulse, cursor); a project only while its coordinator works
     /// (spinner); otherwise screens redraw on input.
     fn animating(&self) -> bool {
+        if self.deck.open {
+            return true;
+        }
         match self.screen() {
             Screen::Home | Screen::Setup => true,
             Screen::Project(_) => self.project.as_ref().is_some_and(|p| p.animating()),
@@ -890,6 +898,11 @@ impl App {
         if self.board.open {
             let area = f.area();
             self.board.draw(f.buffer_mut(), area);
+        }
+        if self.deck.open {
+            let area = f.area();
+            let (pname, cards) = self.deck_cards();
+            self.deck.draw(f.buffer_mut(), area, &pname, &cards, tick);
         }
         if self.palette.open {
             let area = f.area();

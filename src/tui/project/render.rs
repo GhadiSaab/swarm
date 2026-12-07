@@ -824,6 +824,49 @@ impl ProjectScreen {
                 y += 4;
             }
         }
+        // Live 3D Swarm Stage in the unused bottom space of the sidebar: each spawned thread
+        // renders its own animated 3D harness logo side-by-side (Ctrl+G opens the full Deck).
+        if !self.threads.is_empty() && col.bottom().saturating_sub(y) >= 8 {
+            let stage_y = col.bottom().saturating_sub(7);
+            let avail_w = iw.saturating_sub(ix);
+            buf.set_string(ix, stage_y, "─".repeat(avail_w as usize), theme::fg(theme::BORDER));
+            put(
+                buf,
+                ix,
+                stage_y + 1,
+                iw,
+                &vec![("✧ 3D SWARM", theme::fg(theme::GOLD_DIM)), (" · Ctrl+G", theme::faint())],
+            );
+            let mut order: Vec<usize> = (0..self.threads.len()).collect();
+            order.sort_by_key(|&idx| (self.threads[idx].status == ThreadStatus::Done, self.threads[idx].number));
+            let max_slots = ((avail_w / 9) as usize).clamp(1, 3);
+            let shown = &order[..order.len().min(max_slots)];
+            let slot_w = (avail_w / shown.len() as u16).max(8);
+            for (k, &ti) in shown.iter().enumerate() {
+                let t = &self.threads[ti];
+                let sx = ix + k as u16 * slot_w;
+                let em_w = 8u16.min(slot_w.saturating_sub(1));
+                let em_x = sx + slot_w.saturating_sub(em_w) / 2;
+                let em_rect = Rect::new(em_x, stage_y + 2, em_w, 4);
+                let em_color =
+                    if t.status == ThreadStatus::NeedsYou { theme::PINK } else { self.harness_color(&t.harness) };
+                super::super::emblem::render_emblem(
+                    buf,
+                    em_rect,
+                    super::super::emblem::EmblemSpec {
+                        harness_id: &t.harness,
+                        color: em_color,
+                        bg: Some(theme::SURFACE),
+                        tick,
+                        active: t.status != ThreadStatus::Done,
+                        seed: t.id,
+                    },
+                );
+                let tag = fit(&format!("#{} {}", t.number, self.harness_name(&t.harness)), slot_w.saturating_sub(1));
+                let tag_x = sx + slot_w.saturating_sub(width(&tag)) / 2;
+                put(buf, tag_x, stage_y + 6, sx + slot_w, &vec![(tag.as_str(), theme::fg(em_color))]);
+            }
+        }
     }
 
     fn draw_menu(&mut self, buf: &mut Buffer, area: Rect, px: u16) {

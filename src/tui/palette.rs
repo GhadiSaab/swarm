@@ -47,6 +47,7 @@ pub enum PaletteAction {
     /// move thread (id) to harness (id) in place
     MoveThread(i64, String),
     OpenBoard,
+    OpenDeck,
     OpenMailbox,
     HandoffLead,
     TogglePlanMode(i64),

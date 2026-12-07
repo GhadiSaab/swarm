@@ -108,3 +108,10 @@
 - **Idea:**
   - Offer clean automatic or one-click resume for threads interrupted by a daemon restart.
   - Ensure consistent paragraph spacing around tool calls across all harnesses.
+
+### 17. Deep Audit of Coordinator Token Management
+- **Problem:** While thread token budgets, handoffs, and report clipping exist, coordinator-side token consumption has not been deeply audited yet (system prompt size, batched thread report payloads, MCP tool result sizes like `diff_thread` / `read_thread`, prompt caching hit rate, and when the coordinator should auto-compact or hand off).
+- **Idea:**
+  - Measure real token breakdown per coordinator turn across Claude, Codex, and Copilot (static system prompt + MCP schema overhead vs conversation history vs thread reports vs tool outputs).
+  - Verify prompt-cache stability on the coordinator (avoid mutating early prompt prefixes between turns so cached input tokens stay high).
+  - Add clear visibility into coordinator context pressure + smart automatic/suggested handoff thresholds and budget caps for the coordinator itself.

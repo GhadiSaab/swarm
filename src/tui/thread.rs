@@ -42,6 +42,7 @@ const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "plan", arg_hint: None, desc: "Toggle plan mode (Shift+Tab)", takes_arg: false },
     SlashCommand { name: "approve", arg_hint: None, desc: "Approve this thread's proposed plan", takes_arg: false },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
+    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy 3D Mission Deck (Ctrl+G)", takes_arg: false },
     SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Esc)", takes_arg: false },
     SlashCommand { name: "archive", arg_hint: None, desc: "Archive this thread (hide from sidebar)", takes_arg: false },
     SlashCommand {
@@ -467,7 +468,7 @@ impl ThreadScreen {
             }
             prev = Some(m.role);
         }
-        if self.thread.as_ref().is_some_and(|t| t.status == ThreadStatus::Working) {
+        if let Some(t) = self.thread.as_ref().filter(|t| t.status == ThreadStatus::Working) {
             if !matches!(prev, Some(Role::Thread | Role::System)) {
                 if !out.is_empty() {
                     out.push(ChatLine::blank());
@@ -475,11 +476,30 @@ impl ThreadScreen {
                 out.push(ChatLine::new(vec![(format!("◆ {}", self.harness_name), theme::bold(harness_color))]));
             }
             let what = self.activity.as_deref().map(|a| format!(" {a}…")).unwrap_or_else(|| " Working…".into());
-            out.push(ChatLine::new(vec![
-                ("  ".into(), Style::default()),
-                (widgets::spinner(tick).into(), theme::fg(theme::GREEN)),
-                (fit(&what, w.saturating_sub(4)), theme::mute()),
-            ]));
+            let rows = super::emblem::emblem_rows(6, 3, &t.harness, harness_color, tick, true, t.id);
+            let sub_meta = match t.model.as_deref() {
+                Some(m) => format!("  {} · {m}", self.harness_name),
+                None => format!("  {}", self.harness_name),
+            };
+            let right_room = w.saturating_sub(11);
+            for (ri, mut espans) in rows.into_iter().enumerate() {
+                let mut line = vec![("  ".into(), Style::default())];
+                line.append(&mut espans);
+                match ri {
+                    0 => {
+                        line.push(("  ".into(), Style::default()));
+                        line.push((widgets::spinner(tick).into(), theme::fg(theme::GREEN)));
+                        line.push((fit(&what, right_room), theme::fg(theme::FG)));
+                    }
+                    1 => {
+                        line.push((fit(&sub_meta, right_room), theme::fg(harness_color)));
+                    }
+                    _ => {
+                        line.push((fit("  Ctrl+S send now · Esc interrupt", right_room), theme::faint()));
+                    }
+                }
+                out.push(ChatLine::new(line));
+            }
         }
         // "ask" policy: the request waiting for the user, with its two answers
         let asking = self.thread.as_ref().and_then(|thread| thread.permission.as_ref());

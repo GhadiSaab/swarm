@@ -66,6 +66,12 @@ impl App {
                         action: A::OpenBoard,
                     });
                     items.push(PaletteItem {
+                        label: "Swarmy 3D Deck".into(),
+                        detail: "Ctrl+G · animated 3D harness emblems".into(),
+                        category: "Team",
+                        action: A::OpenDeck,
+                    });
+                    items.push(PaletteItem {
                         label: "Team mailbox".into(),
                         detail: "Messages between the lead and teammates".into(),
                         category: "Team",
@@ -529,6 +535,11 @@ impl App {
             }
             A::DeleteThread(t) => self.request_delete_thread(t),
             A::OpenBoard => self.open_board(board::BoardTab::Tasks),
+            A::OpenDeck => {
+                if self.project.is_some() {
+                    self.deck.open();
+                }
+            }
             A::HandoffLead => {
                 if let Some(pid) = self.project.as_ref().map(|p| p.id) {
                     self.call_toast(Request::HandoffLead { project: pid });
@@ -606,6 +617,23 @@ impl App {
                 if self.board.open {
                     let a = self.board.on_key(k);
                     self.board_act(a);
+                    return;
+                }
+                if self.deck.open {
+                    let (_, cards) = self.deck_cards();
+                    let sel_id = cards.get(self.deck.selected).map(|c| c.id);
+                    let a = self.deck.on_key(k, cards.len(), sel_id);
+                    if let super::deck::DeckAction::OpenThread(tid) = a {
+                        self.open_thread(tid);
+                    }
+                    return;
+                }
+                // Ctrl+G: Swarmy 3D Mission Deck (from the project or any of its threads)
+                if k.code == KeyCode::Char('g')
+                    && k.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(self.screen(), Screen::Project(_) | Screen::Thread(_))
+                {
+                    self.deck.open();
                     return;
                 }
                 // Ctrl+T: the project's task board (from the project or any of its threads)
@@ -719,6 +747,12 @@ impl App {
                 if self.board.open {
                     let a = self.board.on_mouse(m);
                     self.board_act(a);
+                    return;
+                }
+                if self.deck.open {
+                    if let super::deck::DeckAction::OpenThread(tid) = self.deck.on_mouse(m) {
+                        self.open_thread(tid);
+                    }
                     return;
                 }
                 if self.accounts.open {
@@ -925,6 +959,35 @@ impl App {
         }
     }
 
+    /// Build live 3D deck cards for the active project's threads.
+    pub(super) fn deck_cards(&self) -> (String, Vec<super::deck::DeckCard>) {
+        let Some(p) = self.project.as_ref() else {
+            return ("swarmy".into(), Vec::new());
+        };
+        let mut threads: Vec<&crate::protocol::Thread> = p.threads().iter().collect();
+        threads.sort_by_key(|t| (t.status == crate::protocol::ThreadStatus::Done, t.number));
+        let cards = threads
+            .into_iter()
+            .map(|t| super::deck::DeckCard {
+                id: t.id,
+                number: t.number,
+                title: t.title.clone(),
+                role: t.role.clone(),
+                harness_id: t.harness.clone(),
+                harness_name: p.harness_name(&t.harness),
+                harness_color: p.harness_color(&t.harness),
+                model: t.model.clone(),
+                status: t.status,
+                finish: t.finish.clone(),
+                tokens_total: t.tokens_total,
+                tokens_cached: t.tokens_cached,
+                cost_usd: t.cost_usd,
+                changed_files: crate::share::changed_file_paths(t.changes.as_deref()).len(),
+            })
+            .collect();
+        (p.name().to_string(), cards)
+    }
+
     /// Open the Ctrl+T overlay for the current project and load its board and mailbox.
     pub(super) fn open_board(&mut self, tab: board::BoardTab) {
         let Some(pid) = self.project.as_ref().map(|p| p.id) else { return };
@@ -1096,6 +1159,7 @@ impl App {
             "back" => self.run_palette_action(A::BackToProject),
             "lead" => self.run_palette_action(A::ToggleLeadMode),
             "tasks" | "board" => self.run_palette_action(A::OpenBoard),
+            "deck" => self.run_palette_action(A::OpenDeck),
             "mail" | "mailbox" => self.run_palette_action(A::OpenMailbox),
             "pr" => {
                 if let Some(t) = self.thread.as_ref().map(|t| t.id) {
