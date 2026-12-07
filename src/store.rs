@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 pub use crate::protocol::{PeerThread, PeerThreadMessage, Role, Thread, ThreadStatus};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::Path;
 
@@ -154,6 +154,25 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "{} has schema v{version}, newer than this build (v{SCHEMA_VERSION}); upgrade swarmy instead of \
+                 downgrading",
+                path.display()
+            );
+        }
+        if (1..SCHEMA_VERSION).contains(&version) {
+            // snapshot before migrating so a bad upgrade can be rolled back by hand
+            let backup = path.with_file_name(format!(
+                "{}.v{version}.bak",
+                path.file_name().and_then(|f| f.to_str()).unwrap_or("swarm.db")
+            ));
+            if !backup.exists() {
+                conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])
+                    .with_context(|| format!("backing up {} before migrating", path.display()))?;
+                eprintln!("swarm: backed up schema v{version} database to {}", backup.display());
+            }
+        }
         if version == 0 {
             migrate_v0(&conn)?;
         }
@@ -871,6 +890,18 @@ mod tests {
     use super::Store;
 
     #[test]
+    fn refuses_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("swarm-store-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swarm.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 999;").unwrap();
+        let err = Store::open(&path).err().expect("must refuse").to_string();
+        assert!(err.contains("newer than this build"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migrates_v1_to_v5() {
         let dir = std::env::temp_dir().join(format!("swarm-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -888,6 +919,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&path).unwrap();
+        assert!(dir.join("swarm.db.v1.bak").exists(), "pre-migration backup missing");
         let p = s.project(1).unwrap();
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
