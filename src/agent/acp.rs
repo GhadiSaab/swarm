@@ -249,9 +249,8 @@ impl AcpDriver {
                 Kind::Copilot if !args.iter().any(|a| a == "--reasoning-effort") => {
                     args.extend(["--reasoning-effort".into(), e.to_string()]);
                 }
-                Kind::Agy if !args.iter().any(|a| a == "--effort") => {
-                    args.extend(["--effort".into(), e.to_string()]);
-                }
+                // agy: `agy acp` rejects `--effort` (interactive-only flag) and exits with usage;
+                // effort is applied after session/new via the `thought_level` config option.
                 Kind::Codex if !args.iter().any(|a| a.contains("model_reasoning_effort")) => {
                     args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
                 }
