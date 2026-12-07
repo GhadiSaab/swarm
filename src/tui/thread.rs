@@ -42,7 +42,7 @@ const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "plan", arg_hint: None, desc: "Toggle plan mode (Shift+Tab)", takes_arg: false },
     SlashCommand { name: "approve", arg_hint: None, desc: "Approve this thread's proposed plan", takes_arg: false },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
-    SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Esc)", takes_arg: false },
+    SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Ctrl+X)", takes_arg: false },
     SlashCommand { name: "archive", arg_hint: None, desc: "Archive this thread (hide from sidebar)", takes_arg: false },
     SlashCommand {
         name: "remove",
@@ -67,7 +67,7 @@ pub enum Action {
     SetModel(Option<String>),
     /// change the reasoning/thinking effort used by this thread (`None` = provider default)
     SetEffort(Option<String>),
-    /// Esc while the thread works: interrupt its turn (the thread stays)
+    /// Ctrl+X while the thread works: interrupt its turn (the thread stays)
     Interrupt,
     /// x (pressed twice): stop the thread
     Stop,
@@ -315,7 +315,7 @@ impl ThreadScreen {
                 self.slash.reset();
             }
             KeyCode::BackTab => return Action::TogglePlan,
-            KeyCode::Esc if working && !self.interrupt_sent => {
+            KeyCode::Char('x') if working && !self.interrupt_sent && k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.interrupt_sent = true;
                 return Action::Interrupt;
             }
@@ -624,7 +624,7 @@ impl ThreadScreen {
         if plan_ready {
             key_hints(buf, area, y_keys, &[("/approve", "approve plan"), ("⏎", "send feedback"), ("esc", "back")]);
         } else if working && !self.interrupt_sent {
-            key_hints(buf, area, y_keys, &[("⏎", "steer / queue"), ("Ctrl+S", "send now"), ("esc", "interrupt")]);
+            key_hints(buf, area, y_keys, &[("⏎", "steer / queue"), ("Ctrl+S", "send now"), ("Ctrl+X", "interrupt")]);
         } else {
             key_hints(buf, area, y_keys, &[("⏎", "send"), ("esc", "back to the project"), ("⇧↑↓", "lead / teammates")]);
         }
@@ -737,6 +737,30 @@ mod context_load_tests {
         assert_eq!(context_load(100_000, 0), None);
         assert_eq!(context_load(150_000, 0), Some(false));
         assert_eq!(context_load(180_000, 0), Some(true));
+    }
+
+    #[test]
+    fn esc_goes_back_and_ctrl_x_interrupts_working_thread() {
+        let mut s = ThreadScreen::new(1, None, "demo".into(), "Codex".into());
+        s.thread = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": 1,
+                "project_id": 1,
+                "number": 1,
+                "title": "demo",
+                "harness": "codex",
+                "model": null,
+                "status": "working",
+                "workdir": null,
+                "acp_session_id": null,
+                "error": null,
+                "created_at": 0,
+                "updated_at": 0
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(s.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Action::Back));
+        assert!(matches!(s.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)), Action::Interrupt));
     }
 
     #[test]

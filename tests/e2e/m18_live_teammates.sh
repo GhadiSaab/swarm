@@ -4,7 +4,7 @@
 #  2. Stall detection: a silent thread is flagged as possibly stalled (transcript, chat, inspect).
 #  3. In-place harness switch: a running thread moves to another harness keeping its #number,
 #     branch and worktree, and the new agent receives an automatic context handoff.
-#  4. Interrupt (Esc / `ctl interrupt`) stops the current turn without destroying the thread.
+#  4. Interrupt (Ctrl+X / `ctl interrupt`) stops the current turn without destroying the thread.
 #  5. Shift+Down / Shift+Up cycle between the lead and its active teammates.
 set -u
 export LC_ALL=C.UTF-8
@@ -127,15 +127,15 @@ wait_cmd 10 '[ "$(status_of 1 status)" = working ]' || fail "thread did not resu
 wait_for 'Working…' 10 || fail "project pane did not show the resumed thread"
 wait_cmd 10 'transcript 1 | grep -q "going quiet"' || fail "quiet step did not start"
 press S-Down
-wait_for 'esc interrupt' 5 || fail "Shift+Down did not open the running teammate"
+wait_for 'Ctrl\+X interrupt' 5 || fail "Shift+Down did not open the running teammate"
 assert_screen 'Slow job' || fail "Shift+Down opened the wrong teammate"
 screen | grep -q 'THREADS' && fail "still on the project screen after Shift+Down"
 press S-Down
 wait_for 'THREADS' 5 || fail "Shift+Down from the last teammate did not wrap back to the lead"
 press S-Up
-wait_for 'esc interrupt' 5 || fail "Shift+Up did not open the teammate"
-press Escape
-wait_cmd 10 '[ "$(status_of 1 status)" = needs_you ]' || fail "Esc on a working thread did not interrupt it"
+wait_for 'Ctrl\+X interrupt' 5 || fail "Shift+Up did not open the teammate"
+press C-x
+wait_cmd 10 '[ "$(status_of 1 status)" = needs_you ]' || fail "Ctrl+X on a working thread did not interrupt it"
 press Escape
 wait_for 'THREADS' 5 || fail "second Esc did not go back to the project"
 echo "PASS m18_live_teammates"

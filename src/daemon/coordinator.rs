@@ -79,7 +79,12 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
             .iter()
             .map(|t| {
                 let name = t.role.as_ref().map(|r| format!(" (@{r})")).unwrap_or_default();
-                format!("#{} \"{}\" on {}: {}{name}", t.number, t.title, t.harness, t.status.label())
+                let ctx_note = if t.context_tokens >= 60_000 {
+                    format!(", {}k ctx — heavy", t.context_tokens / 1000)
+                } else {
+                    String::new()
+                };
+                format!("#{} \"{}\" on {}: {}{name}{ctx_note}", t.number, t.title, t.harness, t.status.label())
             })
             .collect::<Vec<_>>()
             .join("; ")
@@ -127,10 +132,12 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            source material by path or issue reference and let the worker ask for context as needed. Include a \
            detailed interface contract only when splitting one coupled feature across parallel teammates. In that \
            case, agree on the shared interfaces, who owns each part, and how the parts will be verified together.\n\
-         - One thread per subject: forward related work to the thread already on that subject with `message_thread`, \
-           or call `start_thread` when the subject is new. Two independent tasks get two threads. When an existing \
-           thread is interrupted or stopped in NeedsYou (e.g. after a restart or timeout), resume it with \
-           `message_thread` instead of calling `start_thread` to redo its work from scratch.\n\
+         - Token-friendly thread reuse: only reuse an existing thread with `message_thread` when it is still \
+           working, paused/interrupted in NeedsYou (e.g. after a restart or timeout — resume it with \
+           `message_thread` instead of redoing its work), or has light context (< 60k ctx) on the exact same \
+           unapplied change. For new bug reports, bug testing/reproduction, reviews, or follow-ups after a `Done` \
+           or heavy (>= 60k ctx) thread, ALWAYS call `start_thread` for a fresh light session instead of waking \
+           an old heavy thread with stale context. Two independent tasks get two threads.\n\
          {edit_rule}\n\
          - Reply concisely when you hand something off (\"started #2 Offline mode on Codex — plan: …\", \"sent to \
            #2 Offline mode\"). Never wait for or poll a thread after starting it: its report or check-in comes back \
@@ -1715,8 +1722,8 @@ mod tests {
         assert!(s.contains("tech lead"));
         assert!(s.contains("Delegate"));
         assert!(s.contains("never change anything in it"));
-        assert!(s.contains("forward related work to the thread already on that subject"));
-        assert!(s.contains("call `start_thread` when the subject is new"));
+        assert!(s.contains("ALWAYS call `start_thread` for a fresh light session"));
+        assert!(s.contains("Two independent tasks get two threads"));
         assert!(s.contains("diff_thread(N)"));
         assert!(s.contains("ask_coordinator"));
         assert!(s.contains("this repo is a demo"));

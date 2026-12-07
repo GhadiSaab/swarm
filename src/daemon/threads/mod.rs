@@ -1031,7 +1031,7 @@ pub fn watch_stalls(st: &State) {
             t.project_id,
             id,
             Role::System,
-            &format!("⚠ No output for {span} — the agent may be stalled. Interrupt it (Esc), nudge it, or switch it to another model/harness."),
+            &format!("⚠ No output for {span} — the agent may be stalled. Interrupt it (Ctrl+X), nudge it, or switch it to another model/harness."),
         );
         coordinator::post(
             st,

@@ -101,7 +101,7 @@ wait_for 'Started thread #2' 10 || fail "project pane did not show thread #2"
 wait_for 'Working…' 10 || fail "project pane did not show thread #2 working"
 # Open thread #2 in the TUI
 press S-Down
-wait_for 'esc interrupt' 10 || fail "thread #2 screen did not open"
+wait_for 'Ctrl\+X interrupt' 10 || fail "thread #2 screen did not open"
 wait_for '◆ Urgent lane' 5 || fail "thread #2 title missing"
 wait_for 'send now' 5 || fail "send now hint missing in thread footer"
 # First queue a normal message with Enter, then send an urgent message now with Ctrl+S
