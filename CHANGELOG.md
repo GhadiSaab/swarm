@@ -19,6 +19,11 @@ The release workflow verifies, builds, attests and publishes.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
+### Fixed
+- Release builds for macOS (the retired `macos-14` runner image broke the 0.2.0 build, so 0.2.0 was never published). Includes everything listed under 0.2.0.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
