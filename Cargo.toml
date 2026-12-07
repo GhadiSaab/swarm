@@ -34,3 +34,5 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 unicode-width = "0.2"
 toml = "0.8"
+clap_complete = "4"
+clap_mangen = "0.3"

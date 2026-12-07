@@ -37,6 +37,10 @@ enum Cmd {
     Tui,
     /// Run the interactive setup wizard (pick default agent, handle, token mode, or join a shared room)
     Setup,
+    /// Print a shell completion script (e.g. `swarmy completions zsh > ~/.zfunc/_swarmy`)
+    Completions { shell: clap_complete::Shell },
+    /// Print the man page (roff) to stdout (e.g. `swarmy man > ~/.local/share/man/man1/swarmy.1`)
+    Man,
     /// Check installed agent CLIs (handshake), daemon build and environment
     Doctor {
         #[arg(long)]
@@ -567,6 +571,20 @@ fn main() {
         Cmd::Tui => tui::run(false),
         Cmd::Setup => tui::run(true),
         Cmd::Doctor { json } => doctor::run(json),
+        Cmd::Completions { shell } => {
+            use clap::CommandFactory;
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "swarmy", &mut buf);
+            write_stdout(&buf)
+        }
+        Cmd::Man => {
+            use clap::CommandFactory;
+            let mut buf = Vec::new();
+            clap_mangen::Man::new(Cli::command())
+                .render(&mut buf)
+                .map_err(anyhow::Error::from)
+                .and_then(|_| write_stdout(&buf))
+        }
         Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
@@ -598,6 +616,15 @@ fn rotate_log(log: &std::path::Path, max: u64, keep: u32) {
         let _ = std::fs::rename(numbered(n), numbered(n + 1));
     }
     let _ = std::fs::rename(log, numbered(1));
+}
+
+/// Write to stdout, treating a closed pipe (`| head`) as success.
+fn write_stdout(bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    match std::io::stdout().write_all(bytes) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => Ok(r?),
+    }
 }
 
 pub(crate) fn daemon_alive() -> bool {
