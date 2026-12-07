@@ -19,17 +19,17 @@ pub struct StartThread {
     /// optional reasoning/thinking effort (low, medium, high, xhigh, max); omit to use provider default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// true for threads that only read and report (research, questions): they work in the
-    /// project folder itself. Omit for anything that may change files: those get their own
-    /// copy, and the user applies the changes.
+    /// ONLY set true when the user explicitly asks for a read-only audit/research thread with no
+    /// edits. Otherwise omit (default false) so the thread gets its own isolated writable worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readonly: Option<bool>,
     /// short team name for it, e.g. "backend" or "researcher" (addressable as @backend); omit to
     /// derive one from the title
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// true for risky or complex changes: it researches read-only and proposes a plan first;
-    /// you (or the user) approve it with approve_plan or send feedback with reject_plan
+    /// ONLY set true when the user explicitly asks for plan mode / a plan before coding.
+    /// Otherwise omit (default false) so the thread can research and implement freely in its
+    /// isolated worktree without getting blocked in read-only mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<bool>,
     /// board task number it starts on (it claims that task)

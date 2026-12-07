@@ -157,9 +157,10 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?, branch?): new thread. title = 2-5 words naming the \
            subject; harness = one of the agent ids below; task = the delegation brief (the thread does not see \
            this conversation); model = exact model id from that agent's listed models (never invent one; \
-           omit to use its default). readonly = true for threads that only read and report (research, \
-           audits); anything that may change files gets its own worktree, and the user applies its changes with \
-           the Apply button. branch = optional existing git branch or PR/MR source branch to check out as the \
+           omit to use its default). Always omit `readonly` and `plan` by default so threads get their own \
+           isolated writable worktree (nothing touches the user's checkout until Apply) — ONLY set \
+           `readonly=true` or `plan=true` when the user explicitly asks for read-only or plan mode. \
+           branch = optional existing git branch or PR/MR source branch to check out as the \
            starting point and update later via open_pr (use this whenever fixing, reviewing, or rebasing an \
            existing branch or PR/MR).\n\
          - message_thread(thread_id, text): send follow-up work, review fixes, or an answer to an existing thread.\n\
@@ -178,9 +179,9 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          assignee?) builds the plan as tasks with brief details and dependencies; list_tasks(), update_task(task_id, …), \
          delete_task(task_id) maintain it. Teammates that finish a task automatically claim the next ready one \
          (pending, dependencies done) without double-claiming, so you don't hand-feed every step.\n\
-         Plan approval: start_thread(plan=true) for risky or complex changes — the thread researches read-only and \
-         proposes a plan; approve it with approve_plan(thread_id, note?) or send it back with \
-         reject_plan(thread_id, feedback). Escalate to the user only when it needs a human decision.\n\
+         Plan approval: ONLY pass `plan=true` when the user explicitly asks for a plan before editing (do not \
+         enable plan mode on your own — threads already work in isolated worktrees). When a thread is in plan \
+         mode, approve it with approve_plan(thread_id, note?) or send it back with reject_plan(thread_id, feedback).\n\
          - open_pr(thread_id, branch?, force?): ship a finished thread as a pull/merge request instead of Apply, \
            pushing commits to its target branch (or `branch` if given) and opening or updating the existing PR/MR \
            with `gh` or `glab`. Automatically uses `--force-with-lease` if a rebase diverged from origin (or pass \
@@ -358,10 +359,62 @@ struct Slot {
     worker: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Turn>>>,
     /// last cumulative (total_tokens, cached_tokens) reported by the current live coordinator session
     last_cum_usage: Mutex<(u64, u64)>,
+    /// latest live context size & model context window reported by the coordinator session
+    last_context_used: std::sync::atomic::AtomicU64,
+    last_context_window: std::sync::atomic::AtomicU64,
+    /// prevents queueing duplicate automatic handoffs while one is already pending
+    auto_handoff_queued: AtomicBool,
+    /// normalized fingerprints of recent thread reports since the last user message (dedups repeats)
+    recent_report_hashes: Mutex<std::collections::VecDeque<u64>>,
     /// lead mode the live agent was started in (its cwd and permissions depend on it)
     mode: Mutex<Option<LeadMode>>,
     /// the user interrupted the running lead turn (Esc)
     interrupted: AtomicBool,
+}
+
+const AUTO_HANDOFF_DEFAULT_TOKENS: u64 = 100_000;
+const AUTO_HANDOFF_MIN_TOKENS: u64 = 60_000;
+const RECENT_REPORT_HASH_CAP: usize = 8;
+
+fn report_fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for tok in text.split_whitespace() {
+        tok.hash(&mut h);
+        0xffu8.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn should_auto_handoff(used: u64, window: Option<u64>) -> bool {
+    let threshold = window
+        .filter(|&w| w > 0)
+        .map(|w| (w.saturating_mul(55) / 100).clamp(AUTO_HANDOFF_MIN_TOKENS, AUTO_HANDOFF_DEFAULT_TOKENS))
+        .unwrap_or(AUTO_HANDOFF_DEFAULT_TOKENS);
+    used >= threshold
+}
+
+impl Slot {
+    /// Record a report fingerprint; returns `false` if an identical report was already delivered
+    /// since the last user message (so we don't burn a coordinator wake-up on duplicates).
+    fn accept_report_fingerprint(&self, text: &str) -> bool {
+        let fp = report_fingerprint(text);
+        let mut recent = self.recent_report_hashes.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.contains(&fp) {
+            return false;
+        }
+        recent.push_back(fp);
+        if recent.len() > RECENT_REPORT_HASH_CAP {
+            recent.pop_front();
+        }
+        true
+    }
+
+    fn reset_context_tracking(&self) {
+        self.last_context_used.store(0, Ordering::SeqCst);
+        self.last_context_window.store(0, Ordering::SeqCst);
+        self.auto_handoff_queued.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What a coordinator turn carries.
@@ -710,8 +763,12 @@ pub fn start_turn(st: &Arc<State>, project: i64, message_id: i64, text: String) 
 
 /// A thread report (already in the chat as message `message_id`) for the coordinator.
 /// Reports arriving while a turn runs go together in one turn after it.
+/// Identical duplicate reports since the last user message are ignored so they don't burn a wake-up.
 pub fn deliver_report(st: &Arc<State>, project: i64, message_id: i64, text: String) {
     let slot = st.coordinators.slot(project);
+    if !slot.accept_report_fingerprint(&text) {
+        return;
+    }
     slot.reports.lock().unwrap_or_else(|e| e.into_inner()).push((message_id, text));
     if !slot.report_turn_queued.swap(true, Ordering::SeqCst) {
         queue_turn(st, project, Turn::Reports);
@@ -765,6 +822,7 @@ async fn run_worker(st: Arc<State>, slot: Arc<Slot>, project: i64, mut rx: tokio
             if let Some((message_id, text, reports)) = job {
                 if !reports {
                     slot.auto_hops.store(0, Ordering::SeqCst);
+                    slot.recent_report_hashes.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     super::threads::reset_project_ask_counters(&st, project);
                 }
                 slot.in_report_turn.store(reports, Ordering::SeqCst);
@@ -883,6 +941,7 @@ async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
             if let Some(a) = slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 tokio::spawn(async move { a.shutdown().await });
             }
+            slot.reset_context_tracking();
             let _ = st.db().conn.execute("UPDATE projects SET acp_session_id = NULL WHERE id = ?1", [project]);
             post(
                 st,
@@ -893,8 +952,14 @@ async fn run_handoff(st: &Arc<State>, slot: &Slot, project: i64) {
             );
             note(st, project, "↺ Lead handed off: its next message starts a fresh, light session from this summary.");
         }
-        Ok(_) => note(st, project, "Lead handoff failed: it wrote no summary."),
-        Err(e) => note(st, project, &format!("Lead handoff failed: {e:#}")),
+        Ok(_) => {
+            slot.auto_handoff_queued.store(false, Ordering::SeqCst);
+            note(st, project, "Lead handoff failed: it wrote no summary.");
+        }
+        Err(e) => {
+            slot.auto_handoff_queued.store(false, Ordering::SeqCst);
+            note(st, project, &format!("Lead handoff failed: {e:#}"));
+        }
     }
 }
 
@@ -1502,6 +1567,12 @@ async fn run_turn(
                     Ok(AgentEvent::Usage { total_tokens, cached_tokens, cost_usd, cumulative, .. }) => {
                         record_coordinator_usage(st, slot, project_id, total_tokens, cached_tokens, cost_usd, cumulative);
                     }
+                    Ok(AgentEvent::Context { used, window }) => {
+                        slot.last_context_used.store(used, Ordering::SeqCst);
+                        if let Some(w) = window {
+                            slot.last_context_window.store(w, Ordering::SeqCst);
+                        }
+                    }
                     Ok(AgentEvent::Error(e)) => problems.push(e),
                     Ok(AgentEvent::TurnEnded { stop_reason: r }) => {
                         stop_reason = Some(r);
@@ -1572,6 +1643,19 @@ async fn run_turn(
     if exited || agent.has_exited() {
         // the next message starts it again (resuming the session where possible)
         slot.agent.lock().unwrap_or_else(|e| e.into_inner()).take();
+        slot.reset_context_tracking();
+    } else if !interrupted {
+        let used = slot.last_context_used.load(Ordering::SeqCst);
+        let win = slot.last_context_window.load(Ordering::SeqCst);
+        let window = (win > 0).then_some(win);
+        if should_auto_handoff(used, window) && !slot.auto_handoff_queued.swap(true, Ordering::SeqCst) {
+            note(
+                st,
+                project_id,
+                &format!("↺ Lead context reached {}k tokens — handing off to a fresh light session…", used / 1000),
+            );
+            queue_turn(st, project_id, Turn::Handoff);
+        }
     }
     if interrupted && !exited {
         note(st, project_id, "⏸ Lead interrupted.");
@@ -1738,5 +1822,30 @@ name = "Codex · perso"
         let mut br2 = true;
         append_with_tool_break(&mut body2, "\nGot it!", &mut br2);
         assert_eq!(body2, "Checking repo.\n\nGot it!");
+    }
+
+    #[test]
+    fn duplicate_reports_are_deduped_until_reset() {
+        let slot = Slot::default();
+        assert!(slot.accept_report_fingerprint("Thread #2 finished:\nAll checks passed."));
+        assert!(!slot.accept_report_fingerprint("Thread #2   finished:\n\nAll  checks passed. "));
+        assert!(slot.accept_report_fingerprint("Thread #2 finished:\nNew findings."));
+        slot.recent_report_hashes.lock().unwrap().clear();
+        assert!(slot.accept_report_fingerprint("Thread #2 finished:\nAll checks passed."));
+    }
+
+    #[test]
+    fn auto_handoff_threshold_scales_with_window_and_caps_at_100k() {
+        assert!(!should_auto_handoff(99_999, None));
+        assert!(should_auto_handoff(100_000, None));
+        // 200k window -> 55% = 110k, capped at 100k
+        assert!(!should_auto_handoff(99_000, Some(200_000)));
+        assert!(should_auto_handoff(100_000, Some(200_000)));
+        // 128k window -> 55% = 70.4k
+        assert!(!should_auto_handoff(70_000, Some(128_000)));
+        assert!(should_auto_handoff(70_500, Some(128_000)));
+        // Small 64k window -> floored at 60k
+        assert!(!should_auto_handoff(59_000, Some(64_000)));
+        assert!(should_auto_handoff(60_000, Some(64_000)));
     }
 }
