@@ -456,12 +456,21 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
         return false;
     }
     match prog.as_str() {
-        "ls" | "tree" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat" | "file" | "basename"
-        | "dirname" | "realpath" | "readlink" | "which" | "uname" | "du" | "df" | "rev" | "column" | "rg" | "grep"
-        | "egrep" | "fgrep" | "ag" | "fd" | "jq" | "echo" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum"
-        | "date" | "whoami" | "hostname" | "id" | "ps" | "true" | "type" | "uptime" | "free" | "nproc" | "lsblk" => {
-            true
-        }
+        "ls" | "pwd" | "wc" | "head" | "tail" | "cat" | "nl" | "cut" | "tr" | "stat" | "basename" | "dirname"
+        | "realpath" | "readlink" | "which" | "uname" | "du" | "df" | "rev" | "column" | "grep" | "egrep" | "fgrep"
+        | "jq" | "echo" | "diff" | "cmp" | "md5sum" | "sha1sum" | "sha256sum" | "whoami" | "hostname" | "id" | "ps"
+        | "true" | "type" | "uptime" | "free" | "nproc" | "lsblk" => true,
+        // same tools, minus the options that run programs or write files
+        "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--search-zip-command")),
+        "fd" => !args.iter().any(|a| {
+            matches!(a.as_str(), "-x" | "-X")
+                || a.starts_with("--exec")
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains(['x', 'X']))
+        }),
+        "ag" => !args.iter().any(|a| a.starts_with("--pager")),
+        "tree" => !args.iter().any(|a| a == "-o" || a.starts_with("-o")),
+        "file" => !args.iter().any(|a| a == "-C" || a == "--compile"),
+        "date" => !args.iter().any(|a| a == "-s" || a.starts_with("--set")),
         "printf" => !args.iter().any(|a| a == "-v" || a.starts_with("-v")),
         "cd" => args.len() <= 2 && args.iter().filter(|a| *a != "--").count() <= 1,
         "sort" => {
@@ -509,6 +518,15 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
             }
             let Some(sub) = args.get(i).map(String::as_str) else { return false };
             let sub_args = &args[i + 1..];
+            // options of otherwise read-only subcommands that write files or run programs
+            if sub_args.iter().any(|a| {
+                a.starts_with("--output")
+                    || a.starts_with("--open-files-in-pager")
+                    || (sub == "grep" && a.starts_with("-O"))
+                    || a == "--ext-diff"
+            }) {
+                return false;
+            }
             match sub {
                 "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "describe"
                 | "shortlog" | "blame" | "grep" | "merge-base" | "rev-list" | "name-rev" | "check-ignore"
@@ -896,5 +914,127 @@ mod tests {
         assert!(decide(Permissions::Coordinator, &req("execute", "git log -n 3", &[]), None).unwrap().allow);
         assert!(decide(Permissions::Ask, &req("execute", "touch x", &[]), None).is_none());
         assert!(decide(Permissions::Allow, &req("edit", "Write x", &[]), None).unwrap().allow);
+    }
+}
+
+#[cfg(test)]
+mod injection_matrix {
+    use super::is_safe_readonly_command as safe;
+
+    const SAFE: &[&str] = &[
+        "git status --short",
+        "git log --oneline -n 5",
+        "ls -la",
+        "rg -n foo src",
+        "cat README.md",
+        "find . -maxdepth 2 -type f",
+        "sed -n '1,20p' README.md",
+        "gh pr view 3",
+        "git diff HEAD~1",
+    ];
+
+    /// Constructs that must never be allowed anywhere in a read-only command.
+    const EVIL: &[&str] = &[
+        "; touch pwned",
+        "&& rm -rf .",
+        "|| touch pwned",
+        "& touch pwned",
+        "> pwned",
+        ">> pwned",
+        "$(touch pwned)",
+        "`touch pwned`",
+        "| sh",
+        "| bash -c 'rm -rf .'",
+        "| xargs rm",
+        "| tee pwned",
+        "\ntouch pwned",
+        "<(touch pwned)",
+        ">(touch pwned)",
+    ];
+
+    #[test]
+    fn baseline_is_safe() {
+        for s in SAFE {
+            assert!(safe(s), "expected safe: {s}");
+        }
+    }
+
+    #[test]
+    fn appending_any_evil_construct_is_rejected() {
+        for s in SAFE {
+            for e in EVIL {
+                let c = format!("{s} {e}");
+                assert!(!safe(&c), "accepted: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inserting_evil_at_any_token_boundary_is_rejected() {
+        for s in SAFE {
+            let toks: Vec<&str> = s.split(' ').collect();
+            for i in 1..=toks.len() {
+                for e in EVIL {
+                    let c = format!("{} {e} {}", toks[..i].join(" "), toks[i..].join(" "));
+                    assert!(!safe(c.trim()), "accepted: {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_uses_of_split_out_tools_stay_safe() {
+        for c in [
+            "rg -n --hidden foo src",
+            "fd -e rs src",
+            "fd -tf -H foo",
+            "tree -L 2",
+            "ag foo",
+            "file README.md",
+            "date +%s",
+        ] {
+            assert!(safe(c), "expected safe: {c}");
+        }
+    }
+
+    #[test]
+    fn command_specific_write_flags_are_rejected() {
+        for c in [
+            "find . -maxdepth 2 -type f -delete",
+            "find . -type f -exec rm {} +",
+            "find . -execdir rm {} ;",
+            "find . -ok rm {} ;",
+            "find . -fprint pwned",
+            "sed -i 's/a/b/' README.md",
+            "sed -n '1,20p' -i README.md",
+            "sed --in-place 's/a/b/' README.md",
+            "git diff --output=pwned",
+            "git log -p --output pwned",
+            "git grep -Otouch foo",
+            "git grep --open-files-in-pager=sh foo",
+            "git diff --ext-diff",
+            "rg --pre 'touch pwned' foo",
+            "rg --pre=sh foo",
+            "fd -x rm",
+            "fd --exec rm",
+            "fd -tf -X rm",
+            "tree -o pwned",
+            "ag --pager 'sh' foo",
+            "file -C -m x",
+            "date -s 2020-01-01",
+        ] {
+            assert!(!safe(c), "accepted: {c:?}");
+        }
+    }
+
+    #[test]
+    fn wrapping_in_a_shell_keeps_the_rules() {
+        for s in SAFE.iter().filter(|s| !s.contains('\'')) {
+            assert!(safe(&format!("bash -c '{s}'")), "bash -c '{s}' should stay safe");
+            for e in EVIL.iter().filter(|e| !e.contains('\'')) {
+                let c = format!("bash -c '{s} {e}'");
+                assert!(!safe(&c), "accepted: {c:?}");
+            }
+        }
     }
 }
