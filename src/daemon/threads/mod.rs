@@ -1495,4 +1495,16 @@ mod tests {
         assert!(clipped.ends_with("TAIL-MARKER"));
         assert!(clipped.contains("call read_thread(4) for the full report"));
     }
+
+    #[test]
+    fn thread_auto_compress_threshold_scales_with_window_and_caps_at_110k() {
+        assert!(!super::runner::should_auto_compress_thread(109_999, None));
+        assert!(super::runner::should_auto_compress_thread(110_000, None));
+        assert!(!super::runner::should_auto_compress_thread(109_000, Some(200_000)));
+        assert!(super::runner::should_auto_compress_thread(110_000, Some(200_000)));
+        assert!(!super::runner::should_auto_compress_thread(70_000, Some(128_000)));
+        assert!(super::runner::should_auto_compress_thread(70_500, Some(128_000)));
+        assert!(!super::runner::should_auto_compress_thread(64_000, Some(64_000)));
+        assert!(super::runner::should_auto_compress_thread(65_000, Some(64_000)));
+    }
 }

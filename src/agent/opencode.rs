@@ -548,7 +548,7 @@ mod tests {
             id: "opencode".into(),
             name: "OpenCode".into(),
             protocol: Some(Protocol::OpenCode),
-            command: vec![bin.to_string_lossy().into_owned()],
+            command: vec!["python3".into(), bin.to_string_lossy().into_owned()],
             model: Some("github-copilot/claude-sonnet-5.5".into()),
             effort: Some("high".into()),
             models: vec![],

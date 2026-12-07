@@ -712,6 +712,40 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
         if let Some(prompt) = next_task {
             coordinator::store_thread_message(st, t.project_id, id, Role::Coordinator, &prompt);
             enqueue_item(st, id, QueuedTurn { text: prompt, from: Role::Coordinator, recorded: true, handoff: false });
+        }
+        // Aggressive between-turn auto-compression: when a follow-up turn is queued and live context
+        // grew heavy, distill it into a crisp handoff summary before running the next turn (never
+        // wasting a handoff LLM call on a thread that is Done and idle).
+        let has_more = !slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
+        if error.is_none() && !planned && has_more {
+            if let Ok(latest) = st.db().thread(id) {
+                let win = (latest.context_window > 0).then_some(latest.context_window);
+                if latest.acp_session_id.is_some() && should_auto_compress_thread(latest.context_tokens, win) {
+                    coordinator::store_thread_message(
+                        st,
+                        t.project_id,
+                        id,
+                        Role::System,
+                        &format!(
+                            "↺ Context reached {}k tokens — auto-compressing session into a fresh handoff summary…",
+                            latest.context_tokens / 1000
+                        ),
+                    );
+                    {
+                        let mut inbox = slot.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                        inbox.queue.push_front(QueuedTurn {
+                            text: super::HANDOFF_PROMPT.to_string(),
+                            from: Role::System,
+                            recorded: true,
+                            handoff: true,
+                        });
+                    }
+                    set_status(st, id, ThreadStatus::Working, None);
+                    continue;
+                }
+            }
+        }
+        if has_more {
             continue;
         }
         let empty = slot.inbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty();
@@ -732,6 +766,19 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         }
     }
+}
+
+const THREAD_AUTO_COMPRESS_DEFAULT_TOKENS: u64 = 110_000;
+const THREAD_AUTO_COMPRESS_MIN_TOKENS: u64 = 65_000;
+
+pub(super) fn should_auto_compress_thread(used: u64, window: Option<u64>) -> bool {
+    let threshold = window
+        .filter(|&w| w > 0)
+        .map(|w| {
+            (w.saturating_mul(55) / 100).clamp(THREAD_AUTO_COMPRESS_MIN_TOKENS, THREAD_AUTO_COMPRESS_DEFAULT_TOKENS)
+        })
+        .unwrap_or(THREAD_AUTO_COMPRESS_DEFAULT_TOKENS);
+    used >= threshold
 }
 
 /// local-check / merge-request: land a done thread's changes without a click, or send the
@@ -1184,7 +1231,17 @@ async fn turn(st: &State, slot: &Slot, id: i64, text: String, from: Role, record
         let mods = active_mods(st, t.project_id);
         let mut p = preamble(&t, &project_name, &mods);
         if let Some(r) = last_seed_summary(st, id) {
-            // a new session for a thread that already worked (agent restarted or handed off)
+            // a new session for a thread that already worked (agent restarted, switched, or handed off):
+            // preserve the original task brief alongside the latest handoff summary so key specs are never lost.
+            // Skip for plan-mode threads so planning-phase instructions aren't re-run after approval.
+            if !t.plan_mode {
+                if let Some(orig) = super::first_task(st, id) {
+                    if !text.contains(orig.as_str()) {
+                        p.push_str("\n\nOriginal task brief:\n");
+                        p.push_str(&clip_report_for_coordinator(&orig, t.number, 6000));
+                    }
+                }
+            }
             p.push_str("\n\nYour previous report / handoff summary:\n");
             p.push_str(&r);
         }

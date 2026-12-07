@@ -195,9 +195,14 @@ impl ClaudeDriver {
             args.extend(["--permission-mode".into(), "default".into(), "--disallowedTools".into(), "Agent".into()]);
         }
 
-        let empty_env = std::collections::BTreeMap::new();
+        let mut extra_env = std::collections::BTreeMap::new();
+        if !def.env.contains_key("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+            && std::env::var_os("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").is_none()
+        {
+            extra_env.insert("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "65".into());
+        }
         let mut cmd =
-            build_spawn_command(def, cwd, prog, &args, &empty_env, &["ANTHROPIC_API_KEY"], remote_mcp_sock.as_deref());
+            build_spawn_command(def, cwd, prog, &args, &extra_env, &["ANTHROPIC_API_KEY"], remote_mcp_sock.as_deref());
         let mut child = cmd.spawn().with_context(|| format!("spawning {} ({})", def.id, def.command.join(" ")))?;
         let pid = child.id().ok_or_else(|| anyhow!("claude exited immediately"))? as i32;
         let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().unwrap()));
