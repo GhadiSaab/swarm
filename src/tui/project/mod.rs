@@ -57,7 +57,8 @@ pub(super) const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
         takes_arg: false,
     },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
-    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy 3D Mission Deck (Ctrl+G)", takes_arg: false },
+    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
+    SlashCommand { name: "habitat", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
     SlashCommand {
         name: "handoff",
         arg_hint: None,

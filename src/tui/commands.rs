@@ -66,8 +66,8 @@ impl App {
                         action: A::OpenBoard,
                     });
                     items.push(PaletteItem {
-                        label: "Swarmy 3D Deck".into(),
-                        detail: "Ctrl+G · animated 3D harness emblems".into(),
+                        label: "Swarmy Live Habitat".into(),
+                        detail: "Ctrl+G · watch your bots roam & work live".into(),
                         category: "Team",
                         action: A::OpenDeck,
                     });
@@ -537,7 +537,7 @@ impl App {
             A::OpenBoard => self.open_board(board::BoardTab::Tasks),
             A::OpenDeck => {
                 if self.project.is_some() {
-                    self.deck.open();
+                    self.habitat.open();
                 }
             }
             A::HandoffLead => {
@@ -619,21 +619,21 @@ impl App {
                     self.board_act(a);
                     return;
                 }
-                if self.deck.open {
-                    let (_, cards) = self.deck_cards();
-                    let sel_id = cards.get(self.deck.selected).map(|c| c.id);
-                    let a = self.deck.on_key(k, cards.len(), sel_id);
-                    if let super::deck::DeckAction::OpenThread(tid) = a {
+                if self.habitat.open {
+                    let (_, bots) = self.habitat_bots();
+                    let sel_id = bots.get(self.habitat.selected).map(|b| b.id);
+                    let a = self.habitat.on_key(k, bots.len(), sel_id);
+                    if let super::habitat::HabitatAction::OpenThread(tid) = a {
                         self.open_thread(tid);
                     }
                     return;
                 }
-                // Ctrl+G: Swarmy 3D Mission Deck (from the project or any of its threads)
+                // Ctrl+G: Swarmy Live Habitat (from the project or any of its threads)
                 if k.code == KeyCode::Char('g')
                     && k.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(self.screen(), Screen::Project(_) | Screen::Thread(_))
                 {
-                    self.deck.open();
+                    self.habitat.open();
                     return;
                 }
                 // Ctrl+T: the project's task board (from the project or any of its threads)
@@ -749,8 +749,8 @@ impl App {
                     self.board_act(a);
                     return;
                 }
-                if self.deck.open {
-                    if let super::deck::DeckAction::OpenThread(tid) = self.deck.on_mouse(m) {
+                if self.habitat.open {
+                    if let super::habitat::HabitatAction::OpenThread(tid) = self.habitat.on_mouse(m) {
                         self.open_thread(tid);
                     }
                     return;
@@ -959,16 +959,16 @@ impl App {
         }
     }
 
-    /// Build live 3D deck cards for the active project's threads.
-    pub(super) fn deck_cards(&self) -> (String, Vec<super::deck::DeckCard>) {
+    /// Build live habitat bots for the active project's threads.
+    pub(super) fn habitat_bots(&self) -> (String, Vec<super::habitat::HabitatBot>) {
         let Some(p) = self.project.as_ref() else {
             return ("swarmy".into(), Vec::new());
         };
         let mut threads: Vec<&crate::protocol::Thread> = p.threads().iter().collect();
         threads.sort_by_key(|t| (t.status == crate::protocol::ThreadStatus::Done, t.number));
-        let cards = threads
+        let bots = threads
             .into_iter()
-            .map(|t| super::deck::DeckCard {
+            .map(|t| super::habitat::HabitatBot {
                 id: t.id,
                 number: t.number,
                 title: t.title.clone(),
@@ -985,7 +985,7 @@ impl App {
                 changed_files: crate::share::changed_file_paths(t.changes.as_deref()).len(),
             })
             .collect();
-        (p.name().to_string(), cards)
+        (p.name().to_string(), bots)
     }
 
     /// Open the Ctrl+T overlay for the current project and load its board and mailbox.
@@ -1159,7 +1159,7 @@ impl App {
             "back" => self.run_palette_action(A::BackToProject),
             "lead" => self.run_palette_action(A::ToggleLeadMode),
             "tasks" | "board" => self.run_palette_action(A::OpenBoard),
-            "deck" => self.run_palette_action(A::OpenDeck),
+            "deck" | "habitat" => self.run_palette_action(A::OpenDeck),
             "mail" | "mailbox" => self.run_palette_action(A::OpenMailbox),
             "pr" => {
                 if let Some(t) = self.thread.as_ref().map(|t| t.id) {

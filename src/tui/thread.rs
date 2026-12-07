@@ -42,7 +42,8 @@ const THREAD_SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "plan", arg_hint: None, desc: "Toggle plan mode (Shift+Tab)", takes_arg: false },
     SlashCommand { name: "approve", arg_hint: None, desc: "Approve this thread's proposed plan", takes_arg: false },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
-    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy 3D Mission Deck (Ctrl+G)", takes_arg: false },
+    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
+    SlashCommand { name: "habitat", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
     SlashCommand { name: "interrupt", arg_hint: None, desc: "Interrupt the current turn (Esc)", takes_arg: false },
     SlashCommand { name: "archive", arg_hint: None, desc: "Archive this thread (hide from sidebar)", takes_arg: false },
     SlashCommand {
@@ -476,27 +477,34 @@ impl ThreadScreen {
                 out.push(ChatLine::new(vec![(format!("◆ {}", self.harness_name), theme::bold(harness_color))]));
             }
             let what = self.activity.as_deref().map(|a| format!(" {a}…")).unwrap_or_else(|| " Working…".into());
-            let rows = super::emblem::emblem_rows(6, 3, &t.harness, harness_color, tick, true, t.id);
+            let rows = super::habitat::thread_mascot_rows(
+                &t.harness,
+                harness_color,
+                super::sprites::BotPose::Work,
+                tick,
+                t.id,
+            );
             let sub_meta = match t.model.as_deref() {
                 Some(m) => format!("  {} · {m}", self.harness_name),
                 None => format!("  {}", self.harness_name),
             };
-            let right_room = w.saturating_sub(11);
-            for (ri, mut espans) in rows.into_iter().enumerate() {
+            let right_room = w.saturating_sub(17);
+            for (ri, mut mspans) in rows.into_iter().enumerate() {
                 let mut line = vec![("  ".into(), Style::default())];
-                line.append(&mut espans);
+                line.append(&mut mspans);
                 match ri {
-                    0 => {
+                    1 => {
                         line.push(("  ".into(), Style::default()));
                         line.push((widgets::spinner(tick).into(), theme::fg(theme::GREEN)));
                         line.push((fit(&what, right_room), theme::fg(theme::FG)));
                     }
-                    1 => {
+                    2 => {
                         line.push((fit(&sub_meta, right_room), theme::fg(harness_color)));
                     }
-                    _ => {
+                    3 => {
                         line.push((fit("  Ctrl+S send now · Esc interrupt", right_room), theme::faint()));
                     }
+                    _ => {}
                 }
                 out.push(ChatLine::new(line));
             }

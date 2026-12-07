@@ -4,8 +4,7 @@ mod accounts_modal;
 mod board;
 mod clipboard;
 mod commands;
-mod deck;
-mod emblem;
+mod habitat;
 mod home;
 mod modals;
 mod mods_modal;
@@ -15,6 +14,7 @@ mod project;
 mod remotes_modal;
 mod setup;
 mod share_modal;
+mod sprites;
 pub mod theme;
 mod thread;
 mod widgets;
@@ -136,8 +136,8 @@ struct App {
     mods: mods_modal::ModsModal,
     /// Ctrl+T: the project's task board and team mailbox
     board: board::BoardModal,
-    /// Ctrl+G: the project's Swarmy 3D Mission Deck
-    deck: deck::DeckModal,
+    /// Ctrl+G: the project's Swarmy Live Habitat
+    habitat: habitat::HabitatModal,
     /// when the open project's disk usage was last measured
     usage_at: Option<Instant>,
     /// E2EE project sharing & join modal (`Ctrl+K` → Share project / Join shared project)
@@ -237,7 +237,7 @@ impl App {
             remotes: remotes_modal::RemotesModal::default(),
             mods: mods_modal::ModsModal::default(),
             board: board::BoardModal::default(),
-            deck: deck::DeckModal::default(),
+            habitat: habitat::HabitatModal::default(),
             usage_at: None,
             share_modal: share_modal::ShareModal::default(),
             base_harnesses: Vec::new(),
@@ -305,7 +305,7 @@ impl App {
     /// Home animates (twinkle, pulse, cursor); a project only while its coordinator works
     /// (spinner); otherwise screens redraw on input.
     fn animating(&self) -> bool {
-        if self.deck.open {
+        if self.habitat.open {
             return true;
         }
         match self.screen() {
@@ -899,10 +899,10 @@ impl App {
             let area = f.area();
             self.board.draw(f.buffer_mut(), area);
         }
-        if self.deck.open {
+        if self.habitat.open {
             let area = f.area();
-            let (pname, cards) = self.deck_cards();
-            self.deck.draw(f.buffer_mut(), area, &pname, &cards, tick);
+            let (pname, bots) = self.habitat_bots();
+            self.habitat.draw(f.buffer_mut(), area, &pname, &bots, tick);
         }
         if self.palette.open {
             let area = f.area();
