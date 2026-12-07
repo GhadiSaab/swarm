@@ -11,7 +11,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 flog="$E2E_TMP/fake.log"
 wait_cmd() { # <timeout_s> <shell condition>
   local t="$1" i=0; shift
@@ -59,7 +59,7 @@ printf '# demo\n' > "$work/README.md"; printf 'a\n' > "$work/other.txt"; git -C 
 newproj "$work" 'APPEND x.txt hi ;; SAY ok'
 wait_for 'fake-cx done' 15 || fail "C2: no reply"
 [ -e "$work/x.txt" ] && fail "C2: the coordinator wrote into the project folder"
-grep -q "cwd=$XDG_DATA_HOME/swarm/projects/" "$flog" || fail "C2: coordinator not in its own folder: $(grep cwd= "$flog")"
+grep -q "cwd=$XDG_DATA_HOME/swarmy/projects/" "$flog" || fail "C2: coordinator not in its own folder: $(grep cwd= "$flog")"
 grep -q "never change anything in it" "$flog" || fail "C2: prompt lacks the project-folder rule"
 
 # ---- I1: a read-only thread can't change the folder either
@@ -90,7 +90,7 @@ home="$E2E_TMP"   # XDG_DATA_HOME lives inside it
 newproj "$home" 'CALL start_thread {"title":"Tidy","harness":"fake-dev","task":"APPEND notes.txt hi"}'
 wait_cmd 15 '[ "$(status_of 1 status)" = needs_you ]' || fail "C3: thread not stopped: $(ctl threads $pid)"
 status_of 1 error | grep -q "contains swarm's own data" || fail "C3: reason: $(status_of 1 error)"
-[ -z "$(ls -A "$XDG_DATA_HOME/swarm/worktrees/$pid" 2>/dev/null)" ] || fail "C3: something was copied: $(ls "$XDG_DATA_HOME/swarm/worktrees/$pid")"
+[ -z "$(ls -A "$XDG_DATA_HOME/swarmy/worktrees/$pid" 2>/dev/null)" ] || fail "C3: something was copied: $(ls "$XDG_DATA_HOME/swarmy/worktrees/$pid")"
 press Escape; wait_for 'your projects' 10; press C-c; sleep 0.5
 
 # ---- I3: a fresh git repo without commits

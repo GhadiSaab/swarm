@@ -8,7 +8,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 wait_cmd() { # <timeout_s> <shell condition>
   local t="$1" i=0; shift
   while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done
@@ -60,7 +60,7 @@ wait_for 'on Fake Dev' 10 || fail "thread card missing"
 pid="$(ctl projects | jq -r '.projects[0].id')"
 wt="$(ctl threads "$pid" | jq -r '.threads[0].workdir')"
 [ "$wt" != "$work" ] || fail "editing thread runs in the project folder"
-case "$wt" in "$XDG_DATA_HOME"/swarm/worktrees/*) ;; *) fail "worktree not under the data dir: $wt" ;; esac
+case "$wt" in "$XDG_DATA_HOME"/swarmy/worktrees/*) ;; *) fail "worktree not under the data dir: $wt" ;; esac
 git -C "$work" branch --list 'swarm/apply-demo/add-hello' | grep -q . \
   || git -C "$work" branch --list 'swarm/*/add-hello' | grep -q . || fail "no swarm/<project>/add-hello branch: $(git -C "$work" branch)"
 wait_cmd 5 'tail -1 "$wt/README.md" | grep -qx hello' || fail "thread did not edit its worktree"

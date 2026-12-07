@@ -13,7 +13,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 clog="$E2E_TMP/lead.log"
 script_file="$E2E_TMP/lead_script.json"
 
@@ -123,7 +123,7 @@ echo "$note" | grep -q 'Delegate' || fail "lead-mode did not report Delegate: $n
 wait_for 'Delegate' 5 || fail "mode chip did not switch to Delegate"
 ctl send "$pid" "PING_DELEGATE" >/dev/null
 wait_cmd 15 'ctl messages "$pid" | grep -q "delegate pong"' || fail "delegate lead did not answer"
-grep -q "^cwd=$XDG_DATA_HOME/swarm/projects/$pid/coordinator\$" "$clog" || fail "Delegate lead did not move to its scratch folder: $(grep cwd= "$clog")"
+grep -q "^cwd=$XDG_DATA_HOME/swarmy/projects/$pid/coordinator\$" "$clog" || fail "Delegate lead did not move to its scratch folder: $(grep cwd= "$clog")"
 assert_delegation_brief "Delegate"
 press BTab
 wait_for 'Active Lead' 5 || fail "Shift+Tab did not toggle back to Active Lead"

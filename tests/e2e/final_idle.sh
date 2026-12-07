@@ -6,7 +6,7 @@ export LC_ALL=C.UTF-8
 . "$(dirname "$0")/lib.sh"
 e2e_setup
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 cat >> "$cfg" <<CFG
 
 [acp]

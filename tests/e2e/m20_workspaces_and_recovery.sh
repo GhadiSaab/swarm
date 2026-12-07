@@ -14,7 +14,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 llog="$E2E_TMP/lead.log"
 
 wait_cmd() { # <timeout_s> <shell condition>
@@ -105,7 +105,7 @@ echo "$note" | grep -q 'was merged' || fail "unexpected cleanup note: $note"
 # ---- 4. lead handoff
 swarm ctl handoff-lead "$pid" >/dev/null || fail "handoff-lead failed"
 wait_cmd 15 'ctl messages "$pid" | grep -q "Lead handed off"' || fail "lead did not hand off: $(swarm ctl messages "$pid")"
-[ -s "$XDG_DATA_HOME/swarm/projects/$pid/lead-handoff.md" ] || fail "no handoff summary saved"
+[ -s "$XDG_DATA_HOME/swarmy/projects/$pid/lead-handoff.md" ] || fail "no handoff summary saved"
 ctl send "$pid" "SAY after handoff" >/dev/null
 wait_cmd 15 'ctl messages "$pid" | jq -e ".messages | any(.role == \"coordinator\" and (.body | startswith(\"after handoff\")))"' \
   || fail "lead did not answer after handoff"
