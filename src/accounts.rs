@@ -163,7 +163,7 @@ pub fn login_command(base: &HarnessDef) -> Option<Vec<String>> {
         Some(vec![bin, "auth".into(), "login".into()])
     } else if base.id == "copilot" {
         Some(vec![bin, "login".into()])
-    } else if base.id == "opencode" {
+    } else if base.id == "opencode" || proto == Protocol::OpenCode {
         Some(vec![bin, "auth".into(), "login".into()])
     } else if base.id == "agy" {
         Some(vec![bin])
@@ -280,7 +280,7 @@ pub fn check_auth(base: &HarnessDef, account: &AccountDef) -> (AccountStatus, Op
             (AccountStatus::NeedsLogin, Some("not signed in".into()))
         };
     }
-    if base.id == "opencode" {
+    if base.id == "opencode" || proto == Protocol::OpenCode {
         let mut c = Command::new(bin);
         c.args(["auth", "list"]);
         for (k, v) in &env {

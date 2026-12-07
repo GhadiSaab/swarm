@@ -90,9 +90,10 @@ coordinator = true
 [[harnesses]]
 id = "opencode"
 name = "OpenCode"
-command = ["opencode", "acp"]
+protocol = "opencode"
+command = ["opencode"]
 color = "#e5c07b"
-coordinator = false  # reaches MCP tools only through its execute tool, which coordinators may not use
+coordinator = true
 
 [budget]
 warn_tokens = 2000000           # warn when one thread has processed this many tokens (0 = off)

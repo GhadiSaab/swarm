@@ -99,8 +99,7 @@ screen | grep -q 'coordinator is working' && fail "busy indicator stuck after th
 # 4. the dropdown lists only coordinator-capable harnesses; picking one takes effect next message
 c="$(col_of '▾')"; r="$(row_of '▾')"; click "$c" "$r"
 wait_for 'Fake B' 5 || fail "dropdown did not open"
-for n in Claude Codex Copilot Antigravity 'Fake A'; do assert_screen "$n" || fail "dropdown lacks $n"; done
-screen | grep -q 'OpenCode' && fail "dropdown lists OpenCode (not coordinator-capable)"
+for n in Claude Codex Copilot Antigravity OpenCode 'Fake A'; do assert_screen "$n" || fail "dropdown lacks $n"; done
 screen | grep -q 'Fake Worker' && fail "dropdown lists a harness that is not coordinator-capable"
 click_on 'Fake B' || fail "Fake B not clickable"
 wait_for 'coordinator: fake-b ▾' 5 || fail "header did not switch to fake-b"

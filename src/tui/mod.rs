@@ -4,7 +4,6 @@ mod accounts_modal;
 mod board;
 mod clipboard;
 mod commands;
-mod habitat;
 mod home;
 mod modals;
 mod mods_modal;
@@ -14,7 +13,6 @@ mod project;
 mod remotes_modal;
 mod setup;
 mod share_modal;
-mod sprites;
 pub mod theme;
 mod thread;
 mod widgets;
@@ -136,8 +134,6 @@ struct App {
     mods: mods_modal::ModsModal,
     /// Ctrl+T: the project's task board and team mailbox
     board: board::BoardModal,
-    /// Ctrl+G: the project's Swarmy Live Habitat
-    habitat: habitat::HabitatModal,
     /// when the open project's disk usage was last measured
     usage_at: Option<Instant>,
     /// E2EE project sharing & join modal (`Ctrl+K` → Share project / Join shared project)
@@ -237,7 +233,6 @@ impl App {
             remotes: remotes_modal::RemotesModal::default(),
             mods: mods_modal::ModsModal::default(),
             board: board::BoardModal::default(),
-            habitat: habitat::HabitatModal::default(),
             usage_at: None,
             share_modal: share_modal::ShareModal::default(),
             base_harnesses: Vec::new(),
@@ -305,9 +300,6 @@ impl App {
     /// Home animates (twinkle, pulse, cursor); a project only while its coordinator works
     /// (spinner); otherwise screens redraw on input.
     fn animating(&self) -> bool {
-        if self.habitat.open {
-            return true;
-        }
         match self.screen() {
             Screen::Home | Screen::Setup => true,
             Screen::Project(_) => self.project.as_ref().is_some_and(|p| p.animating()),
@@ -898,11 +890,6 @@ impl App {
         if self.board.open {
             let area = f.area();
             self.board.draw(f.buffer_mut(), area);
-        }
-        if self.habitat.open {
-            let area = f.area();
-            let (pname, bots) = self.habitat_bots();
-            self.habitat.draw(f.buffer_mut(), area, &pname, &bots, tick);
         }
         if self.palette.open {
             let area = f.area();

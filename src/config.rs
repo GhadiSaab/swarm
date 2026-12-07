@@ -14,13 +14,16 @@ pub enum Protocol {
     Codex,
     /// Native `claude --input-format stream-json --output-format stream-json` NDJSON control protocol.
     Claude,
+    /// Native `opencode run --standalone --format json` NDJSON stdio protocol (Paperclip-style).
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessDef {
     pub id: String,
     pub name: String,
-    /// Transport protocol (`acp`, `codex`, `claude`). Defaults to `acp`.
+    /// Transport protocol (`acp`, `codex`, `claude`, `opencode`). Defaults to `acp`.
     #[serde(default)]
     pub protocol: Option<Protocol>,
     pub command: Vec<String>,
@@ -125,7 +128,10 @@ impl HarnessDef {
             &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         } else if fam.contains("codex") || bin.contains("codex") {
             &["low", "medium", "high", "xhigh"]
-        } else if fam.contains("claude") || bin.contains("claude") || fam.contains("agy") || bin.contains("agy") {
+        } else if fam.contains("agy") || bin.contains("agy") {
+            // `agy acp` thought_level config option: low|medium|high|xhigh (no max)
+            &["low", "medium", "high", "xhigh"]
+        } else if fam.contains("claude") || bin.contains("claude") {
             &["low", "medium", "high", "xhigh", "max"]
         } else {
             &["low", "medium", "high", "max"]
@@ -144,6 +150,7 @@ impl HarnessDef {
         }
         match self.effective_protocol() {
             Protocol::Claude | Protocol::Codex => true,
+            Protocol::OpenCode => false,
             Protocol::Acp => {
                 let bin = self
                     .command
@@ -769,7 +776,7 @@ mod tests {
             mk("copilot", "copilot").supported_efforts(),
             vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         );
-        assert_eq!(mk("agy", "agy").supported_efforts(), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(mk("agy", "agy").supported_efforts(), vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(mk("opencode", "opencode").supported_efforts(), vec!["low", "medium", "high", "max"]);
     }
 }

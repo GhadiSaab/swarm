@@ -66,12 +66,6 @@ impl App {
                         action: A::OpenBoard,
                     });
                     items.push(PaletteItem {
-                        label: "Swarmy Live Habitat".into(),
-                        detail: "Ctrl+G · watch your bots roam & work live".into(),
-                        category: "Team",
-                        action: A::OpenDeck,
-                    });
-                    items.push(PaletteItem {
                         label: "Team mailbox".into(),
                         detail: "Messages between the lead and teammates".into(),
                         category: "Team",
@@ -535,11 +529,6 @@ impl App {
             }
             A::DeleteThread(t) => self.request_delete_thread(t),
             A::OpenBoard => self.open_board(board::BoardTab::Tasks),
-            A::OpenDeck => {
-                if self.project.is_some() {
-                    self.habitat.open();
-                }
-            }
             A::HandoffLead => {
                 if let Some(pid) = self.project.as_ref().map(|p| p.id) {
                     self.call_toast(Request::HandoffLead { project: pid });
@@ -617,20 +606,6 @@ impl App {
                 if self.board.open {
                     let a = self.board.on_key(k);
                     self.board_act(a);
-                    return;
-                }
-                if self.habitat.open {
-                    let (_, bots) = self.habitat_bots();
-                    let a = self.habitat.on_key(k, &bots);
-                    self.habitat_act(a);
-                    return;
-                }
-                // Ctrl+G: Swarmy Live Habitat (from the project or any of its threads)
-                if k.code == KeyCode::Char('g')
-                    && k.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(self.screen(), Screen::Project(_) | Screen::Thread(_))
-                {
-                    self.habitat.open();
                     return;
                 }
                 // Ctrl+T: the project's task board (from the project or any of its threads)
@@ -746,12 +721,6 @@ impl App {
                     self.board_act(a);
                     return;
                 }
-                if self.habitat.open {
-                    let (_, bots) = self.habitat_bots();
-                    let a = self.habitat.on_mouse(m, &bots);
-                    self.habitat_act(a);
-                    return;
-                }
                 if self.accounts.open {
                     let act = self.accounts.on_mouse(m);
                     self.accounts_act(act);
@@ -808,10 +777,6 @@ impl App {
                 }
                 if self.board.open {
                     self.board.on_paste(&s);
-                    return;
-                }
-                if self.habitat.open {
-                    self.habitat.on_paste(&s);
                     return;
                 }
                 if self.accounts.open {
@@ -873,7 +838,6 @@ impl App {
             project::Action::OpenThread(t) => self.open_thread(t),
             project::Action::OpenPeerThread(pt) => self.open_peer_thread(pt),
             project::Action::OpenShare => self.open_share_modal(),
-            project::Action::OpenHabitat => self.habitat.open(),
             project::Action::Apply(t) => self.project_call(id, Request::ApplyThread { id: t }, ProjectUpdate::None),
             project::Action::NewThread { harness, task, model, effort } => self.project_call(
                 id,
@@ -959,63 +923,6 @@ impl App {
         if let Some(id) = target {
             self.open_thread(id);
         }
-    }
-
-    pub(super) fn habitat_act(&mut self, a: super::habitat::HabitatAction) {
-        use super::habitat::HabitatAction as A;
-        match a {
-            A::None | A::Close => {}
-            A::OpenThread(tid) => self.open_thread(tid),
-            A::Apply(tid) => {
-                if let Some(pid) = self.project.as_ref().map(|p| p.id) {
-                    self.show_toast("Applying thread changes…".into());
-                    self.project_call(pid, Request::ApplyThread { id: tid }, ProjectUpdate::None);
-                }
-            }
-            A::OpenPr(tid) => {
-                self.show_toast("Pushing and opening the pull request…".into());
-                self.call_toast(Request::OpenPr { id: tid });
-            }
-            A::Interrupt(tid) => {
-                self.show_toast("Interrupting bot…".into());
-                self.call_toast_err(Request::InterruptThread { id: tid });
-            }
-            A::SendNow { thread, text } => {
-                self.show_toast("⚡ Sent now to bot!".into());
-                self.call_toast_err(Request::SendToThread { thread, text, now: true });
-            }
-        }
-    }
-
-    /// Build live habitat bots for the active project's threads.
-    pub(super) fn habitat_bots(&self) -> (String, Vec<super::habitat::HabitatBot>) {
-        let Some(p) = self.project.as_ref() else {
-            return ("swarmy".into(), Vec::new());
-        };
-        let mut threads: Vec<&crate::protocol::Thread> = p.threads().iter().collect();
-        threads.sort_by_key(|t| (t.status == crate::protocol::ThreadStatus::Done, t.number));
-        let bots = threads
-            .into_iter()
-            .map(|t| super::habitat::HabitatBot {
-                id: t.id,
-                number: t.number,
-                title: t.title.clone(),
-                role: t.role.clone(),
-                harness_id: t.harness.clone(),
-                harness_name: p.harness_name(&t.harness),
-                harness_color: p.harness_color(&t.harness),
-                model: t.model.clone(),
-                status: t.status,
-                finish: t.finish.clone(),
-                has_unapplied: t.has_unapplied_changes(),
-                can_pr: t.kind.as_deref() == Some("git") && t.branch.is_some(),
-                tokens_total: t.tokens_total,
-                tokens_cached: t.tokens_cached,
-                cost_usd: t.cost_usd,
-                changed_paths: crate::share::changed_file_paths(t.changes.as_deref()),
-            })
-            .collect();
-        (p.name().to_string(), bots)
     }
 
     /// Open the Ctrl+T overlay for the current project and load its board and mailbox.
@@ -1189,7 +1096,6 @@ impl App {
             "back" => self.run_palette_action(A::BackToProject),
             "lead" => self.run_palette_action(A::ToggleLeadMode),
             "tasks" | "board" => self.run_palette_action(A::OpenBoard),
-            "deck" | "habitat" => self.run_palette_action(A::OpenDeck),
             "mail" | "mailbox" => self.run_palette_action(A::OpenMailbox),
             "pr" => {
                 if let Some(t) = self.thread.as_ref().map(|t| t.id) {

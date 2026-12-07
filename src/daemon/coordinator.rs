@@ -1641,7 +1641,7 @@ mod tests {
         assert!(s.contains("default: gemini-4-neon"));
         assert!(s.contains("default: gpt-6.2-sol"));
         assert!(s.contains("resume it with `message_thread`"));
-        assert_eq!(choices(&cfg).len(), 4); // opencode is not coordinator-capable
+        assert_eq!(choices(&cfg).len(), 5);
         let ctx = PromptContext {
             threads: &[],
             peer_threads: &[],

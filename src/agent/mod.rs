@@ -7,6 +7,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod common;
+pub mod opencode;
 pub mod permissions;
 
 pub use common::resolve_model;
@@ -165,6 +166,7 @@ enum Driver {
     Acp(acp::AcpDriver),
     Codex(codex::CodexDriver),
     Claude(claude::ClaudeDriver),
+    OpenCode(opencode::OpenCodeDriver),
 }
 
 macro_rules! dispatch {
@@ -173,6 +175,7 @@ macro_rules! dispatch {
             Driver::Acp(d) => d.$method($($arg),*),
             Driver::Codex(d) => d.$method($($arg),*),
             Driver::Claude(d) => d.$method($($arg),*),
+            Driver::OpenCode(d) => d.$method($($arg),*),
         }
     };
 }
@@ -183,6 +186,7 @@ macro_rules! dispatch_async {
             Driver::Acp(d) => d.$method($($arg),*).await,
             Driver::Codex(d) => d.$method($($arg),*).await,
             Driver::Claude(d) => d.$method($($arg),*).await,
+            Driver::OpenCode(d) => d.$method($($arg),*).await,
         }
     };
 }
@@ -203,6 +207,9 @@ impl AgentHandle {
             Protocol::Acp => Driver::Acp(acp::AcpDriver::spawn_with(def, cwd, mcp, opts).await?),
             Protocol::Codex => Driver::Codex(codex::CodexDriver::spawn_with(def, cwd, mcp, opts).await?),
             Protocol::Claude => Driver::Claude(claude::ClaudeDriver::spawn_with(def, cwd, mcp, opts, None).await?),
+            Protocol::OpenCode => {
+                Driver::OpenCode(opencode::OpenCodeDriver::spawn_with(def, cwd, mcp, opts, None).await?)
+            }
         };
         Ok(AgentHandle { driver })
     }
@@ -227,6 +234,15 @@ impl AgentHandle {
                 }
                 let d = claude::ClaudeDriver::spawn_with(def, cwd, mcp, opts, None).await?;
                 Ok((AgentHandle { driver: Driver::Claude(d) }, true))
+            }
+            Protocol::OpenCode => {
+                if let Some(sid) = resume {
+                    let d = opencode::OpenCodeDriver::spawn_with(def, cwd, mcp, opts, Some(sid)).await?;
+                    return Ok((AgentHandle { driver: Driver::OpenCode(d) }, false));
+                }
+                let d = opencode::OpenCodeDriver::spawn_with(def, cwd, mcp, opts, None).await?;
+                d.new_session().await?;
+                Ok((AgentHandle { driver: Driver::OpenCode(d) }, true))
             }
             Protocol::Acp | Protocol::Codex => {
                 let agent = Self::spawn_with(def, cwd, mcp, opts).await?;

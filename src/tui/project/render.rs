@@ -672,6 +672,13 @@ impl ProjectScreen {
             }
             let mut status = if t.plan_mode && t.plan_state.as_deref() == Some("awaiting_approval") {
                 vec![("📝 Plan ready — approve?".to_string(), theme::fg(theme::PINK))]
+            } else if t.status == ThreadStatus::Working {
+                if let Some(act) = self.thread_activity(t.id) {
+                    let room = iw.saturating_sub(ix + 10);
+                    vec![(format!("{} {}", widgets::spinner(tick), fit(act, room)), theme::fg(theme::GREEN))]
+                } else {
+                    widgets::status_spans(t.status, tick)
+                }
             } else if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("applied") {
                 vec![("✔ Applied".to_string(), theme::fg(theme::GREEN))]
             } else if t.status == ThreadStatus::Done && t.finish.as_deref() == Some("merged") {
@@ -822,53 +829,6 @@ impl ProjectScreen {
                 put(buf, ix, y + 2, iw, &vec![(sub.as_str(), theme::faint())]);
                 self.hits.push((block, Hit::PeerThread(pt.id)));
                 y += 4;
-            }
-        }
-        // Live Roaming Habitat in the unused bottom space of the sidebar: each spawned thread
-        // appears as its own animated truecolor pixel-art mascot roaming/working live (Ctrl+G expands).
-        if !self.threads.is_empty() && col.bottom().saturating_sub(y) >= 10 {
-            let stage_h = 8u16;
-            let stage_y = col.bottom().saturating_sub(stage_h + 2);
-            let avail_w = iw.saturating_sub(ix);
-            buf.set_string(ix, stage_y, "─".repeat(avail_w as usize), theme::fg(theme::BORDER));
-            put(
-                buf,
-                ix,
-                stage_y + 1,
-                iw,
-                &vec![("✧ LIVE HABITAT", theme::fg(theme::GOLD_DIM)), (" · Ctrl+G", theme::faint())],
-            );
-            self.hits.push((Rect::new(ix, stage_y + 1, avail_w, 1), Hit::OpenHabitat));
-            let mut order: Vec<usize> = (0..self.threads.len()).collect();
-            order.sort_by_key(|&idx| (self.threads[idx].status == ThreadStatus::Done, self.threads[idx].number));
-            let bots: Vec<super::super::habitat::HabitatBot> = order
-                .into_iter()
-                .take(3)
-                .map(|idx| {
-                    let t = &self.threads[idx];
-                    super::super::habitat::HabitatBot {
-                        id: t.id,
-                        number: t.number,
-                        title: t.title.clone(),
-                        role: t.role.clone(),
-                        harness_id: t.harness.clone(),
-                        harness_name: self.harness_name(&t.harness),
-                        harness_color: self.harness_color(&t.harness),
-                        model: t.model.clone(),
-                        status: t.status,
-                        finish: t.finish.clone(),
-                        has_unapplied: t.has_unapplied_changes(),
-                        can_pr: t.kind.as_deref() == Some("git") && t.branch.is_some(),
-                        tokens_total: t.tokens_total,
-                        tokens_cached: t.tokens_cached,
-                        cost_usd: t.cost_usd,
-                        changed_paths: crate::share::changed_file_paths(t.changes.as_deref()),
-                    }
-                })
-                .collect();
-            let stage_rect = Rect::new(ix, stage_y + 2, avail_w, stage_h);
-            for (hit_r, tid) in super::super::habitat::render_sidebar_habitat(buf, stage_rect, &bots, tick) {
-                self.hits.push((hit_r, Hit::OpenThread(tid)));
             }
         }
     }

@@ -1229,7 +1229,8 @@ fn run_remote(json: bool, cmd: RemoteCmd) -> Result<()> {
                 Some("acp") => Some(config::Protocol::Acp),
                 Some("codex") => Some(config::Protocol::Codex),
                 Some("claude") => Some(config::Protocol::Claude),
-                Some(other) => bail!("unknown protocol `{other}`: acp, codex, or claude"),
+                Some("opencode") => Some(config::Protocol::OpenCode),
+                Some(other) => bail!("unknown protocol `{other}`: acp, codex, claude, or opencode"),
                 None => None,
             };
             let command = command.map(|c| c.split_whitespace().map(str::to_string).collect());

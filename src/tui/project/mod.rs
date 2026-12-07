@@ -57,8 +57,6 @@ pub(super) const PROJECT_SLASH_COMMANDS: &[SlashCommand] = &[
         takes_arg: false,
     },
     SlashCommand { name: "tasks", arg_hint: None, desc: "Open the shared task board (Ctrl+T)", takes_arg: false },
-    SlashCommand { name: "deck", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
-    SlashCommand { name: "habitat", arg_hint: None, desc: "Open Swarmy Live Habitat (Ctrl+G)", takes_arg: false },
     SlashCommand {
         name: "handoff",
         arg_hint: None,
@@ -88,8 +86,6 @@ pub enum Action {
     OpenPeerThread(i64),
     /// open the Project Sharing modal
     OpenShare,
-    /// open the Swarmy Live Habitat modal (`Ctrl+G`)
-    OpenHabitat,
     /// bring thread (internal id)'s changes into the project folder
     Apply(i64),
     NewThread {
@@ -139,7 +135,6 @@ pub(super) enum Hit {
     Card(usize),
     PeerThread(i64),
     SharePill,
-    OpenHabitat,
     NewThread,
     OpenThread(i64),
     Apply(i64),
@@ -208,6 +203,8 @@ pub struct ProjectScreen {
     confirm: Option<(char, i64, std::time::Instant)>,
     /// bytes and count of this project's worktrees (sidebar footer)
     pub usage: Option<(u64, u32)>,
+    /// live current tool/command line per thread (from `Event::ThreadActivity`)
+    pub(super) thread_activity: std::collections::HashMap<i64, String>,
 }
 
 impl ProjectScreen {
@@ -246,6 +243,7 @@ impl ProjectScreen {
             archived_count: 0,
             confirm: None,
             usage: None,
+            thread_activity: std::collections::HashMap::new(),
         }
     }
 
@@ -577,11 +575,27 @@ impl ProjectScreen {
         }
     }
 
+    pub fn thread_activity(&self, thread_id: i64) -> Option<&str> {
+        self.thread_activity.get(&thread_id).map(String::as_str)
+    }
+
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             // only project-chat messages are published (thread reports included)
             Event::Message(m) if m.project_id == self.id => self.upsert(m),
-            Event::Thread(t) if t.project_id == self.id => self.upsert_thread(*t),
+            Event::Thread(t) if t.project_id == self.id => {
+                if t.status == ThreadStatus::Done {
+                    self.thread_activity.remove(&t.id);
+                }
+                self.upsert_thread(*t);
+            }
+            Event::ThreadActivity { project, thread, line } if project == self.id => {
+                if let Some(l) = line.filter(|s| !s.trim().is_empty()) {
+                    self.thread_activity.insert(thread, l);
+                } else {
+                    self.thread_activity.remove(&thread);
+                }
+            }
             Event::ProjectRenamed { project, name } if project == self.id => {
                 if let Some(s) = self.summary.as_mut() {
                     s.name = name;
@@ -912,7 +926,6 @@ impl ProjectScreen {
                     Some(Hit::ToggleSidebar) => self.sidebar_open = !self.sidebar_open,
                     Some(Hit::LeadMode) => return Action::ToggleLeadMode,
                     Some(Hit::CleanDisk) => return Action::CleanDisk,
-                    Some(Hit::OpenHabitat) => return Action::OpenHabitat,
                     Some(Hit::Tab(tab)) => self.switch_tab(tab),
                     Some(Hit::Mention(ti)) => {
                         if let Some((at, _)) = self.input.active_mention() {
