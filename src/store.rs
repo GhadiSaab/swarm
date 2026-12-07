@@ -890,6 +890,24 @@ mod tests {
     use super::Store;
 
     #[test]
+    fn counts_only_working_threads() {
+        let dir = std::env::temp_dir().join(format!("swarm-store-working-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir.join("swarm.db")).unwrap();
+        assert_eq!(s.count_working_threads().unwrap(), 0);
+        s.conn
+            .execute_batch(
+                "INSERT INTO projects(id,name,folder,coordinator,finish_policy,permission_policy,created_at,last_active_at)
+                   VALUES (1,'p','/tmp','claude','\"manual\"','auto',0,0);
+                 INSERT INTO threads(project_id,title,harness,status,created_at,updated_at) VALUES
+                   (1,'a','agy','working',0,0),(1,'b','agy','done',0,0),(1,'c','agy','working',0,0),(1,'d','agy','needs_you',0,0);",
+            )
+            .unwrap();
+        assert_eq!(s.count_working_threads().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn debug_redacts_room_key() {
         let share = super::ProjectShare {
             project_id: 1,
