@@ -19,7 +19,10 @@ The release workflow verifies, builds, attests and publishes.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
+- Native OpenCode driver (stdio) and live sidebar activity; the Ctrl+G habitat was removed.
 - `swarmy doctor`: checks each agent CLI (installed, version, live ACP handshake), daemon
   build, required tools and log size. `--json` for scripts.
 - `swarmy completions <shell>` and `swarmy man`.
