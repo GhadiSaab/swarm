@@ -120,12 +120,23 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: '*'
           merge-multiple: true
           path: dist
+      # Keyless Sigstore provenance; verify with `gh attestation verify <file> -R GhadiSaab/swarm`.
+      # Attestations need a public repo (or Enterprise Cloud), so don't block the release on them.
+      - name: Attest build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.pkg.tar.zst
       - name: Publish packages and checksums
         working-directory: dist
         env:

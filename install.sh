@@ -114,12 +114,28 @@ printf 'Downloading %s...\n' "$archive"
 fetch "$base_url/$archive" "$tmp/$archive"
 fetch "$base_url/SHA256SUMS" "$tmp/SHA256SUMS"
 verify_sha256 "$tmp/$archive" "$tmp/SHA256SUMS"
+# Optional: check Sigstore build provenance when the GitHub CLI is available.
+if command -v gh >/dev/null 2>&1 && [ "${SWARMY_SKIP_ATTESTATION:-0}" != 1 ]; then
+  if gh attestation verify "$tmp/$archive" -R "$REPO" >/dev/null 2>&1; then
+    printf 'Verified build provenance (GitHub attestation).\n'
+  else
+    printf 'swarmy installer: note: could not verify a GitHub build attestation for %s (checksum verified).\n' "$archive" >&2
+  fi
+fi
 
 tar -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
 install -m 755 "$tmp/swarmy-${tag}-${os}-${arch}/swarmy" "$INSTALL_DIR/swarmy"
 
 printf 'Installed %s\n' "$("$INSTALL_DIR/swarmy" --version)"
+
+# The project was renamed swarm → swarmy. An old `swarm` binary keeps working against the same
+# data, but mixing the two leads to a stale daemon; point it out instead of deleting anything.
+for old in "$INSTALL_DIR/swarm" "$HOME/.cargo/bin/swarm" "$HOME/.local/bin/swarm"; do
+  if [ -x "$old" ] && "$old" --help 2>/dev/null | grep -qi 'agent'; then
+    printf 'Note: an older `swarm` build is still installed at %s.\n  Remove it with: rm %s\n' "$old" "$old"
+  fi
+done
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
