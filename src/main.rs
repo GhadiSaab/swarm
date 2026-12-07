@@ -587,12 +587,26 @@ fn main() {
     }
 }
 
+/// Rotate `log` → `log.1` → … → `log.<keep>` once it reaches `max` bytes (best effort).
+fn rotate_log(log: &std::path::Path, max: u64, keep: u32) {
+    if std::fs::metadata(log).map(|m| m.len() < max).unwrap_or(true) {
+        return;
+    }
+    let numbered = |n: u32| std::path::PathBuf::from(format!("{}.{n}", log.display()));
+    let _ = std::fs::remove_file(numbered(keep));
+    for n in (1..keep).rev() {
+        let _ = std::fs::rename(numbered(n), numbered(n + 1));
+    }
+    let _ = std::fs::rename(log, numbered(1));
+}
+
 pub(crate) fn daemon_alive() -> bool {
     std::os::unix::net::UnixStream::connect(paths::socket()).is_ok()
 }
 
 fn spawn_daemon() -> Result<()> {
     std::fs::create_dir_all(paths::data_dir())?;
+    rotate_log(&paths::log_file(), 10 * 1024 * 1024, 3);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log_file())?;
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -1596,4 +1610,27 @@ fn run_join(
         print_share_status(&status);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rotate_tests {
+    #[test]
+    fn rotates_and_keeps_n() {
+        let d = std::env::temp_dir().join(format!("swarmy-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("daemon.log");
+        for i in 0..5 {
+            std::fs::write(&log, format!("gen{i}-0123456789")).unwrap();
+            super::rotate_log(&log, 10, 3);
+        }
+        assert!(!log.exists());
+        assert_eq!(std::fs::read_to_string(d.join("daemon.log.1")).unwrap(), "gen4-0123456789");
+        assert_eq!(std::fs::read_to_string(d.join("daemon.log.3")).unwrap(), "gen2-0123456789");
+        assert!(!d.join("daemon.log.4").exists());
+        std::fs::write(&log, "small").unwrap();
+        super::rotate_log(&log, 10, 3);
+        assert!(log.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
