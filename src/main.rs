@@ -4,6 +4,7 @@ mod config;
 mod daemon;
 mod doctor;
 mod ipc;
+mod migrate;
 mod mods;
 mod paths;
 use swarm_protocol as protocol;
@@ -567,7 +568,17 @@ fn main() {
         },
         None => None,
     };
-    let res = match cli.cmd.unwrap_or(Cmd::Tui) {
+    let cmd = cli.cmd.unwrap_or(Cmd::Tui);
+    if !matches!(
+        cmd,
+        Cmd::McpShim { .. } | Cmd::CompactRun { .. } | Cmd::Relay { .. } | Cmd::Completions { .. } | Cmd::Man
+    ) {
+        if let Err(e) = migrate::run() {
+            eprintln!("swarmy: {e:#}");
+            std::process::exit(1);
+        }
+    }
+    let res = match cmd {
         Cmd::Tui => tui::run(false),
         Cmd::Setup => tui::run(true),
         Cmd::Doctor { json } => doctor::run(json),

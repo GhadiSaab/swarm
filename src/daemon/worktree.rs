@@ -524,7 +524,7 @@ pub fn share_heavy_dirs(wd: &Workdir, folder: &Path, dirs: &[String]) -> Vec<Str
     linked
 }
 
-/// The shared cargo target dir of a project's threads (`$XDG_DATA_HOME/swarm/shared/<pid>/cargo-target`).
+/// The shared cargo target dir of a project's threads (`$XDG_DATA_HOME/swarmy/shared/<pid>/cargo-target`).
 pub fn shared_cargo_target(project_id: i64) -> PathBuf {
     crate::paths::data_dir().join("shared").join(project_id.to_string()).join("cargo-target")
 }

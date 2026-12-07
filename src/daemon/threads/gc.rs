@@ -6,7 +6,7 @@ use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
 /// Inspect or clean up past thread worktrees:
-/// 1. Orphan directories under `$XDG_DATA_HOME/swarm/worktrees` not owned by any thread row
+/// 1. Orphan directories under `$XDG_DATA_HOME/swarmy/worktrees` not owned by any thread row
 /// 2. Already-applied/merged worktrees (when `prune_applied` or `worktrees.prune_after_apply`)
 /// 3. Disposable gitignored build artifacts in idle Done git worktrees (preserves commits/diffs!)
 /// 4. Disk budget enforcement (`worktrees.max_worktrees_gb`): strips remaining idle Done artifacts,

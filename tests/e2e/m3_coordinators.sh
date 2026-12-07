@@ -9,8 +9,8 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
-log="$XDG_DATA_HOME/swarm/daemon.log"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
+log="$XDG_DATA_HOME/swarmy/daemon.log"
 cat >> "$cfg" <<CFG
 
 [[harnesses]]
@@ -25,7 +25,7 @@ quit_tui() { press q; for _ in $(seq 50); do tmux has-session -t "$E2E_SESSION" 
 failed=""
 for h in ${HARNESSES:-copilot codex agy}; do
   sed -i "s/^coordinator = \".*\"/coordinator = \"$h\"/" "$cfg"
-  [ -f "$XDG_RUNTIME_DIR/swarm/swarm.pid" ] && kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")" 2>/dev/null && sleep 0.5
+  [ -f "$XDG_RUNTIME_DIR/swarmy/swarm.pid" ] && kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")" 2>/dev/null && sleep 0.5
   work="$E2E_TMP/work-$h"; mkdir -p "$work"
   tui_start 120 45 "$work"
   wait_for 's w a r m' 15 || fail "Home not shown ($h)"

@@ -13,7 +13,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 dlog="$E2E_TMP/dev.log"
 lead_script="$E2E_TMP/lead_script.json"
 

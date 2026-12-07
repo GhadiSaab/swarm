@@ -187,7 +187,7 @@ pub fn check_status(id: ModId) -> ModStatus {
     }
 }
 
-/// Read globally enabled mods from `$XDG_DATA_HOME/swarm/mods.toml` (empty = Normal mode).
+/// Read globally enabled mods from `$XDG_DATA_HOME/swarmy/mods.toml` (empty = Normal mode).
 pub fn load_managed() -> Vec<String> {
     let path = crate::paths::mods_file();
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -197,7 +197,7 @@ pub fn load_managed() -> Vec<String> {
     normalize_ids(&parsed.enabled)
 }
 
-/// Write globally enabled mods to `$XDG_DATA_HOME/swarm/mods.toml`.
+/// Write globally enabled mods to `$XDG_DATA_HOME/swarmy/mods.toml`.
 pub fn save_managed(ids: &[String]) -> Result<()> {
     let clean = normalize_ids(ids);
     let path = crate::paths::mods_file();
@@ -402,7 +402,7 @@ pub fn full_token_saver_bundle() -> Vec<String> {
     ALL_MODS.iter().map(|m| m.as_str().to_string()).collect()
 }
 
-/// Create (or refresh) a lightweight PATH shim directory under `$XDG_DATA_HOME/swarm/shims/rtk`
+/// Create (or refresh) a lightweight PATH shim directory under `$XDG_DATA_HOME/swarmy/shims/rtk`
 /// that auto-proxies safe noisy read/test subcommands (`git`, `cargo`, `pytest`, `gh`, `npm`,
 /// `pnpm`, `vitest`, `jest`, `tsc`, `docker`, `rg`, `grep`, `find`, `ls`) through `rtk`
 /// even when an agent forgets the prefix or passes leading flags like `git --no-pager`.

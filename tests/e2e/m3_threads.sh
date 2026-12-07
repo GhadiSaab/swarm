@@ -10,10 +10,10 @@ e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 flog="$E2E_TMP/fake.log"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 out_dir="$E2E_ROOT/.superpowers/sdd/2026-12-01-swarm-milestones"
 
-db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarm/swarm.db" "$1"; }
+db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarmy/swarm.db" "$1"; }
 wait_cmd() { # <timeout_s> <shell condition>
   local t="$1" i=0; shift
   while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done
@@ -106,7 +106,7 @@ prompts | grep -qx '\[user named harness: fake-w1\]' || fail "no hint for fake-w
 prompts | grep -qx '\[user named harness: fake-w2\]' || fail "no hint for Fake Two"
 prompts | grep -q 'call rename_project' || fail "first prompt does not ask for a rename"
 # the coordinator runs in its own folder under the data dir, never in the project
-grep -q "^cwd=$XDG_DATA_HOME/swarm/projects/.*/coordinator$" "$flog" || fail "coordinator cwd wrong: $(grep cwd= "$flog")"
+grep -q "^cwd=$XDG_DATA_HOME/swarmy/projects/.*/coordinator$" "$flog" || fail "coordinator cwd wrong: $(grep cwd= "$flog")"
 grep -qx "cwd=$work" "$flog" && fail "coordinator ran in the project folder"
 
 # A2. permission policy (ruling G): swarm tools + read-only pass, edits / commands don't
@@ -141,7 +141,7 @@ wait_for 'read_thread -> ERROR no thread #99' 10 || fail "bad thread id not repo
 wait_cmd 10 'chat $pid | grep -q "read_thread -> {\"id\":2,.*\"status\":\"needs_you\""' || fail "second read_thread missing"
 chat "$pid" | grep 'read_thread -> {"id":2,.*"status":"needs_you"' | grep -q '"last_report":"Thread #2 \\"Better title\\" finished:' \
   || fail "read_thread after mark_needs_you lost the report: $(chat $pid | grep 'read_thread -> {"id":2')"
-grep -q 'demo' "$XDG_DATA_HOME/swarm/projects/$pid/memory.md" || fail "memory.md lacks demo"
+grep -q 'demo' "$XDG_DATA_HOME/swarmy/projects/$pid/memory.md" || fail "memory.md lacks demo"
 ctl projects | jq -e '.projects[0].needs_you == 1' >/dev/null || fail "project summary does not count needs-you"
 wait_cmd 15 idle || fail "coordinator stuck after A4"
 say 'CALL message_thread {"thread_id":1,"text":"slow one"} ;; CALL stop_thread {"thread_id":1}'
@@ -185,7 +185,7 @@ echo "part A passed"
 if [ -n "${E2E_FAKE_ONLY:-}" ]; then echo "PASS m3_threads (fake only)"; exit 0; fi
 
 # ---------------------------------------------------------------- part B: real agents
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.5
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.5
 cp "$E2E_ROOT/tests/e2e/config.test.toml" "$cfg"
 work2="$E2E_TMP/demo-repo"; mkdir -p "$work2"
 printf '# demo\n\nA tiny demo repository used to test swarm threads.\n' > "$work2/README.md"
@@ -229,7 +229,7 @@ wait_cmd 180 idle || fail "coordinator did not settle after the line count"
 
 # B4. memory
 say "remember that this repo is a demo"
-wait_cmd 180 'grep -qi demo "$XDG_DATA_HOME/swarm/projects/$pid2/memory.md"' || fail "memory.md lacks demo: $(chat $pid2 | tail -3)"
+wait_cmd 180 'grep -qi demo "$XDG_DATA_HOME/swarmy/projects/$pid2/memory.md"' || fail "memory.md lacks demo: $(chat $pid2 | tail -3)"
 wait_cmd 180 idle || fail "memory turn did not end"
 [ "$(nthreads $pid2)" = 2 ] || fail "remembering started a thread"
 [ -z "$(cd "$work2" && git status --porcelain)" ] || echo "note: project folder changed by threads: $(cd "$work2" && git status --porcelain | tr '\n' ' ')"

@@ -182,7 +182,7 @@ color = "#8957e5"
 coordinator = true
 ```
 
-> **Backwards compatibility note:** Users who already have `claude-code-acp` or `codex-acp` overridden in `~/.config/swarm/config.toml` should auto-detect `protocol = "acp"` if their custom `command[0]` ends with `-acp` (or if `protocol` is explicitly set), so existing configs never silently break.
+> **Backwards compatibility note:** Users who already have `claude-code-acp` or `codex-acp` overridden in `~/.config/swarmy/config.toml` should auto-detect `protocol = "acp"` if their custom `command[0]` ends with `-acp` (or if `protocol` is explicitly set), so existing configs never silently break.
 
 ---
 

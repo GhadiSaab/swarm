@@ -235,7 +235,7 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
     p
 }
 
-/// `$XDG_DATA_HOME/swarm/projects/<id>/memory.md`
+/// `$XDG_DATA_HOME/swarmy/projects/<id>/memory.md`
 pub fn memory_file(project: i64) -> std::path::PathBuf {
     crate::paths::project_dir(&project.to_string()).join("memory.md")
 }
@@ -379,7 +379,7 @@ const LEAD_HANDOFF_PROMPT: &str = "Your session is getting heavy, so it will be 
     and name) and what is pending, the task board, open questions, and what you intend to do next. Do not call any \
     tools — just write the summary.";
 
-/// `$XDG_DATA_HOME/swarm/projects/<id>/lead-handoff.md`: the last lead handoff summary.
+/// `$XDG_DATA_HOME/swarmy/projects/<id>/lead-handoff.md`: the last lead handoff summary.
 pub fn handoff_file(project: i64) -> std::path::PathBuf {
     crate::paths::project_dir(&project.to_string()).join("lead-handoff.md")
 }

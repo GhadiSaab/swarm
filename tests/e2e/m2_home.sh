@@ -8,7 +8,7 @@ e2e_setup
 work="$E2E_TMP/work"
 mkdir -p "$work"
 # new projects start their coordinator: use a fake one here (no tokens)
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 sed -i 's/^coordinator = "claude"/coordinator = "fake-echo"/' "$cfg"
 printf '\n[[harnesses]]\nid = "fake-echo"\nname = "Fake Echo"\ncommand = ["%s"]\ncolor = "#888888"\ncoordinator = true\nenv = { FAKE_MODE = "echo", FAKE_DELAY = "0" }\n' \
   "$E2E_ROOT/tests/e2e/fake-acp-agent.py" >> "$cfg"
@@ -21,7 +21,7 @@ col_of() {
   local line; line="$(screen | grep -F -- "$1" | head -1)"
   local prefix="${line%%"$1"*}"; echo $(( ${#prefix} + 1 ))
 }
-db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarm/swarm.db" "$1"; }
+db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarmy/swarm.db" "$1"; }
 
 # 1. Home renders: wordmark, question, key hints; the TUI auto-spawns the daemon
 tui_start 120 36 "$work"
@@ -29,7 +29,7 @@ wait_for 's w a r m' 15 || fail "wordmark not shown"
 assert_screen 'What are you working on\?' || fail "question not shown"
 assert_screen 'starts a new project in the current folder' || fail "prompt hint not shown"
 assert_screen '⏎ new / open' && assert_screen '↑↓ pick project' && assert_screen '\? help' || fail "key hints not shown"
-[ -S "$XDG_RUNTIME_DIR/swarm/swarm.sock" ] || fail "TUI did not auto-spawn the daemon"
+[ -S "$XDG_RUNTIME_DIR/swarmy/swarm.sock" ] || fail "TUI did not auto-spawn the daemon"
 
 # Ruling F: on a fresh Home (prompt focus) q is typed, not quit
 press q

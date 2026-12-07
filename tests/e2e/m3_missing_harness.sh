@@ -7,7 +7,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 card_col() { screen | cut -c80-; }
 
 work="$E2E_TMP/work"; mkdir -p "$work"

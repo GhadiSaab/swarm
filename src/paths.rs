@@ -8,18 +8,51 @@ fn home() -> PathBuf {
     env_dir("HOME").unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Folder name under the XDG dirs. Releases before 0.2 used [`LEGACY_NAME`].
+pub const NAME: &str = "swarmy";
+pub const LEGACY_NAME: &str = "swarm";
+
+fn data_home() -> PathBuf {
+    env_dir("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"))
+}
+
+fn config_home() -> PathBuf {
+    env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
+}
+
 pub fn data_dir() -> PathBuf {
-    env_dir("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")).join("swarm")
+    data_home().join(NAME)
+}
+
+pub fn config_dir() -> PathBuf {
+    config_home().join(NAME)
 }
 
 pub fn config_file() -> PathBuf {
-    env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("swarm/config.toml")
+    config_dir().join("config.toml")
+}
+
+pub fn legacy_data_dir() -> PathBuf {
+    data_home().join(LEGACY_NAME)
+}
+
+pub fn legacy_config_dir() -> PathBuf {
+    config_home().join(LEGACY_NAME)
+}
+
+/// The pre-0.2 daemon's socket and pid file.
+pub fn legacy_socket() -> PathBuf {
+    runtime_dir().with_file_name(LEGACY_NAME).join("swarm.sock")
+}
+
+pub fn legacy_pid_file() -> PathBuf {
+    runtime_dir().with_file_name(LEGACY_NAME).join("swarm.pid")
 }
 
 pub fn runtime_dir() -> PathBuf {
     env_dir("XDG_RUNTIME_DIR")
         .unwrap_or_else(|| PathBuf::from(format!("/tmp/swarm-{}", unsafe { libc::getuid() })))
-        .join("swarm")
+        .join(NAME)
 }
 
 pub fn socket() -> PathBuf {
@@ -50,12 +83,12 @@ pub fn worktrees_dir() -> PathBuf {
     data_dir().join("worktrees")
 }
 
-/// Runtime-managed accounts registry (`$XDG_DATA_HOME/swarm/accounts.toml`).
+/// Runtime-managed accounts registry (`$XDG_DATA_HOME/swarmy/accounts.toml`).
 pub fn accounts_file() -> PathBuf {
     data_dir().join("accounts.toml")
 }
 
-/// Runtime-managed token-saver mods registry (`$XDG_DATA_HOME/swarm/mods.toml`).
+/// Runtime-managed token-saver mods registry (`$XDG_DATA_HOME/swarmy/mods.toml`).
 pub fn mods_file() -> PathBuf {
     data_dir().join("mods.toml")
 }
@@ -70,7 +103,7 @@ pub fn account_dir(id: &str) -> PathBuf {
     accounts_dir().join(id)
 }
 
-/// Runtime-managed remote harnesses registry (`$XDG_DATA_HOME/swarm/remotes.toml`).
+/// Runtime-managed remote harnesses registry (`$XDG_DATA_HOME/swarmy/remotes.toml`).
 pub fn remotes_file() -> PathBuf {
     data_dir().join("remotes.toml")
 }

@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 e2e_setup
 
 fake="$root/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 media="$root/docs/media"; mkdir -p "$media"
 export HOME="$E2E_TMP/home"; mkdir -p "$HOME/code"   # so folders show as ~/code/…
 

@@ -62,7 +62,7 @@ pub struct HarnessDef {
     pub gated_writes: Option<bool>,
 }
 
-/// Remote harness definition (stored in `$XDG_DATA_HOME/swarm/remotes.toml` or `config.toml` `[[remotes]]`).
+/// Remote harness definition (stored in `$XDG_DATA_HOME/swarmy/remotes.toml` or `config.toml` `[[remotes]]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteHarnessDef {
     pub id: String,
@@ -660,7 +660,7 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Persist onboarding / setup wizard preferences into `$XDG_CONFIG_HOME/swarm/config.toml`
+    /// Persist onboarding / setup wizard preferences into `$XDG_CONFIG_HOME/swarmy/config.toml`
     /// while preserving any existing user sections (such as `[share].relay`, `[[harnesses]]`, etc.).
     pub fn save_setup(
         coordinator: Option<&str>,

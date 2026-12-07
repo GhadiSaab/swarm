@@ -8,7 +8,7 @@ e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 flog="$E2E_TMP/fake.log"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 work="$E2E_TMP/work"; mkdir -p "$work"
 
 sed -i 's/^coordinator = "claude"/coordinator = "fake-coord"/' "$cfg"

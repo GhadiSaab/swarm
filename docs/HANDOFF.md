@@ -19,11 +19,11 @@ This document captures what has been built, how the codebase is structured, key 
 ```text
   TUI (ratatui) / `swarm ctl`
         │
-        │  NDJSON over Unix socket ($XDG_RUNTIME_DIR/swarm/swarm.sock)
+        │  NDJSON over Unix socket ($XDG_RUNTIME_DIR/swarmy/swarm.sock)
         ▼
-  swarm daemon (single-instance via flock on swarm.lock, SQLite WAL at $XDG_DATA_HOME/swarm/swarm.db)
+  swarm daemon (single-instance via flock on swarm.lock, SQLite WAL at $XDG_DATA_HOME/swarmy/swarm.db)
         ├── Coordinators (one long-lived AgentHandle per active project)
-        │     ├── Runs in $XDG_DATA_HOME/swarm/projects/<id>/coordinator/ (never inside user's repo)
+        │     ├── Runs in $XDG_DATA_HOME/swarmy/projects/<id>/coordinator/ (never inside user's repo)
         │     ├── Permission policy: Permissions::Coordinator (read-only + swarm MCP tools only)
         │     └── Attached stdio MCP server: `swarm mcp-shim --project <id> --socket <sock>`
         │           └── Relays 8 swarm tools back to daemon via `Request::Tool`

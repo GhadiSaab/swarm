@@ -8,7 +8,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 wait_cmd() { # <timeout_s> <shell condition>
   local t="$1" i=0; shift
   while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done

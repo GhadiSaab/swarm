@@ -7,7 +7,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 flog="$E2E_TMP/fake.log"
 
 # Keep the RTK routing assertions independent of the installed RTK version.
@@ -137,14 +137,14 @@ press Escape
 sleep 0.3
 
 # 5. Thread Handoff: distills summary, clears acp_session_id, next message boots fresh seeded session
-old_sid="$(python3 -c "import sqlite3; db=sqlite3.connect('$XDG_DATA_HOME/swarm/swarm.db'); print(db.execute('SELECT acp_session_id FROM threads WHERE project_id=$pid AND number=1').fetchone()[0])")"
+old_sid="$(python3 -c "import sqlite3; db=sqlite3.connect('$XDG_DATA_HOME/swarmy/swarm.db'); print(db.execute('SELECT acp_session_id FROM threads WHERE project_id=$pid AND number=1').fetchone()[0])")"
 [ -n "$old_sid" ] && [ "$old_sid" != "None" ] || fail "expected initial acp_session_id, got $old_sid"
 
 swarm ctl handoff "$pid" 1 || fail "ctl handoff failed"
 wait_cmd 20 'ctl thread-messages $pid 1 | jq -e ".messages | any(.body | contains(\"Handed off to a fresh session\"))"' \
   || fail "handoff completion note never appeared: $(ctl thread-messages $pid 1)"
 wait_cmd 10 '[ "$(ctl threads $pid | jq -r ".threads[0].status")" = done ]' || fail "thread not Done after handoff"
-cleared_sid="$(python3 -c "import sqlite3; db=sqlite3.connect('$XDG_DATA_HOME/swarm/swarm.db'); print(db.execute('SELECT acp_session_id FROM threads WHERE project_id=$pid AND number=1').fetchone()[0])")"
+cleared_sid="$(python3 -c "import sqlite3; db=sqlite3.connect('$XDG_DATA_HOME/swarmy/swarm.db'); print(db.execute('SELECT acp_session_id FROM threads WHERE project_id=$pid AND number=1').fetchone()[0])")"
 [ "$cleared_sid" = "None" ] || fail "handoff did not clear acp_session_id (got $cleared_sid)"
 
 # Next turn boots a brand-new session seeded with the handoff summary (`fake-acp-agent` appends `[with history]` when seeded)

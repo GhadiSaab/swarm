@@ -4,7 +4,7 @@ set -u
 . "$(dirname "$0")/lib.sh"
 e2e_setup
 
-[ ! -S "$XDG_RUNTIME_DIR/swarm/swarm.sock" ] || fail "socket exists before any command"
+[ ! -S "$XDG_RUNTIME_DIR/swarmy/swarm.sock" ] || fail "socket exists before any command"
 
 # 0. concurrent cold start: 3 clients race to auto-spawn, exactly one daemon must result
 for i in 1 2 3; do ctl status >"$E2E_TMP/race$i.out" 2>&1 & done
@@ -17,13 +17,13 @@ for p in $(pgrep -x swarm); do
 done
 set -- $daemons
 [ "$#" = 1 ] || fail "expected exactly 1 daemon after concurrent start, found $#:$daemons"
-[ "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")" = "$1" ] || fail "pid file does not match the surviving daemon"
+[ "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")" = "$1" ] || fail "pid file does not match the surviving daemon"
 
 # 1. ctl status auto-spawns the daemon
 out="$(ctl status)" || fail "ctl status exited non-zero"
 [ "$out" = '{"running":true}' ] || fail "unexpected status output: $out"
-[ -S "$XDG_RUNTIME_DIR/swarm/swarm.sock" ] || fail "socket missing after auto-spawn"
-[ -d "$XDG_DATA_HOME/swarm" ] && [ -f "$XDG_DATA_HOME/swarm/swarm.db" ] || fail "swarm.db not created in data dir"
+[ -S "$XDG_RUNTIME_DIR/swarmy/swarm.sock" ] || fail "socket missing after auto-spawn"
+[ -d "$XDG_DATA_HOME/swarmy" ] && [ -f "$XDG_DATA_HOME/swarmy/swarm.db" ] || fail "swarm.db not created in data dir"
 
 # Daemon errors remain machine-readable and produce a failing exit status.
 if ctl send 999999 test >"$E2E_TMP/daemon-error.json" 2>"$E2E_TMP/daemon-error.stderr"; then
@@ -47,13 +47,13 @@ echo "$h" | jq -e '.harnesses[] | select(.id=="codex") | .coordinator == true' >
 echo "$h" | jq -e 'all(.harnesses[]; .available or (.reason|startswith("command not found: ")))' >/dev/null \
   || fail "reason format wrong: $h"
 # an entry whose command cannot exist must be reported unavailable with a reason
-printf '\n[[harnesses]]\nid = "ghost"\nname = "Ghost"\ncommand = ["swarm-no-such-binary-xyz"]\ncolor = "#000000"\n' >> "$XDG_CONFIG_HOME/swarm/config.toml"
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.3
+printf '\n[[harnesses]]\nid = "ghost"\nname = "Ghost"\ncommand = ["swarm-no-such-binary-xyz"]\ncolor = "#000000"\n' >> "$XDG_CONFIG_HOME/swarmy/config.toml"
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.3
 echo "$(ctl harnesses)" | jq -e '.harnesses[] | select(.id=="ghost") | .available==false and .reason=="command not found: swarm-no-such-binary-xyz"' >/dev/null \
   || fail "ghost harness not reported unavailable with reason"
 
 # 3. killing a ctl client leaves the daemon alive
-pid="$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"
+pid="$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"
 kill -0 "$pid" 2>/dev/null || fail "daemon pid not alive"
 setsid swarm ctl harnesses --json >/dev/null 2>&1 &
 cp=$!
@@ -66,7 +66,7 @@ out="$(ctl status)" || fail "status after client kill failed"
 kill -9 "$pid"; sleep 0.3
 out="$(ctl status)" || fail "status after daemon kill (stale socket) failed"
 [ "$out" = '{"running":true}' ] || fail "respawn status: $out"
-npid="$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"
+npid="$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"
 [ "$npid" != "$pid" ] || fail "daemon was not respawned"
 
 # 5. no TCP listeners owned by the daemon

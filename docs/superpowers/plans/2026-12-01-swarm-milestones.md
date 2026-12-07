@@ -13,8 +13,8 @@
 ## Global Constraints
 
 - Drive harnesses over ACP only; never call model APIs; never scrape terminal output (print-mode fallback adapter only if M0 says a harness has no working ACP).
-- Local only: daemon on a Unix socket at `$XDG_RUNTIME_DIR/swarm/swarm.sock`; no TCP listeners. Only network action swarm triggers: git push / `gh` / `glab` for the `merge-request` finish policy.
-- State in `$XDG_DATA_HOME/swarm/` (`swarm.db`, `projects/<project-id>/memory.md`, `worktrees/`); config in `$XDG_CONFIG_HOME/swarm/config.toml`. No hard-coded user paths.
+- Local only: daemon on a Unix socket at `$XDG_RUNTIME_DIR/swarmy/swarm.sock`; no TCP listeners. Only network action swarm triggers: git push / `gh` / `glab` for the `merge-request` finish policy.
+- State in `$XDG_DATA_HOME/swarmy/` (`swarm.db`, `projects/<project-id>/memory.md`, `worktrees/`); config in `$XDG_CONFIG_HOME/swarmy/config.toml`. No hard-coded user paths.
 - Swarm stores no vendor credentials.
 - Thread status is exactly one of: `Working…` · `Done` · `Waiting for your answer`.
 - Coordinator: answers small things, never edits project files, every real task → `start_thread` or `message_thread`. When the user is away it summarizes and stops; never starts follow-up threads on its own.

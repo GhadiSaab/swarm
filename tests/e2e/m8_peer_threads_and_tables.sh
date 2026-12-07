@@ -9,7 +9,7 @@ e2e_setup
 
 work="$E2E_TMP/work"; mkdir -p "$work"
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 
 wait_cmd() {
   local t="$1" i=0; shift
@@ -91,7 +91,7 @@ swarm ctl messages "$pid" | grep -q 'Thread #2 "Haiku Review" messaged #1 "Prici
   || fail "project chat did not log peer message"
 
 # Verify read_thread tool works directly for thread #2 (and self-message is blocked)
-python3 - "$XDG_RUNTIME_DIR/swarm/swarm.sock" "$pid" <<'PY'
+python3 - "$XDG_RUNTIME_DIR/swarmy/swarm.sock" "$pid" <<'PY'
 import json, socket, sys
 sock, pid = sys.argv[1], int(sys.argv[2])
 def call(req):

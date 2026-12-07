@@ -477,7 +477,7 @@ impl AccountsModal {
         if let Some(hc) = self.base_harnesses.get(f.harness) {
             let raw = f.input.text();
             let preview = if raw.trim().is_empty() {
-                format!("id: {}-<label>  ·  isolated in ~/.local/share/swarm/accounts/", hc.id)
+                format!("id: {}-<label>  ·  isolated in ~/.local/share/swarmy/accounts/", hc.id)
             } else if let Ok(id) = accounts::make_id(&hc.id, &raw) {
                 format!("id: {id}  ·  isolated in {}", tilde(&crate::paths::account_dir(&id)))
             } else {

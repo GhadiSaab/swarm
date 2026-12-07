@@ -10,7 +10,7 @@ e2e_setup
 work="$E2E_TMP/work"; mkdir -p "$work"
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 flog="$E2E_TMP/fake.log"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 
 row_of() { screen | grep -nF -- "$1" | head -1 | cut -d: -f1; }
 col_of() {
@@ -18,7 +18,7 @@ col_of() {
   local prefix="${line%%"$1"*}"; echo $(( ${#prefix} + 1 ))
 }
 click_on() { local r c; r="$(row_of "$1")"; c="$(col_of "$1")"; [ -n "$r" ] || return 1; click "$c" "$r"; }
-db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarm/swarm.db" "$1"; }
+db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarmy/swarm.db" "$1"; }
 
 sed -i 's/^coordinator = "claude"/coordinator = "fake-a"/' "$cfg"
 cat >> "$cfg" <<CFG

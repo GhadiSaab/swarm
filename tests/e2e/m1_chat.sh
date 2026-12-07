@@ -22,7 +22,7 @@ echo "$out" | grep -q "unknown harness" || fail "unknown harness message missing
 
 # 2. failure paths against a fake agent (no tokens): bounded timeouts, agent errors surface
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cat >> "$XDG_CONFIG_HOME/swarm/config.toml" <<CFG
+cat >> "$XDG_CONFIG_HOME/swarmy/config.toml" <<CFG
 
 [acp]
 turn_idle_timeout_secs = 3
@@ -30,9 +30,9 @@ startup_timeout_secs = 3
 CFG
 for m in hang-init auth hang-turn author; do
   printf '\n[[harnesses]]\nid = "fake-%s"\nname = "Fake"\ncommand = ["%s"]\ncolor = "#000000"\nenv = { FAKE_MODE = "%s" }\n' "$m" "$fake" "$m" \
-    >> "$XDG_CONFIG_HOME/swarm/config.toml"
+    >> "$XDG_CONFIG_HOME/swarmy/config.toml"
 done
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.3   # daemon reloads config on respawn
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.3   # daemon reloads config on respawn
 expect_fail() { # <harness> <regex> <max_s>
   local start out rc took
   start=$(date +%s)
@@ -54,8 +54,8 @@ echo "$out" | grep -q '"event":"turn_ended"' || fail "author error did not end t
 echo "$out" | grep -q '"event":"exited"' && fail "author error was treated as fatal: $out"
 expect_fail fake-hang-turn 'no activity from fake-hang-turn for 3s' 10
 # restore the timeouts for the real harnesses
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.3
-cp "$E2E_ROOT/tests/e2e/config.test.toml" "$XDG_CONFIG_HOME/swarm/config.toml"
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.3
+cp "$E2E_ROOT/tests/e2e/config.test.toml" "$XDG_CONFIG_HOME/swarmy/config.toml"
 
 # 3. real harnesses, streamed text (E2E_FAKE_ONLY=1 skips them while iterating)
 if [ -n "${E2E_FAKE_ONLY:-}" ]; then echo "PASS m1_chat (fake only)"; exit 0; fi
@@ -66,14 +66,14 @@ chat_pong claude
 [ ! -e .claude/settings.json ] || [ "$(git -C "$E2E_ROOT" status --porcelain -- .claude)" = "" ] || fail "settings written into the user's folder"
 # the daemon removes the dir after stopping the agent (up to 2 s after the reply ends)
 for _ in $(seq 50); do
-  left="$(find "$XDG_DATA_HOME/swarm/chat" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
+  left="$(find "$XDG_DATA_HOME/swarmy/chat" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
   [ "$left" = 0 ] && break; sleep 0.1
 done
 [ "$left" = 0 ] || fail "chat temp dirs not cleaned up: $left left"
 
 # 5. no agent processes left behind by the daemon
 sleep 1
-dpid="$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"
+dpid="$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"
 kids="$(pgrep -P "$dpid" | wc -l)"
 [ "$kids" = 0 ] || fail "daemon still has $kids child processes after chats ended"
 

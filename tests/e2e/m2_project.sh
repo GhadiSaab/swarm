@@ -10,7 +10,7 @@ e2e_setup
 work="$E2E_TMP/work"; mkdir -p "$work"
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 flog="$E2E_TMP/fake.log"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 
 row_of() { screen | grep -nF -- "$1" | head -1 | cut -d: -f1; }
 col_of() {
@@ -18,7 +18,7 @@ col_of() {
   local prefix="${line%%"$1"*}"; echo $(( ${#prefix} + 1 ))
 }
 click_on() { local r c; r="$(row_of "$1")"; c="$(col_of "$1")"; [ -n "$r" ] || return 1; click "$c" "$r"; }
-db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarm/swarm.db" "$1"; }
+db() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print("\n".join("|".join(map(str,x)) for x in r))' "$XDG_DATA_HOME/swarmy/swarm.db" "$1"; }
 wait_db() { # <sql> <regex> <timeout_s>
   local i=0
   while [ "$i" -lt $(($3 * 10)) ]; do db "$1" | grep -Eq -- "$2" && return 0; sleep 0.1; i=$((i + 1)); done
@@ -80,7 +80,7 @@ wait_for 'thinking' 10 || fail "streamed coordinator text not shown"
 assert_screen '◉ Coordinator' || fail "no coordinator label"
 assert_screen 'coordinator is working' || fail "busy indicator not shown"
 wait_for 'no activity from fake-a' 15 || fail "turn error not shown"
-coord_dir="$XDG_DATA_HOME/swarm/projects/$pid/coordinator"
+coord_dir="$XDG_DATA_HOME/swarmy/projects/$pid/coordinator"
 grep -qx "cwd=$coord_dir" "$flog" || fail "coordinator session cwd is not its own folder: $(cat "$flog")"
 grep -qx "proc_cwd=$coord_dir" "$flog" || fail "coordinator process cwd is not its own folder"
 
@@ -118,7 +118,7 @@ quit_tui || fail "q did not quit from Home"
 if [ -n "${E2E_FAKE_ONLY:-}" ]; then echo "PASS m2_project (fake only)"; exit 0; fi
 
 # ---------------------------------------------------------------- part B: real coordinator
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.5
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.5
 cp "$E2E_ROOT/tests/e2e/config.test.toml" "$cfg"
 work2="$E2E_TMP/work2"; mkdir -p "$work2"
 tui_start 120 40 "$work2"
@@ -161,7 +161,7 @@ fi
 # 6. quit with q from Home, stop the daemon too, restart → history is still there
 press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
 quit_tui || fail "q did not quit (part B)"
-kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")"; sleep 0.5
+kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")"; sleep 0.5
 tui_start 120 40 "$work2"
 wait_for 'your projects' 15 || fail "Home not shown after restart"
 name2="$(db "select name from projects where id=$pid2")"   # the coordinator renames it (M3)

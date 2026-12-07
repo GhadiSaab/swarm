@@ -54,7 +54,7 @@ impl Shares {
 }
 
 /// This machine's stable peer id in room `room_id`: random per room (so rooms can't be linked),
-/// generated once and kept in `$XDG_DATA_HOME/swarm/share-identities.json`.
+/// generated once and kept in `$XDG_DATA_HOME/swarmy/share-identities.json`.
 pub fn room_identity(room_id: &str) -> String {
     let path = crate::paths::data_dir().join("share-identities.json");
     let mut map: std::collections::BTreeMap<String, String> =

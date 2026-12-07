@@ -24,13 +24,13 @@ cleanup() {
   fi
   if [ -n "${E2E_ARTIFACT_DIR:-}" ]; then
     tmux capture-pane -t "$E2E_SESSION" -e -p >"$E2E_ARTIFACT_DIR/terminal.ansi" 2>/dev/null || true
-    for log in "$E2E_TMP"/*/data/swarm/daemon.log; do
+    for log in "$E2E_TMP"/*/data/swarmy/daemon.log; do
       [ -f "$log" ] && cp "$log" "$E2E_ARTIFACT_DIR/$(basename "$(dirname "$(dirname "$(dirname "$log")")")").daemon.log"
     done
   fi
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   for who in friend host; do
-    pidfile="$E2E_TMP/$who/run/swarm/swarm.pid"
+    pidfile="$E2E_TMP/$who/run/swarmy/swarm.pid"
     [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null
   done
   rm -rf "$E2E_TMP"
@@ -41,11 +41,11 @@ trap cleanup EXIT
 e2e_use_binary || fail "could not prepare the Swarmy binary"
 
 for who in friend host; do
-  mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarm" "$E2E_TMP/$who/run" "$E2E_TMP/$who/repo"
+  mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarmy" "$E2E_TMP/$who/run" "$E2E_TMP/$who/repo"
   chmod 700 "$E2E_TMP/$who/run"
 done
 # Note: friend intentionally has NO config.toml yet (true first run!).
-cp "$E2E_ROOT/tests/e2e/config.test.toml" "$E2E_TMP/host/config/swarm/config.toml"
+cp "$E2E_ROOT/tests/e2e/config.test.toml" "$E2E_TMP/host/config/swarmy/config.toml"
 
 wait_tui() {
   local re="$1" t="${2:-10}" i=0
@@ -92,7 +92,7 @@ tmux send-keys -t "$E2E_SESSION" C-c
 sleep 0.4
 
 # Verify config.toml persisted all choices cleanly
-cfg="$E2E_TMP/friend/config/swarm/config.toml"
+cfg="$E2E_TMP/friend/config/swarmy/config.toml"
 grep -q 'handle = "friend_alex"' "$cfg" || fail "config.toml missing handle=friend_alex: $(cat "$cfg")"
 grep -q 'permission_policy = "ask"' "$cfg" || fail "config.toml missing permission_policy=ask: $(cat "$cfg")"
 

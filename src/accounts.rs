@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// File wrapper for `$XDG_DATA_HOME/swarm/accounts.toml`.
+/// File wrapper for `$XDG_DATA_HOME/swarmy/accounts.toml`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AccountsFile {
     #[serde(default)]
@@ -53,7 +53,7 @@ pub struct AccountInfo {
     pub status: AccountStatus,
     #[serde(default)]
     pub detail: Option<String>,
-    /// True when defined in `~/.config/swarm/config.toml` rather than `accounts.toml`.
+    /// True when defined in `~/.config/swarmy/config.toml` rather than `accounts.toml`.
     #[serde(default)]
     pub from_config: bool,
 }
@@ -326,7 +326,7 @@ pub fn is_quota_error(msg: &str) -> bool {
     PATTERNS.iter().any(|p| m.contains(p))
 }
 
-/// Read runtime-managed accounts from `$XDG_DATA_HOME/swarm/accounts.toml`.
+/// Read runtime-managed accounts from `$XDG_DATA_HOME/swarmy/accounts.toml`.
 pub fn load_managed() -> Result<Vec<AccountDef>> {
     load_managed_from(&paths::accounts_file())
 }
@@ -340,7 +340,7 @@ pub fn load_managed_from(path: &Path) -> Result<Vec<AccountDef>> {
     Ok(parsed.accounts)
 }
 
-/// Atomically write runtime-managed accounts to `$XDG_DATA_HOME/swarm/accounts.toml`.
+/// Atomically write runtime-managed accounts to `$XDG_DATA_HOME/swarmy/accounts.toml`.
 pub fn save_managed(accounts: &[AccountDef]) -> Result<()> {
     save_managed_to(&paths::accounts_file(), accounts)
 }

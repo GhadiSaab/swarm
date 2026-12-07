@@ -10,7 +10,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 clog="$E2E_TMP/coord.log"
 script_file="$E2E_TMP/coord_script.json"
 
@@ -142,7 +142,7 @@ wt1_new="$(status_of 1 workdir)"
 grep -qx "second_edit=ok" "$wt1_new/app.txt" || fail "follow-up edit missing in recreated worktree"
 
 # ---- Part 3d: Orphan directory sweep via `swarm ctl gc`
-orphan="$XDG_DATA_HOME/swarm/worktrees/999/stale-orphan"
+orphan="$XDG_DATA_HOME/swarmy/worktrees/999/stale-orphan"
 mkdir -p "$orphan"
 dd if=/dev/zero of="$orphan/junk.bin" bs=1024 count=256 2>/dev/null
 gc_orph="$(ctl gc)"

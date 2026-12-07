@@ -8,7 +8,7 @@ e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 flog="$E2E_TMP/fake.log"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 work="$E2E_TMP/work"; mkdir -p "$work"
 
 sed -i 's/^coordinator = "claude"/coordinator = "fake-coord"/' "$cfg"
@@ -56,8 +56,8 @@ jq -e '.id == "fake-dev-perso" and .default == false' "$E2E_TMP/add2.json" >/dev
   || fail "bad add2 json: $(cat "$E2E_TMP/add2.json")"
 
 # Isolated account homes exist with 0700 permissions
-[ -d "$XDG_DATA_HOME/swarm/accounts/fake-dev-work" ] || fail "missing isolated dir for fake-dev-work"
-[ -d "$XDG_DATA_HOME/swarm/accounts/fake-dev-perso" ] || fail "missing isolated dir for fake-dev-perso"
+[ -d "$XDG_DATA_HOME/swarmy/accounts/fake-dev-work" ] || fail "missing isolated dir for fake-dev-work"
+[ -d "$XDG_DATA_HOME/swarmy/accounts/fake-dev-perso" ] || fail "missing isolated dir for fake-dev-perso"
 
 # Live probe succeeds on fake-dev-perso
 swarm account probe fake-dev-perso --json | jq -e '.status == "ready"' >/dev/null \

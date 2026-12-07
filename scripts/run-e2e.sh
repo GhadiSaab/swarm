@@ -19,7 +19,7 @@ socket="$run/tmux"
 cleanup() {
   if [ -n "$tmux_bin" ]; then "$tmux_bin" -S "$socket" kill-server 2>/dev/null || true; fi
   # Scenarios install EXIT traps, but a killed scenario can leave a daemon behind.
-  for pidfile in "$run"/tmp/**/run/swarm/swarm.pid; do
+  for pidfile in "$run"/tmp/**/run/swarmy/swarm.pid; do
     if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")" 2>/dev/null || true; fi
   done
   rm -rf "$run"

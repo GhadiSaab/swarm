@@ -8,7 +8,7 @@ export LC_ALL=C.UTF-8
 e2e_setup
 
 fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 alive() { tmux has-session -t "$E2E_SESSION" 2>/dev/null && pgrep -f "swarm$" >/dev/null; }
 size() { tmux resize-window -t "$E2E_SESSION" -x "$1" -y "$2"; sleep 0.6; }
 

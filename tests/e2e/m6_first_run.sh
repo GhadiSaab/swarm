@@ -6,7 +6,7 @@ export LC_ALL=C.UTF-8
 . "$(dirname "$0")/lib.sh"
 e2e_setup
 
-cfg="$XDG_CONFIG_HOME/swarm/config.toml"
+cfg="$XDG_CONFIG_HOME/swarmy/config.toml"
 rm -f "$cfg"
 
 # a PATH where only some harness commands exist: claude, codex, copilot

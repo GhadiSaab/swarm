@@ -35,9 +35,9 @@ e2e_setup() {
   fi
   E2E_TMP="$(mktemp -d "${TMPDIR:-/tmp}/swarm-e2e.XXXXXX")"
   export XDG_DATA_HOME="$E2E_TMP/data" XDG_CONFIG_HOME="$E2E_TMP/config" XDG_RUNTIME_DIR="$E2E_TMP/run"
-  mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME/swarm" "$XDG_RUNTIME_DIR"
+  mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME/swarmy" "$XDG_RUNTIME_DIR"
   chmod 700 "$XDG_RUNTIME_DIR"
-  cp "$E2E_ROOT/tests/e2e/config.test.toml" "$XDG_CONFIG_HOME/swarm/config.toml"
+  cp "$E2E_ROOT/tests/e2e/config.test.toml" "$XDG_CONFIG_HOME/swarmy/config.toml"
   trap e2e_teardown EXIT
   e2e_use_binary || fail "could not prepare the Swarmy binary"
 }
@@ -96,10 +96,10 @@ e2e_teardown() {
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   # E2E_KEEP_LOG=<file>: keep the daemon log for debugging
   if [ -n "${E2E_KEEP_LOG:-}" ] && [ -f "${XDG_DATA_HOME:-/nonexistent}/swarm/daemon.log" ]; then
-    cp "$XDG_DATA_HOME/swarm/daemon.log" "$E2E_KEEP_LOG"
+    cp "$XDG_DATA_HOME/swarmy/daemon.log" "$E2E_KEEP_LOG"
   fi
-  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -f "$XDG_RUNTIME_DIR/swarm/swarm.pid" ]; then
-    kill "$(cat "$XDG_RUNTIME_DIR/swarm/swarm.pid")" 2>/dev/null
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -f "$XDG_RUNTIME_DIR/swarmy/swarm.pid" ]; then
+    kill "$(cat "$XDG_RUNTIME_DIR/swarmy/swarm.pid")" 2>/dev/null
   fi
   [ -n "${E2E_TMP:-}" ] && rm -rf "$E2E_TMP"
   return 0

@@ -97,7 +97,7 @@ swarmy ctl gc --strip-artifacts             # strip idle build caches & prune or
 
 ## Configuration
 
-`~/.config/swarm/config.toml` (everything is optional; defaults work out of the box):
+`~/.config/swarmy/config.toml` (everything is optional; defaults work out of the box):
 
 ```toml
 routing_rules = "heavy coding → codex; cheap lookups → copilot; planning and writing → claude; docs and research → agy"

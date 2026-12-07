@@ -106,10 +106,10 @@ Language: Rust over TypeScript (user's choice: single binary, Ratatui).
 - **One binary**, two modes: `swarm` (TUI; starts the daemon if it isn't
   running) and `swarm daemon`. Daemon outlives the TUI. A `systemd --user`
   unit is offered but not required.
-- **Store**: SQLite in `$XDG_DATA_HOME/swarm/` — projects, threads,
+- **Store**: SQLite in `$XDG_DATA_HOME/swarmy/` — projects, threads,
   messages/transcripts, harness session ids. Project memory as a markdown
   file per project in the same data dir (not inside the user's repo).
-- **Harness registry**: `$XDG_CONFIG_HOME/swarm/config.toml`, ships with the
+- **Harness registry**: `$XDG_CONFIG_HOME/swarmy/config.toml`, ships with the
   five harnesses above. Each entry: display name, ACP launch command,
   optional default model, color. Adding an ACP agent = adding an entry.
 - **Coordinator** = an ACP session on the default coordinator harness

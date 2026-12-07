@@ -36,14 +36,14 @@ cleanup() {
   fi
   if [ -n "${E2E_ARTIFACT_DIR:-}" ]; then
     tmux capture-pane -t "$E2E_SESSION" -e -p >"$E2E_ARTIFACT_DIR/terminal.ansi" 2>/dev/null || true
-    for log in "$E2E_TMP"/*/data/swarm/daemon.log; do
+    for log in "$E2E_TMP"/*/data/swarmy/daemon.log; do
       [ -f "$log" ] && cp "$log" "$E2E_ARTIFACT_DIR/$(basename "$(dirname "$(dirname "$(dirname "$log")")")").daemon.log"
     done
   fi
   tmux kill-session -t "$E2E_SESSION" 2>/dev/null
   [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null
   for who in alice bob; do
-    pidfile="$E2E_TMP/$who/run/swarm/swarm.pid"
+    pidfile="$E2E_TMP/$who/run/swarmy/swarm.pid"
     [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null
   done
   rm -rf "$E2E_TMP"
@@ -56,9 +56,9 @@ fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 
 # Set up two isolated user environments (Alice & Bob)
 for who in alice bob; do
-  mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarm" "$E2E_TMP/$who/run"
+  mkdir -p "$E2E_TMP/$who/data" "$E2E_TMP/$who/config/swarmy" "$E2E_TMP/$who/run"
   chmod 700 "$E2E_TMP/$who/run"
-  cp "$E2E_ROOT/tests/e2e/config.test.toml" "$E2E_TMP/$who/config/swarm/config.toml"
+  cp "$E2E_ROOT/tests/e2e/config.test.toml" "$E2E_TMP/$who/config/swarmy/config.toml"
 done
 
 alice_script="$E2E_TMP/alice_script.json"
@@ -88,7 +88,7 @@ JSON
 
 setup_cfg() {
   local who="$1" script="$2" clog="$3"
-  local cfg="$E2E_TMP/$who/config/swarm/config.toml"
+  local cfg="$E2E_TMP/$who/config/swarmy/config.toml"
   sed -i 's/^coordinator = "claude"/coordinator = "fake-lead"/' "$cfg"
   cat >> "$cfg" <<CFG
 
@@ -202,7 +202,7 @@ wait_cmd 25 '[ "$(alice_cmd ctl threads "$pid_a" --json | jq -r ".threads[] | se
 
 # Wait for Bob to receive `@alice#1` with `auth.rs` in changes and synced report
 bob_peer_check() {
-  python3 - "$E2E_TMP/bob/data/swarm/swarm.db" "$pid_b" <<'PY'
+  python3 - "$E2E_TMP/bob/data/swarmy/swarm.db" "$pid_b" <<'PY'
 import sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
 rows = con.execute(

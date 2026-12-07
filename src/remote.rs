@@ -1,10 +1,10 @@
 //! Remote / cloud / homelab harness support over SSH:
-//! - Persistent SSH ControlMaster multiplexing (`$XDG_RUNTIME_DIR/swarm/ssh/`)
+//! - Persistent SSH ControlMaster multiplexing (`$XDG_RUNTIME_DIR/swarmy/ssh/`)
 //! - Smart bidirectional workspace sync (`rsync --filter=:- .gitignore` with `tar` fallback)
 //! - Clean non-login remote PATH wrapper (avoids MOTD banners corrupting NDJSON streams)
 //! - Reverse Unix-socket MCP bridge (so remote threads & coordinators can call swarm tools)
 //! - Remote `swarm daemon` SSH Unix-socket tunnel (`swarm --remote <host>`)
-//! - Managed remote harness registry (`$XDG_DATA_HOME/swarm/remotes.toml`)
+//! - Managed remote harness registry (`$XDG_DATA_HOME/swarmy/remotes.toml`)
 use crate::config::{Config, HarnessDef, Protocol, RemoteHarnessDef};
 use crate::paths;
 use anyhow::{anyhow, bail, Context, Result};
