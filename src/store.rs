@@ -825,7 +825,7 @@ impl Store {
 }
 
 /// Persisted project-sharing configuration for a local project.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectShare {
     pub project_id: i64,
     /// `"direct"` (this daemon hosts the room), `"relay"` (created on a relay), or `"joined"` (joined an invite).
@@ -888,6 +888,25 @@ fn row_to_peer_thread(r: &rusqlite::Row) -> rusqlite::Result<PeerThread> {
 #[cfg(test)]
 mod tests {
     use super::Store;
+
+    #[test]
+    fn debug_redacts_room_key() {
+        let share = super::ProjectShare {
+            project_id: 1,
+            mode: "direct".into(),
+            room_id: "r".into(),
+            room_key: "SECRET-KEY".into(),
+            endpoint: "h:1".into(),
+            listen_port: None,
+            handle: "me".into(),
+            peer_id: "p".into(),
+            share_activity: false,
+            enabled: true,
+            created_at: 0,
+        };
+        let dbg = format!("{share:?}");
+        assert!(!dbg.contains("SECRET-KEY") && dbg.contains("<redacted>"), "{dbg}");
+    }
 
     #[test]
     fn refuses_newer_schema() {
@@ -1004,5 +1023,24 @@ mod tests {
         assert_eq!(n, vec![(1, 1), (3, 2)]);
         assert_eq!(s.thread_by_number(2, 1).unwrap().id, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl std::fmt::Debug for ProjectShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never print the room key: it is the only secret protecting a shared project
+        f.debug_struct("ProjectShare")
+            .field("project_id", &self.project_id)
+            .field("mode", &self.mode)
+            .field("room_id", &self.room_id)
+            .field("room_key", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("listen_port", &self.listen_port)
+            .field("handle", &self.handle)
+            .field("peer_id", &self.peer_id)
+            .field("share_activity", &self.share_activity)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .finish()
     }
 }

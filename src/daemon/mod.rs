@@ -1330,6 +1330,34 @@ fn set_mods(st: &State, project: Option<i64>, mods: Option<Vec<String>>) -> Resu
     mods_state_for(st, project)
 }
 
+/// Create the runtime dir (and its parent when it is our own `/tmp/swarm-<uid>` fallback) as
+/// 0700 and refuse a directory owned by someone else: whoever controls it controls the socket.
+fn secure_runtime_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = unsafe { libc::getuid() };
+    let mut chain = vec![dir.to_path_buf()];
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        if let Some(parent) = dir.parent() {
+            chain.insert(0, parent.to_path_buf());
+        }
+    }
+    for d in chain {
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&d) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e).with_context(|| format!("creating {}", d.display()));
+            }
+        }
+        let meta = std::fs::symlink_metadata(&d)?;
+        if !meta.is_dir() || meta.uid() != uid {
+            anyhow::bail!("{} is not a directory owned by you; refusing to put the daemon socket there", d.display());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// Log every panic (thread, location, backtrace) to stderr, which is the daemon log. A panic in a
 /// connection or agent task then leaves a trace instead of silently dropping that task.
 fn install_panic_logger() {
@@ -1345,7 +1373,7 @@ pub fn run() -> Result<()> {
     install_panic_logger();
     let sock = paths::socket();
     let rt_dir = paths::runtime_dir();
-    std::fs::create_dir_all(&rt_dir)?;
+    secure_runtime_dir(&rt_dir)?;
     // Exclusive lock held for the daemon's lifetime: only one daemon per runtime dir.
     let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(rt_dir.join("swarm.lock"))?;
     {
@@ -1368,6 +1396,10 @@ pub fn run() -> Result<()> {
     rt.block_on(async move {
         let lock = lock; // keep the flock until shutdown
         let listener = tokio::net::UnixListener::bind(&sock).context("binding socket")?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).context("restricting socket")?;
+        }
         std::fs::write(paths::pid_file(), std::process::id().to_string())?;
         let (bus, _) = broadcast::channel(4096);
         let st = Arc::new(State {
