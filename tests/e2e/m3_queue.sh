@@ -34,6 +34,13 @@ name = "Fake Slow"
 command = ["$fake"]
 color = "#aaaaaa"
 env = { FAKE_MODE = "echo", FAKE_NAME = "fake-slow", FAKE_DELAY = "3" }
+
+[[harnesses]]
+id = "fake-cancel"
+name = "Fake Cancel"
+command = ["$fake"]
+color = "#66cc99"
+env = { FAKE_MODE = "tools", FAKE_NAME = "fake-cancel" }
 CFG
 
 tui_start 120 45 "$work"
@@ -86,5 +93,29 @@ b="$(msgs | grep '^coordinator|' | grep -oE 'burst [0-9]' | tr '\n' ',')"
 n="$(msgs | grep -c '^user|')"
 [ "$n" -ge 9 ] || fail "expected >= 9 user messages, got $n"
 
+# 7. inside a thread: Ctrl+S ("send now") interrupts the running step and jumps ahead of queued messages
+swarm ctl send "$pid" 'CALL start_thread {"title":"Urgent lane","harness":"fake-cancel","task":"SLEEP 20\nSAY slow never"}' >/dev/null || fail "start Urgent lane"
+wait_cmd 10 '[ "$(ctl threads $pid | jq ".threads | length")" = 2 ]' || fail "thread #2 not created"
+wait_cmd 10 'ctl thread-messages "$pid" 2 | jq -e ".messages | any(.body | contains(\"SLEEP 20\"))" >/dev/null' || fail "thread #2 did not start"
+wait_for 'Started thread #2' 10 || fail "project pane did not show thread #2"
+wait_for 'Working…' 10 || fail "project pane did not show thread #2 working"
+# Open thread #2 in the TUI
+press S-Down
+wait_for 'esc interrupt' 10 || fail "thread #2 screen did not open"
+wait_for '◆ Urgent lane' 5 || fail "thread #2 title missing"
+wait_for 'send now' 5 || fail "send now hint missing in thread footer"
+# First queue a normal message with Enter, then send an urgent message now with Ctrl+S
+type_text 'SAY queued second'
+press Enter
+wait_for 'Message queued for "Urgent lane"' 10 || fail "queued note missing for Urgent lane"
+type_text 'SAY urgent first'
+press C-s
+wait_for '⚡ Sent now' 10 || fail "Sent now indicator missing in thread transcript"
+wait_cmd 15 'ctl thread-messages "$pid" 2 | jq -e ".messages | any(.role == \"thread\" and (.body | contains(\"queued second\")))" >/dev/null' \
+  || fail "queued message never finished after urgent preemption: $(ctl thread-messages "$pid" 2)"
+order_now="$(ctl thread-messages "$pid" 2 | jq -r '.messages[] | select(.role == "thread") | .body' | grep -oE 'slow never|urgent first|queued second' | tr '\n' ',')"
+[ "$order_now" = "urgent first,queued second," ] || fail "urgent Ctrl+S did not preempt active+queued turns: $order_now"
+
+press Escape; wait_for 'Urgent lane' 5 || true
 press Escape; wait_for 'your projects' 10 || fail "Esc did not go Home"
 echo "PASS m3_queue"

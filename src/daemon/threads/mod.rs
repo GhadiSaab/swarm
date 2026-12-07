@@ -10,7 +10,9 @@ mod runner;
 mod workspace;
 
 pub use gc::gc;
-pub use runner::{ask_coordinator, last_report, message, message_from_thread, message_from_user};
+pub use runner::{
+    ask_coordinator, last_report, message, message_from_thread, message_from_user, message_from_user_now,
+};
 pub use workspace::{apply, cleanup_merged, diff_text, open_pr};
 
 use super::{coordinator, worktree, State};
@@ -33,7 +35,7 @@ pub(super) const IDLE_STOP: Duration = coordinator::IDLE_STOP;
 /// Reports handed to the coordinator are kept up to this many characters (the chat keeps all).
 pub(super) const REPORT_TO_COORDINATOR: usize = 32_000;
 /// Shown when a follow-up message is injected live mid-turn.
-use crate::protocol::STEERED_NOTE;
+use crate::protocol::{SENT_NOW_NOTE, STEERED_NOTE};
 /// Error text of a turn the user interrupted with Esc.
 pub const INTERRUPTED: &str = "interrupted by you";
 
@@ -56,6 +58,8 @@ pub enum Delivery {
     Steered,
     /// Thread was busy; queued behind the active turn (shown immediately in the thread transcript).
     Queued,
+    /// Thread was busy; interrupted the active turn and jumped to the front of the queue.
+    Preempted,
 }
 
 #[derive(Default)]
@@ -102,6 +106,8 @@ pub(super) struct Slot {
     pub(super) interrupted: std::sync::atomic::AtomicBool,
     /// the interrupt is part of an in-place model/harness switch: end the turn quietly
     pub(super) switching: std::sync::atomic::AtomicBool,
+    /// the interrupt came from an urgent user "send now": run the queued front turn immediately
+    pub(super) preempting: std::sync::atomic::AtomicBool,
     /// the interrupt came from the token guardrail (`[budget] pause_tokens`)
     pub(super) budget_paused: std::sync::atomic::AtomicBool,
     /// broadcasts that arrived while the thread was idle: read at the start of its next turn
@@ -333,6 +339,8 @@ pub struct StartOpts {
     pub plan: bool,
     /// board task (number) this thread starts on
     pub task_number: Option<i64>,
+    /// existing branch (local or origin/<branch>) to start from and push PR/MR updates back to
+    pub branch: Option<String>,
 }
 
 /// Create a thread and start its first turn with `task`, sent by `from` (the
@@ -349,6 +357,10 @@ pub fn start(
     from: Role,
     opts: StartOpts,
 ) -> Result<Thread> {
+    let target_branch = match opts.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(raw) => Some(worktree::normalize_branch_name(raw).ok_or_else(|| anyhow!("invalid branch name `{raw}`"))?),
+        None => None,
+    };
     let title = title.trim();
     let task = task.trim();
     if title.is_empty() {
@@ -442,7 +454,14 @@ pub fn start(
         (p.name, p.folder)
     };
     let wt_cfg = st.cfg().worktrees.clone();
-    let mut prepared = worktree::prepare(project, &project_name, &folder, number, title, readonly, wt_cfg.max_copy_mb);
+    let mut prepared = worktree::prepare_with(
+        project,
+        &project_name,
+        &folder,
+        number,
+        title,
+        worktree::PrepareOpts { readonly, from_branch: target_branch.as_deref(), max_copy_mb: wt_cfg.max_copy_mb },
+    );
     let mut fallback_note = None;
     if let Err(e) = &prepared {
         if wt_cfg.zero_copy_fallback && e.downcast_ref::<worktree::TooLargeToCopy>().is_some() {
@@ -468,6 +487,9 @@ pub fn start(
         Ok(wd) => {
             workdir_note = wd.note().map(str::to_owned);
             st.db().assign_workspace(id, &wd, now())?;
+            if let Some(ref tb) = target_branch {
+                st.db().set_thread_target_branch(id, Some(tb), now())?;
+            }
             missing
         }
         Err(e) => missing.or(Some(format!("couldn't set up a separate copy of the project: {e:#}"))),
@@ -1393,6 +1415,7 @@ mod tests {
             plan_mode: false,
             plan_state: None,
             pr_url: None,
+            target_branch: None,
             task_id: None,
             budget_state: 0,
             budget_base: 0,

@@ -347,10 +347,9 @@ pub fn preamble_notes(active: &[ModId]) -> String {
         match m {
             ModId::Rtk if matches!(check_status(ModId::Rtk), ModStatus::Ready { .. }) => {
                 notes.push(
-                    "Token-saver mod `rtk` is active (git status/log/diff, cargo test/build/clippy, pytest, \
-                     and gh views are auto-proxied; also prefix `ls`, `find`, `tree`, `grep`/`rg`, and `npm`/`pnpm` \
-                     commands with `rtk` like `rtk ls`, `rtk find`, `rtk grep`) for noise-filtered output with \
-                     all errors preserved."
+                    "Token-saver mod `rtk` is active. Common test, build, and git commands are auto-proxied. \
+                     Standalone `rg`, `grep`, `find`, and `ls` can also be auto-proxied in local shells; \
+                     use `rtk tree` for compact directory trees."
                         .to_string(),
                 );
             }
@@ -405,8 +404,8 @@ pub fn full_token_saver_bundle() -> Vec<String> {
 
 /// Create (or refresh) a lightweight PATH shim directory under `$XDG_DATA_HOME/swarm/shims/rtk`
 /// that auto-proxies safe noisy read/test subcommands (`git`, `cargo`, `pytest`, `gh`, `npm`,
-/// `pnpm`, `vitest`, `jest`, `tsc`, `docker`) through `rtk` even when an agent forgets to prefix
-/// `rtk` or passes leading flags like `git --no-pager` / `git -C <dir>`.
+/// `pnpm`, `vitest`, `jest`, `tsc`, `docker`, `rg`, `grep`, `find`, `ls`) through `rtk`
+/// even when an agent forgets the prefix or passes leading flags like `git --no-pager`.
 /// Script-oriented / mutating subcommands (`git commit`, `--porcelain`, `--json`, etc.) pass
 /// straight through to the real binary untouched. Returns `Some(shim_dir)` when `rtk` is active.
 pub fn ensure_rtk_shim_dir(active: &[ModId], is_remote: bool) -> Option<PathBuf> {
@@ -429,13 +428,13 @@ fn write_rtk_shims(dir: &Path, rtk_bin: &Path) -> bool {
          SHIM_DIR='{dir_s}'\n\
          RTK_BIN='{rtk_s}'\n\
          NEW_PATH=\"\"\n\
-         OLD_IFS=\"$IFS\"; IFS=\":\"\n\
-         for d in $PATH; do\n\
+         rest=\"${{PATH-}}:\"\n\
+         while [ -n \"$rest\" ]; do\n\
+           d=\"${{rest%%:*}}\"; rest=\"${{rest#*:}}\"\n\
            [ \"$d\" = \"$SHIM_DIR\" ] && continue\n\
-           NEW_PATH=\"${{NEW_PATH:+$NEW_PATH:}}$d\"\n\
+           NEW_PATH=\"$NEW_PATH$d:\"\n\
          done\n\
-         IFS=\"$OLD_IFS\"\n\
-         export PATH=\"$NEW_PATH\"\n"
+         export PATH=\"${{NEW_PATH%:}}\"\n"
     );
 
     let git_shim = format!(
@@ -582,6 +581,95 @@ fn write_rtk_shims(dir: &Path, rtk_bin: &Path) -> bool {
          SWARM_RTK_ACTIVE=1 exec \"$RTK_BIN\" docker \"$@\"\n"
     );
 
+    // A shell's pipeline and the harness's output capture are both pipes. Only use
+    // RTK when the output is a terminal or the pipe belongs to the harness itself.
+    let display_header = format!(
+        "{header}{}",
+        r#"display_output() {
+  [ -t 1 ] && return 0
+  case "${SWARM_RTK_CAPTURE_PID:-}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ -p /proc/$$/fd/1 ] || return 1
+  for fd in /proc/"$SWARM_RTK_CAPTURE_PID"/fd/*; do
+    case "${fd##*/}" in 0|1|2) continue ;; esac
+    [ /proc/$$/fd/1 -ef "$fd" ] && return 0
+  done
+  return 1
+}
+"#
+    );
+    let display_shim = |name: &str, check: &str, extra_args: &str| {
+        format!(
+            r#"{display_header}if [ -n "${{SWARM_RTK_ACTIVE:-}}" ] || [ ! -x "$RTK_BIN" ] || ! display_output; then
+  exec {name} "$@"
+fi
+{check}
+can_filter "$@" || exec {name} "$@"
+SWARM_RTK_ACTIVE=1 exec "$RTK_BIN" {name}{extra_args} "$@"
+"#
+        )
+    };
+    // Only allow search flags whose output RTK can summarize as match lines.
+    // Keep searches reading stdin and config-defined output formats native.
+    let search_check = |short_flags: &str, extra_flags: &str, config_var: &str| {
+        format!(
+            r#"can_filter() {{
+  [ -z "${{{config_var}:-}}" ] || return 1
+  [ "$#" -gt 0 ] || return 1
+  operands=0
+  explicit_pattern=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      {extra_flags}
+      -e|--regexp) [ "$#" -ge 2 ] || return 1; explicit_pattern=1; shift ;;
+      --regexp=*) explicit_pattern=1 ;;
+      --ignore-case|--fixed-strings|--line-number|--with-filename|--invert-match|--word-regexp) ;;
+      -|--*) return 1 ;;
+      -*) case "${{1#-}}" in *[!{short_flags}]*) return 1 ;; esac ;;
+      *) operands=$((operands + 1)) ;;
+    esac
+    shift
+  done
+  if [ "$((operands + explicit_pattern))" -lt 2 ]; then
+    [ ! -p /dev/stdin ] && [ ! -f /dev/stdin ] && [ ! -S /dev/stdin ] || return 1
+  fi
+}}
+"#
+        )
+    };
+    let rg_check = search_check(
+        "inFHvwxS",
+        "-g|--glob|-t|--type|-T|--type-not) [ \"$#\" -ge 2 ] || return 1; shift ;;\n      \
+         -g?*|--glob=*|--type=*|--type-not=*|--hidden|--no-ignore|--smart-case|-u|-uu|-uuu) ;;",
+        "RIPGREP_CONFIG_PATH",
+    );
+    let grep_check =
+        search_check("EinFHvwxrR", "--include=*|--exclude=*|--exclude-dir=*|--recursive) ;;", "GREP_OPTIONS");
+    let find_check = r#"can_filter() {
+  if [ "$#" -gt 0 ]; then
+    case "$1" in -*|'!'|'('|')'|',') return 1 ;; esac
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    shift
+  fi
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -name|-iname|-type|-maxdepth|-mindepth) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+"#;
+    let ls_check = r#"can_filter() {
+  for arg in "$@"; do
+    case "$arg" in
+      --all|--almost-all|--human-readable|--recursive) ;;
+      -|--*) return 1 ;;
+      -*) case "${arg#-}" in *[!aAlhR]*) return 1 ;; esac ;;
+    esac
+  done
+}
+"#;
     let shims = [
         ("git", git_shim),
         ("cargo", cargo_shim),
@@ -593,6 +681,11 @@ fn write_rtk_shims(dir: &Path, rtk_bin: &Path) -> bool {
         ("jest", jest_shim),
         ("tsc", tsc_shim),
         ("docker", docker_shim),
+        ("rg", display_shim("rg", &rg_check, "")),
+        ("grep", display_shim("grep", &grep_check, "")),
+        // Explicit -P selects native traversal in RTK, preserving hidden and ignored files.
+        ("find", display_shim("find", find_check, " -P")),
+        ("ls", display_shim("ls", ls_check, "")),
     ];
     for (name, body) in shims {
         let p = dir.join(name);

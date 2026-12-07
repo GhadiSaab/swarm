@@ -566,6 +566,26 @@ fn is_safe_readonly_segment(words: &[String]) -> bool {
             }),
             _ => false,
         },
+        "glab" => match args.first().map(String::as_str) {
+            Some("mr") => {
+                matches!(args.get(1).map(String::as_str), Some("view" | "list" | "ls" | "diff" | "note" | "notes") if args.get(1).map(String::as_str) != Some("note"))
+            }
+            Some("issue") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "ls")),
+            Some("ci") => matches!(args.get(1).map(String::as_str), Some("status" | "view" | "list" | "get" | "trace")),
+            Some("repo") => matches!(args.get(1).map(String::as_str), Some("view" | "list" | "search")),
+            Some("release") => matches!(args.get(1).map(String::as_str), Some("view" | "list")),
+            Some("auth") => matches!(args.get(1).map(String::as_str), Some("status")),
+            // `glab api` reads only: no method override, no request fields/body
+            Some("api") => !args[1..].iter().any(|a| {
+                matches!(a.as_str(), "-X" | "--method" | "-f" | "-F" | "--field" | "--raw-field" | "--input")
+                    || a.starts_with("-X")
+                    || a.starts_with("--method=")
+                    || a.starts_with("--field=")
+                    || a.starts_with("--raw-field=")
+                    || a.starts_with("--input=")
+            }),
+            _ => false,
+        },
         "cargo" => matches!(args.first().map(String::as_str), Some("metadata" | "tree" | "pkgid")),
         _ => false,
     }
@@ -792,6 +812,11 @@ mod tests {
             "git status; git log --oneline -n 5",
             "gh api repos/o/r/issues --jq '.[].title'",
             "gh auth status",
+            "glab mr view 96",
+            "glab mr diff 96",
+            "glab ci view",
+            "glab api projects/1/merge_requests/96",
+            "glab auth status",
             "git stash list && git worktree list",
             "git config --get remote.origin.url",
             "cat Cargo.toml 2>&1 | head -n 20",
@@ -802,6 +827,10 @@ mod tests {
         for c in [
             "gh api -X DELETE repos/o/r",
             "gh api repos/o/r/issues -f title=x",
+            "glab mr merge 96",
+            "glab mr note 96 -m hi",
+            "glab api -X POST projects/1/merge_requests/96/notes",
+            "glab api projects/1/merge_requests/96 -f state_event=close",
             "git stash drop",
             "git config user.name x",
             "ls; rm -rf .",

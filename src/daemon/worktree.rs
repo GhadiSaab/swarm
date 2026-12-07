@@ -262,6 +262,36 @@ pub fn slug(s: &str) -> String {
     }
 }
 
+/// Normalize a user- or LLM-provided git branch name (strips `refs/heads/`, `refs/remotes/origin/`,
+/// or `origin/`), returning `None` if empty or invalid.
+pub fn normalize_branch_name(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in ["refs/heads/", "refs/remotes/origin/", "origin/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    if s.is_empty()
+        || s == "HEAD"
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("..")
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Options for preparing an isolated (or read-only) thread workspace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrepareOpts<'a> {
+    pub readonly: bool,
+    pub from_branch: Option<&'a str>,
+    pub max_copy_mb: u64,
+}
+
 /// Set up where thread `number` ("title") of project `project_id` works.
 /// `readonly` threads work in the project folder itself.
 /// `max_copy_mb` caps non-git plain folder copies (0 = unlimited).
@@ -274,13 +304,59 @@ pub fn prepare(
     readonly: bool,
     max_copy_mb: u64,
 ) -> Result<Workdir> {
-    if readonly {
+    prepare_with(
+        project_id,
+        project_name,
+        folder,
+        number,
+        title,
+        PrepareOpts { readonly, from_branch: None, max_copy_mb },
+    )
+}
+
+/// Resolve the starting commit SHA for an existing local or remote branch `target`.
+fn resolve_branch_start(top: &Path, target: &str) -> Result<String> {
+    let _ = git(top, &["fetch", "-q", "origin", target]);
+    let local_ref = format!("refs/heads/{target}");
+    let remote_ref = format!("refs/remotes/origin/{target}");
+    let local = git(top, &["rev-parse", "--verify", "--quiet", &local_ref]).ok();
+    let remote = git(top, &["rev-parse", "--verify", "--quiet", &remote_ref]).ok();
+    match (local, remote) {
+        (Some(l), Some(r)) => {
+            if git_ok(top, &["merge-base", "--is-ancestor", &r, &l]) {
+                Ok(l)
+            } else {
+                Ok(r)
+            }
+        }
+        (Some(l), None) => Ok(l),
+        (None, Some(r)) => Ok(r),
+        (None, None) => git(top, &["rev-parse", "--verify", "--quiet", target])
+            .map_err(|_| anyhow!("branch `{target}` was not found locally or on origin")),
+    }
+}
+
+/// Like `prepare`, optionally starting the worktree from an existing branch (`opts.from_branch`,
+/// e.g. an open PR/MR branch) instead of local `HEAD`.
+pub fn prepare_with(
+    project_id: i64,
+    project_name: &str,
+    folder: &Path,
+    number: i64,
+    title: &str,
+    opts: PrepareOpts<'_>,
+) -> Result<Workdir> {
+    if opts.readonly {
         return Ok(Workdir {
             project: project_id,
             path: folder.to_path_buf(),
             workspace: WorkspaceKind::ReadOnly,
             note: None,
         });
+    }
+    let target_branch = opts.from_branch.and_then(normalize_branch_name);
+    if opts.from_branch.is_some_and(|raw| !raw.trim().is_empty()) && target_branch.is_none() {
+        bail!("invalid git branch name `{}`", opts.from_branch.unwrap_or_default().trim());
     }
     let base_dest =
         crate::paths::worktrees_dir().join(project_id.to_string()).join(format!("{number}-{}", slug(title)));
@@ -303,8 +379,19 @@ pub fn prepare(
         let rel = rel_to(folder, t);
         rel.as_os_str().is_empty() || git(t, &["ls-files", "--", &rel.to_string_lossy()]).is_ok_and(|o| !o.is_empty())
     });
+    if target_branch.is_some() && !(top.as_ref().is_some_and(|_| tracked) && head.is_some()) {
+        bail!(
+            "cannot start from branch `{}`: {} is not a tracked git repository",
+            target_branch.unwrap_or_default(),
+            folder.display()
+        );
+    }
     match (top.filter(|_| tracked), head) {
         (Some(top), Some(head)) => {
+            let start_sha = match target_branch.as_deref() {
+                Some(tb) => resolve_branch_start(&top, tb)?,
+                None => head,
+            };
             let base_branch = format!("swarm/{}/{}", slug(project_name), slug(title));
             let mut branch = base_branch.clone();
             if git_ok(&top, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) {
@@ -316,14 +403,17 @@ pub fn prepare(
                 }
             }
             let d = dest.to_string_lossy().to_string();
-            git(&top, &["worktree", "add", "-q", "-b", &branch, &d, &head])?;
+            git(&top, &["worktree", "add", "-q", "-b", &branch, &d, &start_sha])?;
+            let note = target_branch.map(|tb| {
+                format!("Worktree branch `{branch}` started from `{tb}` (open_pr pushes updates back to `{tb}`).")
+            });
             // a project folder below the repo root runs at the same place in the worktree
             let rel = rel_to(folder, &top);
             Ok(Workdir {
                 project: project_id,
                 path: dest.join(rel),
-                workspace: WorkspaceKind::Git { branch, base: head },
-                note: None,
+                workspace: WorkspaceKind::Git { branch, base: start_sha },
+                note,
             })
         }
         _ => {
@@ -337,7 +427,7 @@ pub fn prepare(
                     folder.display()
                 );
             }
-            let limit_bytes = max_copy_mb.saturating_mul(1024 * 1024);
+            let limit_bytes = opts.max_copy_mb.saturating_mul(1024 * 1024);
             // Measure full copy size (excluding SKIP + SYMLINK_DIRS) first; switch to hybrid mode
             // (symlinking heavy media/binary/model files >=128KB and any file >=5MB) whenever the
             // folder is > 64 MB or exceeds `max_copy_mb`.
@@ -352,7 +442,7 @@ pub fn prepare(
                     folder.display(),
                     format_bytes(planned_copy_bytes),
                     format_bytes(linked_bytes),
-                    max_copy_mb
+                    opts.max_copy_mb
                 ))
                 .into());
             }
@@ -455,6 +545,32 @@ fn rel_to(folder: &Path, top: &Path) -> PathBuf {
     }
 }
 
+/// If the branch was rebased inside its worktree (`stored_base` is no longer an ancestor
+/// of `HEAD`), fall back to its merge-base with the upstream default branch so diffs only
+/// reflect this branch's changes rather than intervening commits on `main`.
+fn resolve_review_base(top: &Path, stored_base: &str) -> String {
+    if git_ok(top, &["merge-base", "--is-ancestor", stored_base, "HEAD"]) {
+        return stored_base.to_string();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(def) = default_branch(top) {
+        candidates.push(format!("refs/remotes/origin/{def}"));
+        candidates.push(format!("refs/heads/{def}"));
+    }
+    for name in ["main", "master"] {
+        candidates.push(format!("refs/remotes/origin/{name}"));
+        candidates.push(format!("refs/heads/{name}"));
+    }
+    for cand in candidates {
+        if let Ok(mb) = git(top, &["merge-base", "HEAD", &cand]) {
+            if !mb.is_empty() {
+                return mb;
+            }
+        }
+    }
+    stored_base.to_string()
+}
+
 /// The files the thread changed so far.
 pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
     match wd.kind() {
@@ -462,10 +578,11 @@ pub fn diff(wd: &Workdir) -> Result<Vec<FileDiff>> {
         Kind::Git => {
             let base = wd.base().ok_or_else(|| anyhow!("no base commit"))?;
             let top = wd.git_root()?;
+            let base = resolve_review_base(&top, base);
             // staging in the thread's own worktree is harmless and lets untracked files count
             git(&top, &["add", "-A"])?;
-            let stat = git(&top, &["diff", "--cached", "--numstat", base])?;
-            let names = git(&top, &["diff", "--cached", "--name-status", base])?;
+            let stat = git(&top, &["diff", "--cached", "--numstat", &base])?;
+            let names = git(&top, &["diff", "--cached", "--name-status", &base])?;
             let kinds: BTreeMap<String, Change> = names
                 .lines()
                 .filter_map(|l| {
@@ -709,6 +826,25 @@ pub fn current_branch(folder: &Path) -> Option<String> {
     git(folder, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|b| b != "HEAD")
 }
 
+/// The repository's default integration branch (`main`, `master`, or `origin/HEAD` target).
+pub fn default_branch(folder: &Path) -> Option<String> {
+    if let Ok(sym) = git(folder, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        if let Some(b) = sym.strip_prefix("origin/") {
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    for cand in ["main", "master"] {
+        if git_ok(folder, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{cand}")])
+            || git_ok(folder, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{cand}")])
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 /// Never copied, symlinked, listed, or applied: repo internals and pure build-output caches.
 const SKIP: &[&str] =
     &[".git", "target", "__pycache__", ".next", ".nuxt", ".turbo", ".cache", ".gradle", "dist", "output", "dl"];
@@ -881,9 +1017,10 @@ pub fn unified_diff(wd: &Workdir, project_folder: &Path, max_chars: usize) -> Re
             }
             let base = wd.base().ok_or_else(|| anyhow!("no base commit"))?;
             let top = wd.git_root()?;
+            let base = resolve_review_base(&top, base);
             git(&top, &["add", "-A"])?;
-            let stat = git(&top, &["diff", "--cached", "--stat", base])?;
-            let body = git(&top, &["diff", "--cached", "--no-color", "-U3", base])?;
+            let stat = git(&top, &["diff", "--cached", "--stat", &base])?;
+            let body = git(&top, &["diff", "--cached", "--no-color", "-U3", &base])?;
             if stat.trim().is_empty() && body.trim().is_empty() {
                 return Ok("(no changes)".to_string());
             }
@@ -1347,5 +1484,85 @@ mod tests {
         assert!(git(&wt, &["status", "--porcelain"]).unwrap().is_empty());
         remove(&wd.writable().unwrap(), &repo, false).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_branch_name_handles_prefixes_and_invalid_inputs() {
+        assert_eq!(normalize_branch_name("fix/issue-41").as_deref(), Some("fix/issue-41"));
+        assert_eq!(normalize_branch_name("origin/fix/issue-41").as_deref(), Some("fix/issue-41"));
+        assert_eq!(normalize_branch_name("refs/heads/main").as_deref(), Some("main"));
+        assert_eq!(normalize_branch_name("  "), None);
+        assert_eq!(normalize_branch_name("-bad"), None);
+        assert_eq!(normalize_branch_name("a..b"), None);
+    }
+
+    #[test]
+    fn prepare_with_target_branch_handles_checked_out_branch_and_rebase_diff() -> Result<()> {
+        let root = mk_temp_dir("target-branch");
+        let bare = root.join("origin.git");
+        let repo = root.join("repo");
+        let other = root.join("other");
+        std::fs::create_dir_all(&bare)?;
+        git(&bare, &["init", "-q", "--bare", "-b", "main"])?;
+
+        git(&root, &["clone", "-q", bare.to_string_lossy().as_ref(), repo.to_string_lossy().as_ref()])?;
+        git(&repo, &["config", "user.email", "t@example.com"])?;
+        git(&repo, &["config", "user.name", "Tester"])?;
+        std::fs::write(repo.join("base.txt"), "base-v1\n")?;
+        git(&repo, &["add", "-A"])?;
+        git(&repo, &["commit", "-qm", "init"])?;
+        git(&repo, &["branch", "-M", "main"])?;
+        git(&repo, &["push", "-q", "-u", "origin", "main"])?;
+
+        // Create and push existing PR/MR branch, leaving it checked out in `repo`
+        git(&repo, &["checkout", "-qb", "fix/mr-96"])?;
+        std::fs::write(repo.join("feat.txt"), "mr-v1\n")?;
+        git(&repo, &["add", "-A"])?;
+        git(&repo, &["commit", "-qm", "feat v1"])?;
+        git(&repo, &["push", "-q", "-u", "origin", "fix/mr-96"])?;
+
+        // Advance origin/main concurrently from another clone
+        git(&root, &["clone", "-q", bare.to_string_lossy().as_ref(), other.to_string_lossy().as_ref()])?;
+        git(&other, &["config", "user.email", "o@example.com"])?;
+        git(&other, &["config", "user.name", "Other"])?;
+        git(&other, &["checkout", "-q", "main"])?;
+        std::fs::write(other.join("base.txt"), "base-v2\n")?;
+        git(&other, &["add", "-A"])?;
+        git(&other, &["commit", "-qm", "upstream main commit"])?;
+        git(&other, &["push", "-q", "origin", "main"])?;
+        git(&repo, &["fetch", "-q", "origin", "main"])?;
+
+        let wd = prepare_with(
+            99905,
+            "mr-target",
+            &repo,
+            1,
+            "Rebase MR 96",
+            PrepareOpts { readonly: false, max_copy_mb: 500, from_branch: Some("fix/mr-96") },
+        )?;
+        assert_eq!(wd.kind(), Kind::Git);
+        assert_ne!(wd.branch(), Some("fix/mr-96"));
+        assert_eq!(std::fs::read_to_string(wd.path().join("feat.txt"))?, "mr-v1\n");
+
+        // Rebase onto origin/main inside the worktree and add a review fix
+        git(wd.path(), &["rebase", "-q", "origin/main"])?;
+        std::fs::write(wd.path().join("feat.txt"), "mr-v2\n")?;
+        git(wd.path(), &["add", "-A"])?;
+        git(wd.path(), &["commit", "-qm", "review fix"])?;
+
+        let summary = diff(&wd)?;
+        assert!(summary.iter().any(|f| f.path == Path::new("feat.txt")), "expected feat.txt in diff: {summary:?}");
+        assert!(
+            !summary.iter().any(|f| f.path == Path::new("base.txt")),
+            "rebased main commit leaked into diff: {summary:?}"
+        );
+
+        let udiff = unified_diff(&wd, &repo, 16_000)?;
+        assert!(udiff.contains("mr-v2"), "expected feature change in unified_diff:\n{udiff}");
+        assert!(!udiff.contains("base-v2"), "rebased main commit leaked into unified_diff:\n{udiff}");
+
+        remove(&wd.writable().context("missing writable workspace")?, &repo, true)?;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

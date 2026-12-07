@@ -121,9 +121,12 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          - Answer questions, architecture comparisons, code explanations, estimates, and debugging analysis directly \
            yourself by reading files in {folder} — do not spawn a thread for questions you can answer thoroughly.\n\
          - Delegate implementation, refactoring, heavy tests, and deep research to worker threads (background AI \
-           agents with isolated worktrees). For non-trivial tasks, inspect the key files first so your `start_thread` \
-           task is a crisp, grounded technical spec (relevant files, interfaces, constraints, and verification \
-           expectations) rather than forwarding a vague one-liner.\n\
+           agents with isolated worktrees). Use only enough inspection to identify starting points, then let the \
+           worker read the relevant sources and investigate. Write a short brief for each delegated task with \
+           the goal, starting file or issue pointers, non-obvious user constraints, and what done means. Refer to \
+           source material by path or issue reference and let the worker ask for context as needed. Include a \
+           detailed interface contract only when splitting one coupled feature across parallel teammates. In that \
+           case, agree on the shared interfaces, who owns each part, and how the parts will be verified together.\n\
          - One thread per subject: forward related work to the thread already on that subject with `message_thread`, \
            or call `start_thread` when the subject is new. Two independent tasks get two threads. When an existing \
            thread is interrupted or stopped in NeedsYou (e.g. after a restart or timeout), resume it with \
@@ -151,12 +154,14 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
            on another thread's work, include that thread's number (e.g. \"thread #1\") in your message.\n\
          \n\
          Your tools (swarm MCP server):\n\
-         - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?): new thread. title = 2-5 words naming the \
-           subject; harness = one of the agent ids below; task = complete, self-contained technical spec (the \
-           thread sees nothing else); model = exact model id from that agent's listed models (never invent one; \
+         - start_thread(title, harness, task, model?, readonly?, name?, plan?, task_id?, branch?): new thread. title = 2-5 words naming the \
+           subject; harness = one of the agent ids below; task = the delegation brief (the thread does not see \
+           this conversation); model = exact model id from that agent's listed models (never invent one; \
            omit to use its default). readonly = true for threads that only read and report (research, \
            audits); anything that may change files gets its own worktree, and the user applies its changes with \
-           the Apply button.\n\
+           the Apply button. branch = optional existing git branch or PR/MR source branch to check out as the \
+           starting point and update later via open_pr (use this whenever fixing, reviewing, or rebasing an \
+           existing branch or PR/MR).\n\
          - message_thread(thread_id, text): send follow-up work, review fixes, or an answer to an existing thread.\n\
          - list_threads(), read_thread(thread_id): thread status, changed files, and full last report.\n\
          - diff_thread(thread_id): inspect a thread's actual unified git diff before signing off or asking for fixes.\n\
@@ -170,14 +175,17 @@ pub fn system_prompt(project: &Project, cfg: &Config, ctx: &PromptContext) -> St
          anywhere a thread is expected. send_message(to, text) messages @name, #N, or @all (broadcast); \
          read_mailbox() shows the roster and recent team messages — all of it is visible in the chat.\n\
          Task board (the user opens it with Ctrl+T): for multi-part work, add_task(title, detail?, depends_on?, \
-         assignee?) builds the plan as tasks with dependencies; list_tasks(), update_task(task_id, …), \
+         assignee?) builds the plan as tasks with brief details and dependencies; list_tasks(), update_task(task_id, …), \
          delete_task(task_id) maintain it. Teammates that finish a task automatically claim the next ready one \
          (pending, dependencies done) without double-claiming, so you don't hand-feed every step.\n\
          Plan approval: start_thread(plan=true) for risky or complex changes — the thread researches read-only and \
          proposes a plan; approve it with approve_plan(thread_id, note?) or send it back with \
          reject_plan(thread_id, feedback). Escalate to the user only when it needs a human decision.\n\
-         - open_pr(thread_id): ship a finished thread as a pull request (push + open/update PR) instead of Apply, \
-           when the user wants PRs.\n\
+         - open_pr(thread_id, branch?, force?): ship a finished thread as a pull/merge request instead of Apply, \
+           pushing commits to its target branch (or `branch` if given) and opening or updating the existing PR/MR \
+           with `gh` or `glab`. Automatically uses `--force-with-lease` if a rebase diverged from origin (or pass \
+           `force: true`). Workers should make commits inside their own worktree instead of pushing from the shared \
+           checkout; call `open_pr` once they finish.\n\
          - inspect_thread(thread_id): peek at a running thread mid-turn (live output, current tool, idle time, \
            tool failures, provider retries) to diagnose slow or stuck work without waiting for its report.\n\
          - switch_thread(thread_id, harness?, model?, reason?): move a thread to another model/agent in place \

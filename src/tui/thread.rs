@@ -58,6 +58,8 @@ pub enum Action {
     None,
     Back,
     Send(String),
+    /// Ctrl+S / Ctrl+Enter: jump ahead of any queued turns and interrupt the running step.
+    SendNow(String),
     Slash(&'static str),
     /// allow (true) or deny the waiting permission request
     Answer(bool),
@@ -290,6 +292,19 @@ impl ThreadScreen {
             self.slash.on_input_changed(&t);
             return Action::None;
         }
+        let send_now_key = (k.code == KeyCode::Enter && k.modifiers.contains(KeyModifiers::CONTROL))
+            || (k.code == KeyCode::Char('s') && k.modifiers.contains(KeyModifiers::CONTROL));
+        if send_now_key {
+            let text = self.input.text();
+            if !text.trim().is_empty() {
+                self.input.clear();
+                self.slash.reset();
+                self.interrupt_sent = false;
+                self.log.follow();
+                return Action::SendNow(text.trim().to_string());
+            }
+            return Action::None;
+        }
         let working = self.thread.as_ref().is_some_and(|t| t.status == ThreadStatus::Working);
         if k.code != KeyCode::Char('x') {
             self.stop_armed = None;
@@ -321,6 +336,7 @@ impl ThreadScreen {
                     if let Some(cmd) = match_exact_slash(&text, THREAD_SLASH_COMMANDS) {
                         return Action::Slash(cmd);
                     }
+                    self.interrupt_sent = false;
                     self.log.follow();
                     return Action::Send(text.trim().to_string());
                 }
@@ -425,14 +441,16 @@ impl ThreadScreen {
                     widgets::prose_md(&mut out, m.body.trim_end(), w, theme::fg(theme::FG));
                 }
                 Role::System => {
-                    let is_delivery_note =
-                        m.body.starts_with("Message queued for ") || m.body == crate::protocol::STEERED_NOTE;
+                    let is_delivery_note = m.body.starts_with("Message queued for ")
+                        || m.body == crate::protocol::STEERED_NOTE
+                        || m.body == crate::protocol::SENT_NOW_NOTE;
                     if is_delivery_note {
-                        let style = if m.body == crate::protocol::STEERED_NOTE {
-                            theme::fg(theme::GREEN)
-                        } else {
-                            theme::fg(theme::GOLD_DIM)
-                        };
+                        let style =
+                            if m.body == crate::protocol::STEERED_NOTE || m.body == crate::protocol::SENT_NOW_NOTE {
+                                theme::fg(theme::GREEN)
+                            } else {
+                                theme::fg(theme::GOLD_DIM)
+                            };
                         for line in widgets::wrap(m.body.trim(), w.saturating_sub(2)) {
                             out.push(ChatLine::new(vec![("  ".into(), Style::default()), (line, style)]));
                         }
@@ -606,7 +624,7 @@ impl ThreadScreen {
         if plan_ready {
             key_hints(buf, area, y_keys, &[("/approve", "approve plan"), ("⏎", "send feedback"), ("esc", "back")]);
         } else if working && !self.interrupt_sent {
-            key_hints(buf, area, y_keys, &[("⏎", "steer"), ("esc", "interrupt"), ("⇧↑↓", "lead / teammates")]);
+            key_hints(buf, area, y_keys, &[("⏎", "steer / queue"), ("Ctrl+S", "send now"), ("esc", "interrupt")]);
         } else {
             key_hints(buf, area, y_keys, &[("⏎", "send"), ("esc", "back to the project"), ("⇧↑↓", "lead / teammates")]);
         }
@@ -706,6 +724,8 @@ fn context_load(used: u64, window: u64) -> Option<bool> {
 #[cfg(test)]
 mod context_load_tests {
     use super::context_load;
+    use super::{Action, ThreadScreen};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn tiers_follow_the_live_context_not_totals() {
@@ -717,5 +737,34 @@ mod context_load_tests {
         assert_eq!(context_load(100_000, 0), None);
         assert_eq!(context_load(150_000, 0), Some(false));
         assert_eq!(context_load(180_000, 0), Some(true));
+    }
+
+    #[test]
+    fn send_now_keys_preempt_and_leave_newlines_alone() {
+        let mut s = ThreadScreen::new(1, None, "demo".into(), "Codex".into());
+        s.on_paste("check auth");
+        assert!(matches!(
+            s.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            Action::SendNow(ref t) if t == "check auth"
+        ));
+
+        s.on_paste("urgent fix");
+        assert!(matches!(
+            s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Action::SendNow(ref t) if t == "urgent fix"
+        ));
+
+        // empty input with Ctrl+S / Ctrl+Enter is a no-op
+        assert!(matches!(s.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)), Action::None));
+
+        // Shift+Enter / Alt+Enter / Ctrl+J still insert newlines rather than sending
+        s.on_paste("line 1");
+        assert!(matches!(s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), Action::None));
+        assert!(matches!(s.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)), Action::None));
+        s.on_paste("line 2");
+        assert!(matches!(
+            s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Send(ref t) if t == "line 1\n\nline 2"
+        ));
     }
 }

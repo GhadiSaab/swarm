@@ -1002,7 +1002,16 @@ impl App {
             thread::Action::Send(text) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let r = ipc::call(&Request::SendToThread { thread: id, text })
+                    let r = ipc::call(&Request::SendToThread { thread: id, text, now: false })
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::ThreadDone(id, r));
+                });
+            }
+            thread::Action::SendNow(text) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = ipc::call(&Request::SendToThread { thread: id, text, now: true })
                         .map(|_| ())
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Msg::ThreadDone(id, r));

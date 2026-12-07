@@ -16,6 +16,19 @@ fn peer_ref_arg(args: &Value, key: &str) -> Option<(String, i64)> {
     args.get(key).and_then(Value::as_str).and_then(crate::share::parse_peer_ref)
 }
 
+fn thread_ref_id(st: &State, project: i64, thread_id: &crate::protocol::ThreadReference) -> Result<i64> {
+    if let crate::protocol::ThreadReference::Text(s) = thread_id {
+        if let Some((owner, num)) = crate::share::parse_peer_ref(s) {
+            bail!(
+                "@{owner}#{num} belongs to teammate {owner} and is read-only — you can inspect it with `read_thread`, \
+                 but cannot message, stop, or modify teammates' threads"
+            );
+        }
+    }
+    let val = serde_json::to_value(thread_id)?;
+    team::thread_number(st, project, &val)
+}
+
 /// A thread argument: `3`, `"#3"`, or a name like `"@backend"` (teammates' `@owner#N` threads
 /// are read-only and refused here).
 fn id_arg(st: &State, project: i64, args: &Value, key: &str) -> Result<i64> {
@@ -72,6 +85,7 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                 role: args.name,
                 plan: args.plan.unwrap_or(false),
                 task_number: args.task_id.map(|number| number.0),
+                branch: args.branch,
             };
             let t = threads::start(
                 st,
@@ -113,6 +127,7 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
             match delivery {
                 threads::Delivery::Steered => Ok(json!({ "queued": false, "steered": true })),
                 threads::Delivery::Queued => Ok(json!({ "queued": true })),
+                threads::Delivery::Preempted => Ok(json!({ "queued": false, "preempted": true })),
                 threads::Delivery::Started => Ok(json!({ "queued": false })),
             }
         }
@@ -127,7 +142,7 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                 .into_iter()
                 .map(|t| {
                     let files = crate::share::changed_file_paths(t.changes.as_deref());
-                    json!({
+                    let mut entry = json!({
                         "id": t.number,
                         "title": t.title,
                         "harness": t.harness,
@@ -138,7 +153,11 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                         "task": t.task_id,
                         "readonly_peer": false,
                         "changed_files": files,
-                    })
+                    });
+                    if let (Some(tb), Some(obj)) = (t.target_branch, entry.as_object_mut()) {
+                        obj.insert("target_branch".into(), Value::String(tb));
+                    }
+                    entry
                 })
                 .collect();
             if let Ok(peers) = db.peer_threads(project) {
@@ -193,14 +212,18 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                 }));
             }
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
-            Ok(json!({
+            let mut out = json!({
                 "id": t.number, "name": t.role.as_ref().map(|r| format!("@{r}")), "plan_state": t.plan_state,
                 "title": t.title, "harness": t.harness, "model": t.model, "status": t.status,
                 "changes": t.changes,
                 "last_report": threads::last_report(st, t.id), "error": t.error,
                 "waiting_messages": st.threads.queued(t.id),
                 "awaiting_coordinator": threads::is_awaiting_coordinator(st, t.id),
-            }))
+            });
+            if let (Some(tb), Some(obj)) = (t.target_branch, out.as_object_mut()) {
+                obj.insert("target_branch".into(), Value::String(tb));
+            }
+            Ok(out)
         }
         ToolCall::DiffThread(ref args) => {
             let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
@@ -210,6 +233,7 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
                 "id": t.number,
                 "title": t.title,
                 "branch": t.branch,
+                "target_branch": t.target_branch,
                 "status": t.status,
                 "changes": t.changes,
                 "diff": diff_text,
@@ -353,8 +377,8 @@ pub async fn call(st: &Arc<State>, project: i64, from_thread: Option<i64>, call:
             Ok(json!({ "revising": true, "note": note }))
         }
         ToolCall::OpenPr(ref args) => {
-            let t = threads::get(st, project, id_arg(st, project, args, "thread_id")?)?;
-            let note = threads::open_pr(st, t.id).await?;
+            let t = threads::get(st, project, thread_ref_id(st, project, &args.thread_id)?)?;
+            let note = threads::open_pr(st, t.id, args.branch.as_deref(), args.force.unwrap_or(false)).await?;
             Ok(json!({ "pushed": true, "note": note }))
         }
         ToolCall::InspectThread(ref args) => threads::inspect(st, project, id_arg(st, project, args, "thread_id")?),

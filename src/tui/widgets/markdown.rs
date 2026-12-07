@@ -152,7 +152,7 @@ pub fn card_lines(out: &mut Vec<ChatLine>, text: &str, w: u16, bar: Style, bg: r
     }
 }
 
-/// Inline markdown-lite: `**bold**`, `*italic*`, and `` `code` `` become styles; markers go.
+/// Inline markdown-lite: `**bold**`, `*italic*`, `` `code` ``, and `[label](url)` links become styles; markers go.
 pub fn md_inline(text: &str, base: Style) -> Vec<(String, Style)> {
     let mut out: Vec<(String, Style)> = Vec::new();
     let (mut bold, mut italic, mut code) = (false, false, false);
@@ -178,6 +178,26 @@ pub fn md_inline(text: &str, base: Style) -> Vec<(String, Style)> {
         if c == '`' {
             out.push((std::mem::take(&mut cur), style(bold, italic, code)));
             code = !code;
+            i += 1;
+        } else if c == '[' && !code {
+            if let Some((label, url, next_i)) = parse_md_link(&chars, i) {
+                let active = style(bold, italic, false);
+                out.push((std::mem::take(&mut cur), active));
+                let link_style = theme::fg(theme::BLUE).add_modifier(ratatui::style::Modifier::UNDERLINED);
+                let ltrim = label.trim();
+                let utrim = url.trim();
+                if ltrim.is_empty() || ltrim == utrim {
+                    out.push((utrim.to_string(), link_style));
+                } else {
+                    out.extend(md_inline(ltrim, active));
+                    let sep = if ltrim.ends_with(':') { " " } else { ": " };
+                    out.push((sep.to_string(), active));
+                    out.push((utrim.to_string(), link_style));
+                }
+                i = next_i;
+                continue;
+            }
+            cur.push(c);
             i += 1;
         } else if c == '*' && !code && i + 1 < chars.len() && chars[i + 1] == '*' {
             out.push((std::mem::take(&mut cur), style(bold, italic, code)));
@@ -207,6 +227,50 @@ pub fn md_inline(text: &str, base: Style) -> Vec<(String, Style)> {
     out.push((cur, style(bold, italic, code)));
     out.retain(|(t, _)| !t.is_empty());
     out
+}
+
+fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut in_code = false;
+    while j < chars.len() {
+        let c = chars[j];
+        if c == '`' {
+            in_code = !in_code;
+        } else if !in_code && c == '[' {
+            return None;
+        } else if !in_code && c == ']' {
+            break;
+        }
+        j += 1;
+    }
+    if j >= chars.len() || chars.get(j + 1) != Some(&'(') {
+        return None;
+    }
+    let mut k = j + 2;
+    let mut depth = 1usize;
+    while k < chars.len() && depth > 0 {
+        match chars[k] {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let label: String = chars[start + 1..j].iter().collect();
+    let url: String = chars[j + 2..k - 1].iter().collect();
+    let u = url.trim();
+    if u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") || u.starts_with("file://") {
+        Some((label, u.to_string(), k))
+    } else {
+        None
+    }
 }
 
 fn has_closing_italic(rest: &[char]) -> bool {
@@ -612,7 +676,45 @@ fn md_lines(
             i += 1;
             continue;
         }
-        let cleaned = replace_html_breaks(line);
+        // If a markdown `[label\n...](https://...)` link was hard-wrapped across lines by the model,
+        // rejoin it cleanly on one logical line before inline parsing (only when a closing `](url)` follows).
+        let mut merged = line.to_string();
+        if has_unclosed_link_bracket(&merged) {
+            let mut cand = merged.clone();
+            let mut look = i;
+            let mut closed = false;
+            while look + 1 < lines.len() {
+                let next = lines[look + 1].trim();
+                if next.is_empty()
+                    || next.starts_with("```")
+                    || next.starts_with("- ")
+                    || next.starts_with("* ")
+                    || next.starts_with('#')
+                    || is_hr(next)
+                {
+                    break;
+                }
+                cand.push(' ');
+                cand.push_str(next);
+                look += 1;
+                if cand.contains("](http://")
+                    || cand.contains("](https://")
+                    || cand.contains("](mailto:")
+                    || cand.contains("](file://")
+                {
+                    closed = true;
+                    break;
+                }
+                if !has_unclosed_link_bracket(&cand) {
+                    break;
+                }
+            }
+            if closed {
+                merged = cand;
+                i = look;
+            }
+        }
+        let cleaned = replace_html_breaks(&merged);
         for sub in cleaned.split('\n') {
             let trimmed = sub.trim_start();
             let indent = width(sub) - width(trimmed);
@@ -644,4 +746,18 @@ fn md_lines(
         }
         i += 1;
     }
+}
+
+fn has_unclosed_link_bracket(line: &str) -> bool {
+    let mut in_code = false;
+    let mut open = false;
+    for c in line.chars() {
+        match c {
+            '`' => in_code = !in_code,
+            '[' if !in_code => open = true,
+            ']' if !in_code => open = false,
+            _ => {}
+        }
+    }
+    open
 }

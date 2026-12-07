@@ -10,6 +10,17 @@ fake="$E2E_ROOT/tests/e2e/fake-acp-agent.py"
 cfg="$XDG_CONFIG_HOME/swarm/config.toml"
 flog="$E2E_TMP/fake.log"
 
+# Keep the RTK routing assertions independent of the installed RTK version.
+bin="$E2E_TMP/bin"
+mkdir -p "$bin"
+cat > "$bin/rtk" <<'SH'
+#!/bin/sh
+[ "$1" = --version ] && { echo 'rtk test'; exit 0; }
+printf 'rtk %s\n' "$*"
+SH
+chmod +x "$bin/rtk"
+export PATH="$bin:$PATH"
+
 wait_cmd() {
   local t="$1" i=0; shift
   while [ "$i" -lt $((t * 10)) ]; do eval "$*" >/dev/null 2>&1 && return 0; sleep 0.1; i=$((i + 1)); done
@@ -34,6 +45,13 @@ name = "Fake Dev"
 command = ["$fake"]
 color = "#aaaaaa"
 env = { FAKE_MODE = "echo", FAKE_NAME = "fake-dev", FAKE_LOG = "$flog" }
+
+[[harnesses]]
+id = "fake-shell"
+name = "Fake Shell"
+command = ["$fake"]
+color = "#aaaaaa"
+env = { FAKE_MODE = "tools", FAKE_NAME = "fake-shell" }
 CFG
 
 # 1. Default is strictly Normal mode (all 5 mods present, 0 enabled)
@@ -73,7 +91,7 @@ wait_cmd 20 '[ "$(ctl threads $pid | jq -r ".threads[0].status")" = done ]' || f
 press C-k
 wait_for 'Command Palette' 5 || fail "Ctrl+K palette did not open"
 type_text 'Token-saver mode'
-wait_for 'Token-saver mode.*Switch between Normal' 5 || fail "Token-saver mode missing from Ctrl+K palette"
+wait_for 'Token-saver mode' 5 || fail "Token-saver mode missing from Ctrl+K palette"
 press Enter
 wait_for 'Mode  Normal' 5 || fail "Mods modal did not open in Normal mode"
 wait_for 'Token Saver' 5 || fail "Token Saver bundle toggle missing"
@@ -83,6 +101,30 @@ press t
 wait_for 'Mode  ★ Token Saver' 15 || fail "t did not activate lean Token Saver mode"
 swarm mod list --project "$pid" --json | jq -e '.project_override == true and ([.mods[] | select(.enabled)] | length) == 2' >/dev/null \
   || fail "Lean Token Saver bundle did not enable exactly 2 mods (rtk + output-filter)"
+
+# Check pipes captured by a local harness separately from shell pipelines/redirections.
+# The capture check uses Linux procfs. Other Unix systems still support terminal stdout.
+if [ "$(uname -s)" = Linux ]; then
+  shell_task='CAPTURE printf "needle\n" > source.txt; rg -n needle .; grep -n needle source.txt; find . -name source.txt; ls -la .'
+  shell_task+=$'\n''CAPTURE rg --json needle source.txt'
+  shell_task+=$'\n''CAPTURE ls -la . 2>&1 | grep -q source.txt && printf "raw pipeline\n"'
+  shell_task+=$'\n''CAPTURE printf "needle\n" | grep needle'
+  shell_task+=$'\n''CAPTURE rg -qn absent source.txt'
+  shell_task+=$'\n''CAPTURE find . -name source.txt -print0 | tr "\000" "\n"'
+  shell_task+=$'\n''CAPTURE find . -name source.txt -exec printf "native action\n" \;'
+  shell_task+=$'\n''CAPTURE ls -la . > listing.txt; grep -q source.txt listing.txt && printf "raw redirect\n"'
+  start="$(jq -nc --arg task "$shell_task" '{title:"RTK routing",harness:"fake-shell",task:$task}')"
+  ctl send "$pid" "CALL start_thread $start" >/dev/null
+  wait_cmd 20 'ctl threads "$pid" | jq -e ".threads | any(.number == 2 and .status == \"done\")"' \
+    || fail "RTK routing thread did not finish"
+  routing="$(ctl thread-messages "$pid" 2 | jq -r '.messages[] | select(.role == "thread") | .body')"
+  for line in 'rtk rg -n needle .' 'rtk grep -n needle source.txt' 'rtk find -P . -name source.txt' \
+    'rtk ls -la .' 'raw pipeline' 'needle' 'exit=1' './source.txt' 'native action' 'raw redirect'; do
+    grep -Fxq -- "$line" <<< "$routing" || fail "missing RTK routing output: $line in $routing"
+  done
+  grep -Fq '"type":"match"' <<< "$routing" || fail "rg --json did not preserve its output format"
+fi
+
 # Press 'c' to upgrade to Token Saver + Code MCPs (all 5 enabled)
 press c
 wait_for 'Mode  ⚡ Token Saver' 15 || fail "c did not activate Token Saver + Code MCPs mode"

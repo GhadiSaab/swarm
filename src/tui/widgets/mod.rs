@@ -429,6 +429,29 @@ mod tests {
         assert!(spans
             .iter()
             .any(|(t, s)| t == "(italic)" && s.add_modifier.contains(ratatui::style::Modifier::ITALIC)));
+
+        // Markdown links render label + clean underlined URL without raw `[...](...)` wrappers
+        let mr_url = "https://gitlab.example/group/repo/-/merge_requests/96";
+        let link = super::md_inline(&format!("[Open Merge Request 96]({mr_url})"), b);
+        let link_text: String = link.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(link_text, format!("Open Merge Request 96: {mr_url}"));
+        assert!(link.iter().any(|(t, s)| t == mr_url
+            && s.fg == Some(crate::tui::theme::BLUE)
+            && s.add_modifier.contains(ratatui::style::Modifier::UNDERLINED)));
+
+        // Label equal to URL doesn't duplicate it, and code keeps `[a](https://...)` literal
+        let dup = super::md_inline(&format!("[{mr_url}]({mr_url})"), b);
+        assert_eq!(dup.iter().map(|(t, _)| t.as_str()).collect::<String>(), mr_url);
+        let code_link = super::md_inline(&format!("`[keep]({mr_url})`"), b);
+        assert_eq!(code_link.iter().map(|(t, _)| t.as_str()).collect::<String>(), format!("[keep]({mr_url})"));
+
+        // Hard-wrapped `[label\n96](url)` and narrow prose width keep label intact and URL clean
+        let mut chat = Vec::new();
+        super::prose_md(&mut chat, &format!("[Open Merge Request\n96]({mr_url})"), 60, b);
+        let rows: Vec<String> =
+            chat.iter().map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect();
+        assert_eq!(rows[0].trim_end(), "Open Merge Request 96:");
+        assert_eq!(rows[1], mr_url);
     }
 
     #[test]

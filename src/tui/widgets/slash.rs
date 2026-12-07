@@ -106,7 +106,8 @@ impl SlashMenu {
             return SlashKey::Pass;
         };
         let n = matches.len();
-        let plain_enter = k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        let plain_enter = k.code == KeyCode::Enter
+            && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Esc => {
                 self.dismissed = true;

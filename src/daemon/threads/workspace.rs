@@ -177,7 +177,18 @@ pub(super) async fn ensure_workdir(st: &State, id: i64) -> Result<Thread> {
     let p = st.db().project(t.project_id)?;
     let wt_cfg = st.cfg().worktrees.clone();
     let wd = tokio::task::spawn_blocking(move || -> Result<_> {
-        let wd = worktree::prepare(t.project_id, &p.name, &p.folder, t.number, &t.title, false, wt_cfg.max_copy_mb)?;
+        let wd = worktree::prepare_with(
+            t.project_id,
+            &p.name,
+            &p.folder,
+            t.number,
+            &t.title,
+            worktree::PrepareOpts {
+                readonly: false,
+                from_branch: t.target_branch.as_deref(),
+                max_copy_mb: wt_cfg.max_copy_mb,
+            },
+        )?;
         worktree::share_heavy_dirs(&wd, &p.folder, &wt_cfg.share_dirs);
         Ok(wd)
     })
@@ -228,9 +239,10 @@ pub(super) async fn prune_worktree_for(st: &State, id: i64, force_branch: bool) 
     Ok(freed)
 }
 
-/// PR-first finish: push thread `id`'s branch and open (or update) its pull request. The thread
-/// keeps its worktree so review fixes can follow; `cleanup_merged` removes it once merged.
-pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
+/// PR-first finish: push thread `id`'s branch (or its `target_branch` / explicit `branch`)
+/// and open (or update) its pull/merge request. The thread keeps its worktree so review fixes
+/// can follow; `cleanup_merged` removes it once merged.
+pub async fn open_pr(st: &Arc<State>, id: i64, branch: Option<&str>, force: bool) -> Result<String> {
     let t = st.db().thread(id).map_err(|_| anyhow!("no thread {id}"))?;
     let wd = workdir_of(&t)?.ok_or_else(|| anyhow!("thread #{} has no worktree (already cleaned up)", t.number))?;
     if wd.kind() != worktree::Kind::Git {
@@ -239,6 +251,16 @@ pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
     if t.status == ThreadStatus::Working {
         bail!("\"{}\" is still working: open the PR when it is done", t.title);
     }
+    let explicit_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(raw) => {
+            let norm =
+                worktree::normalize_branch_name(raw).ok_or_else(|| anyhow!("invalid target branch name `{raw}`"))?;
+            st.db().set_thread_target_branch(id, Some(&norm), now())?;
+            Some(norm)
+        }
+        None => None,
+    };
+    let target_branch = explicit_branch.or_else(|| t.target_branch.clone());
     let folder = st.db().project(t.project_id)?.folder;
     let report = super::last_report(st, id).unwrap_or_default();
     let summary: String = report.lines().skip(1).collect::<Vec<_>>().join("\n");
@@ -247,10 +269,11 @@ pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
         body.push_str("\n\n");
         body.push_str(&changes_text(c));
     }
-    let (wd2, folder2, title) = (wd.clone(), folder.clone(), t.title.clone());
-    let outcome = tokio::task::spawn_blocking(move || finish::open_pr(&wd2, &folder2, &title, &body))
-        .await
-        .map_err(|e| anyhow!("{e}"))??;
+    let (wd2, folder2, tb2, title) = (wd.clone(), folder.clone(), target_branch.clone(), t.title.clone());
+    let outcome =
+        tokio::task::spawn_blocking(move || finish::open_pr(&wd2, &folder2, tb2.as_deref(), force, &title, &body))
+            .await
+            .map_err(|e| anyhow!("{e}"))??;
     let (url, verb) = match outcome {
         finish::PrOutcome::Opened(u) => (u, "opened"),
         finish::PrOutcome::Updated(u) => (u, "updated"),
@@ -260,7 +283,11 @@ pub async fn open_pr(st: &Arc<State>, id: i64) -> Result<String> {
     record_changes(st, id).await;
     changed(st, id);
     let shown = if url.is_empty() { String::new() } else { format!(": {url}") };
-    let msg = format!("⇡ Pushed thread #{} \"{}\" and {verb} its pull request{shown}", t.number, t.title);
+    let on_branch = target_branch
+        .filter(|tb| wd.branch().is_none_or(|wt| wt != tb))
+        .map(|tb| format!(" to `{tb}`"))
+        .unwrap_or_default();
+    let msg = format!("⇡ Pushed thread #{} \"{}\"{on_branch} and {verb} its pull request{shown}", t.number, t.title);
     coordinator::post(st, t.project_id, Some(id), Role::System, &msg);
     Ok(msg)
 }
@@ -276,10 +303,11 @@ pub async fn cleanup_merged(st: &Arc<State>, id: i64) -> Result<String> {
         bail!("\"{}\" is still working", t.title);
     }
     let folder = st.db().project(t.project_id)?.folder;
-    let (wd2, folder2, pr) = (wd.clone(), folder.clone(), t.pr_url.clone());
-    let state = tokio::task::spawn_blocking(move || finish::merged_upstream(&wd2, &folder2, pr.as_deref()))
-        .await
-        .map_err(|e| anyhow!("{e}"))??;
+    let (wd2, folder2, tb, pr) = (wd.clone(), folder.clone(), t.target_branch.clone(), t.pr_url.clone());
+    let state =
+        tokio::task::spawn_blocking(move || finish::merged_upstream(&wd2, &folder2, tb.as_deref(), pr.as_deref()))
+            .await
+            .map_err(|e| anyhow!("{e}"))??;
     if let Some(why) = state {
         bail!("not cleaned up: {why}");
     }

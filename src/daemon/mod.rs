@@ -555,8 +555,13 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::OpenThread { id } => send(&mut w, &reply(open_thread(&st, id))).await,
-            Request::SendToThread { thread, text } => {
-                let r = threads::message_from_user(&st, thread, &text).await.map(|_| Response::Ok);
+            Request::SendToThread { thread, text, now } => {
+                let r = if now {
+                    threads::message_from_user_now(&st, thread, &text).await
+                } else {
+                    threads::message_from_user(&st, thread, &text).await
+                }
+                .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
             }
             Request::SetFinishPolicy { project, policy } => {
@@ -587,7 +592,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                     effort.as_deref(),
                     false,
                     store::Role::User,
-                    threads::StartOpts { role, plan, task_number: None },
+                    threads::StartOpts { role, plan, task_number: None, branch: None },
                 )
                 .map(|_| Response::Ok);
                 send(&mut w, &reply(r)).await
@@ -868,7 +873,7 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
                 send(&mut w, &reply(r)).await
             }
             Request::OpenPr { id } => {
-                let r = threads::open_pr(&st, id).await.map(Response::Note);
+                let r = threads::open_pr(&st, id, None, false).await.map(Response::Note);
                 send(&mut w, &reply(r)).await
             }
             Request::CleanupMerged { id } => {

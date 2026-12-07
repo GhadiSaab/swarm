@@ -10,7 +10,8 @@ pub struct StartThread {
     pub title: String,
     /// agent id: claude, codex, copilot, agy or opencode (see your instructions)
     pub harness: String,
-    /// complete, self-contained instructions for the thread
+    /// brief with the goal, starting file or issue pointers, non-obvious user constraints,
+    /// and what done means
     pub task: String,
     /// optional model id for that agent; omit to use its default
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +35,23 @@ pub struct StartThread {
     /// board task number it starts on (it claims that task)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskNumber>,
+    /// optional existing branch (local or origin/<branch>, e.g. an open PR/MR branch) to start
+    /// the worktree from and push updates back to via open_pr; omit for new work from HEAD
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OpenPr {
+    /// the thread number (#N), or its name (@backend)
+    pub thread_id: ThreadReference,
+    /// existing PR/MR branch to push updates to (e.g. "fix/issue-41"); omit to push the
+    /// thread's target_branch (when started from one) or its temporary worktree branch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// use `git push --force-with-lease` when pushing a rebased or history-rewritten branch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -111,7 +129,7 @@ tools! {
     "list_threads" => ListThreads(Value), Both;
     "mark_needs_you" => MarkNeedsYou(Value), Lead;
     "message_thread" => MessageThread(Value), Both;
-    "open_pr" => OpenPr(Value), Lead;
+    "open_pr" => OpenPr(OpenPr), Lead;
     "read_mailbox" => ReadMailbox(Value), Both;
     "read_thread" => ReadThread(Value), Both;
     "reject_plan" => RejectPlan(Value), Lead;

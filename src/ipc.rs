@@ -102,10 +102,12 @@ pub enum Request {
         id: i64,
     },
     /// The user talks to a thread directly: stored in its transcript and run as its
-    /// next turn (queued behind a running one) → `Response::Ok`.
+    /// next turn (queued behind a running one unless `now` preempts it) → `Response::Ok`.
     SendToThread {
         thread: i64,
         text: String,
+        #[serde(default)]
+        now: bool,
     },
     /// bring thread `id`'s changes into the project folder
     ApplyThread {

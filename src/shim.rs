@@ -7,7 +7,7 @@
 //! `message_thread`, `ask_coordinator`) so threads can inspect/talk to peers and check in with
 //! the coordinator when genuinely blocked.
 use crate::ipc::Request;
-use crate::protocol::{StartThread, ToolCall, UpdateTask};
+use crate::protocol::{OpenPr, StartThread, ToolCall, UpdateTask};
 use anyhow::{bail, Context, Result};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router, ServiceExt};
@@ -31,7 +31,8 @@ struct ThreadShim(Shim);
 struct AddTask {
     /// short task title
     title: String,
-    /// what done means: details, files, constraints
+    /// brief with any goal details, starting file or issue pointers, non-obvious user
+    /// constraints, and what done means
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     /// task numbers that must be done first, e.g. [1, 2]
@@ -198,7 +199,9 @@ fn to_value<T: Serialize>(t: &T) -> Value {
 
 #[tool_router(server_handler)]
 impl Shim {
-    #[tool(description = "Start a new thread (a background AI agent) on a new subject. Returns {thread_id}. \
+    #[tool(description = "Start a new thread (a background AI agent) on a new subject. Point it to the relevant \
+                          sources so it can investigate. Include a detailed interface contract only when splitting \
+                          one coupled feature across parallel teammates. Returns {thread_id}. \
                           Its report comes back to you as a message when it finishes; do not wait or poll.")]
     async fn start_thread(&self, Parameters(a): Parameters<StartThread>) -> Result<String, String> {
         self.call_typed(ToolCall::StartThread(a)).await
@@ -316,10 +319,12 @@ impl Shim {
         self.call("read_mailbox", Value::Object(Default::default())).await
     }
 
-    #[tool(description = "PR-first finish: push a finished thread's branch and open (or update) its pull request \
-                          instead of applying locally — only when the user wants the work shipped as a PR.")]
-    async fn open_pr(&self, Parameters(a): Parameters<ThreadRef>) -> Result<String, String> {
-        self.call("open_pr", to_value(&a)).await
+    #[tool(description = "PR-first finish: push a finished thread's commits to origin and open (or update) its \
+                          pull/merge request instead of applying locally — only when the user wants PRs/MRs. \
+                          Pass `branch` (e.g. `fix/issue-41`) to push updates back to an existing PR/MR branch \
+                          (uses `--force-with-lease` when rebased or `force=true`) instead of creating a duplicate PR.")]
+    async fn open_pr(&self, Parameters(a): Parameters<OpenPr>) -> Result<String, String> {
+        self.call_typed(ToolCall::OpenPr(a)).await
     }
 
     #[tool(description = "Approve a plan-mode thread's proposed plan: it may edit files now and starts \

@@ -23,6 +23,16 @@ wait_cmd() { # <timeout_s> <shell condition>
   echo "wait_cmd timed out: $*" >&2; return 1
 }
 status_of() { ctl threads "$pid" | jq -r ".threads[] | select(.number == $1) | .$2"; }
+assert_delegation_brief() {
+  local mode="$1" prompt
+  prompt="$(sed -n 's/^prompt=//p' "$clog" | jq -r --arg mode "in **$mode** mode" 'select(split("\n")[0] | contains($mode))')"
+  [[ "$prompt" == *"Use only enough inspection to identify starting points"* ]] ||
+    fail "$mode prompt does not limit upfront investigation"
+  [[ "$prompt" == *"the goal, starting file or issue pointers, non-obvious user constraints, and what done means"* ]] ||
+    fail "$mode prompt does not define the delegation brief"
+  [[ "$prompt" == *"Include a detailed interface contract only when splitting one coupled feature across parallel teammates"* ]] ||
+    fail "$mode prompt does not scope the interface contract exception"
+}
 
 cat > "$script_file" <<'JSON'
 [
@@ -76,6 +86,7 @@ pid="$(ctl projects | jq -r '.projects[0].id')"
 wait_cmd 10 '[ "$(status_of 1 status)" = working ]' || fail "thread #1 did not start: $(ctl threads "$pid")"
 grep -q "^cwd=$work\$" "$clog" || fail "Active Lead did not run in the repo: $(grep cwd= "$clog")"
 grep -q 'tools=.*archive_thread.*delete_thread' "$clog" || fail "lead lacks cleanup tools: $(grep tools= "$clog")"
+assert_delegation_brief "Active Lead"
 
 wait_cmd 10 '[ -f "$(status_of 1 workdir)/owned.txt" ]' || fail "thread #1 did not write owned.txt"
 ctl send "$pid" "LEAD_EDITS" >/dev/null
@@ -113,6 +124,7 @@ wait_for 'Delegate' 5 || fail "mode chip did not switch to Delegate"
 ctl send "$pid" "PING_DELEGATE" >/dev/null
 wait_cmd 15 'ctl messages "$pid" | grep -q "delegate pong"' || fail "delegate lead did not answer"
 grep -q "^cwd=$XDG_DATA_HOME/swarm/projects/$pid/coordinator\$" "$clog" || fail "Delegate lead did not move to its scratch folder: $(grep cwd= "$clog")"
+assert_delegation_brief "Delegate"
 press BTab
 wait_for 'Active Lead' 5 || fail "Shift+Tab did not toggle back to Active Lead"
 

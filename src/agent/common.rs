@@ -264,7 +264,14 @@ pub(crate) fn build_spawn_command(
         let rev = remote_mcp_sock.map(|rs| (rs, local_sock.as_path()));
         crate::remote::build_remote_tokio_command(host, &cwd.to_string_lossy(), prog, args, &env, remove_env, rev)
     } else {
-        let mut c = tokio::process::Command::new(prog);
+        let mut c = if cfg!(target_os = "linux") && env.get("SWARM_RTK_CAPTURE_PID").is_some_and(|v| v == "self") {
+            // Keep the harness PID across exec so shims can recognize its stdout capture pipes.
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.args(["-c", "export SWARM_RTK_CAPTURE_PID=$$; exec \"$@\"", "swarm-rtk", prog]);
+            c
+        } else {
+            tokio::process::Command::new(prog)
+        };
         c.args(args).current_dir(cwd);
         for k in remove_env {
             c.env_remove(k);

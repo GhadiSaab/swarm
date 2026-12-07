@@ -145,6 +145,9 @@ enum CtlCmd {
         project: String,
         number: i64,
         text: String,
+        /// interrupt any active step and jump ahead of the queue to run immediately
+        #[arg(long)]
+        now: bool,
     },
     /// Thread #<number>'s own transcript, oldest first
     ThreadMessages {
@@ -767,8 +770,8 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
             ipc::Request::WorktreeGc { dry_run, prune_applied, strip_artifacts, project: pid }
         }
         CtlCmd::Send { project, text } => ipc::Request::SendToCoordinator { project: project_id(&project)?, text },
-        CtlCmd::ThreadSend { project, number, text } => {
-            ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text }
+        CtlCmd::ThreadSend { project, number, text, now } => {
+            ipc::Request::SendToThread { thread: thread_id(project_id(&project)?, number)?, text, now }
         }
         CtlCmd::ThreadMessages { project, number } => {
             let ipc::Response::ThreadView(v) =

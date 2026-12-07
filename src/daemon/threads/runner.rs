@@ -3,8 +3,8 @@ use super::super::{projects, share};
 use super::workspace::{apply, auto_finish, ensure_workdir, record_changes};
 use super::{
     active_mods, changed, coordinator, ensure_working, get, now, publish, set_status, worktree, Delivery, QueuedTurn,
-    Slot, State, ASKS, INTERRUPTED, MAX_COORDINATOR_ASKS, MAX_PEER_HOPS, REPORT_TO_COORDINATOR, STEERED_NOTE,
-    WAITING_COORDINATOR,
+    Slot, State, ASKS, INTERRUPTED, MAX_COORDINATOR_ASKS, MAX_PEER_HOPS, REPORT_TO_COORDINATOR, SENT_NOW_NOTE,
+    STEERED_NOTE, WAITING_COORDINATOR,
 };
 use crate::agent::{AgentEvent, AgentHandle, AgentOptions, McpServerSpec, Permissions};
 use crate::ipc::Event;
@@ -34,6 +34,9 @@ pub async fn message(st: &Arc<State>, project: i64, number: i64, text: &str) -> 
         }
         Delivery::Steered => {
             coordinator::post(st, project, Some(t.id), Role::System, &format!("Sent mid-turn to \"{}\".", t.title));
+        }
+        Delivery::Preempted => {
+            coordinator::post(st, project, Some(t.id), Role::System, &format!("Sent now to \"{}\".", t.title));
         }
         Delivery::Started => {}
     }
@@ -74,6 +77,7 @@ pub async fn message_from_thread(
     let suffix = match d {
         Delivery::Steered => " (mid-turn).",
         Delivery::Queued => " (queued).",
+        Delivery::Preempted => " (sent now).",
         Delivery::Started => ".",
     };
     coordinator::post(
@@ -141,6 +145,16 @@ pub fn ask_coordinator(
 
 /// The user talks to thread `id` (internal id) from its screen.
 pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<Delivery> {
+    message_from_user_inner(st, id, text, false).await
+}
+
+/// The user sends an urgent message to thread `id` now: instead of waiting at the back of the
+/// inbox queue, jump to the front and interrupt any currently running step cleanly.
+pub async fn message_from_user_now(st: &Arc<State>, id: i64, text: &str) -> Result<Delivery> {
+    message_from_user_inner(st, id, text, true).await
+}
+
+async fn message_from_user_inner(st: &Arc<State>, id: i64, text: &str, now: bool) -> Result<Delivery> {
     let text = text.trim();
     if text.is_empty() {
         bail!("the message is empty");
@@ -155,7 +169,11 @@ pub async fn message_from_user(st: &Arc<State>, id: i64, text: &str) -> Result<D
     slot.peer_hops.store(0, Ordering::SeqCst);
     slot.coordinator_asks.store(0, Ordering::SeqCst);
     slot.awaiting_coordinator.lock().unwrap().take();
-    Ok(deliver(st, t.project_id, id, &t.title, text.to_string(), Role::User).await)
+    if now {
+        Ok(deliver_now(st, t.project_id, id, text.to_string(), Role::User).await)
+    } else {
+        Ok(deliver(st, t.project_id, id, &t.title, text.to_string(), Role::User).await)
+    }
 }
 
 /// How much of a finish report the lead gets inline (`[defaults] report_chars`; the full report
@@ -198,20 +216,20 @@ pub(super) fn user_steering_summary(text: &str) -> String {
     }
 }
 
+fn prepare_delivery(st: &State, id: i64) {
+    // messaging an archived thread brings it back to the sidebar
+    let _ = super::unarchive(st, id);
+    // a message after a budget pause opens a new budget window
+    let _ = st.db().reopen_budget_window(id);
+}
+
 /// Deliver a message to thread `id`:
 /// - Always writes the message into the thread's transcript immediately so it is visible right away.
 /// - If a turn is running on a harness supporting live steering (Codex `turn/steer` or Claude
 ///   `stream-json`) and nothing else is queued ahead of it, injects it live mid-turn.
 /// - Otherwise queues it behind the active turn (with a visible queued note) or starts a new turn.
 async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: String, from: Role) -> Delivery {
-    // messaging an archived thread brings it back to the sidebar
-    let _ = super::unarchive(st, id);
-    // a message after a budget pause opens a new budget window
-    let _ = st.db().conn.execute(
-        "UPDATE threads SET budget_state = CASE WHEN budget_state = 2 THEN 1 ELSE budget_state END,
-           budget_base = CASE WHEN budget_state = 2 THEN tokens_total ELSE budget_base END WHERE id = ?1",
-        [id],
-    );
+    prepare_delivery(st, id);
     let slot = st.threads.slot(id);
     // Try live mid-turn steering when a turn is active and nothing is queued ahead of it.
     let steer_agent = {
@@ -243,6 +261,43 @@ async fn deliver(st: &Arc<State>, project_id: i64, id: i64, title: &str, text: S
     } else {
         Delivery::Started
     }
+}
+
+/// Priority delivery ("send now"): record the message immediately, push it to the front of
+/// the inbox queue ahead of any waiting messages, and interrupt an active step if running.
+async fn deliver_now(st: &Arc<State>, project_id: i64, id: i64, text: String, from: Role) -> Delivery {
+    prepare_delivery(st, id);
+    let slot = st.threads.slot(id);
+    coordinator::store_thread_message(st, project_id, id, from, &text);
+    let (preempted, agent) = {
+        let mut inbox = slot.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let item = QueuedTurn { text, from, recorded: true, handoff: false };
+        ensure_working(st, id);
+        if inbox.running {
+            inbox.queue.push_front(item);
+            let agent = slot.agent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            (true, agent)
+        } else {
+            inbox.queue.push_front(item);
+            inbox.running = true;
+            let (st2, slot2) = (st.clone(), slot.clone());
+            tokio::spawn(async move { run(&st2, &slot2, id).await });
+            (false, None)
+        }
+    };
+    if !preempted {
+        return Delivery::Started;
+    }
+    coordinator::store_thread_message(st, project_id, id, Role::System, SENT_NOW_NOTE);
+    if let Some(agent) = agent {
+        slot.preempting.store(true, Ordering::SeqCst);
+        slot.interrupted.store(true, Ordering::SeqCst);
+        if let Some((perm_id, _)) = slot.perm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = agent.respond_permission(&perm_id, false);
+        }
+        agent.cancel();
+    }
+    Delivery::Preempted
 }
 
 pub(super) async fn deliver_pub(
@@ -297,6 +352,7 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             }
         };
         let generation = slot.generation.load(Ordering::SeqCst);
+        slot.preempting.store(false, Ordering::SeqCst);
         // broadcasts that came in while it was idle are read first
         let mail = std::mem::take(&mut *slot.pending_mail.lock().unwrap());
         let text = if mail.is_empty() || handoff {
@@ -524,6 +580,11 @@ async fn run(st: &Arc<State>, slot: &Slot, id: i64) {
             // an in-place switch: the handoff turn queued at the front runs next on the new agent
             continue;
         }
+        if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED) && slot.preempting.swap(false, Ordering::SeqCst)
+        {
+            // urgent user "send now": skip the interrupted pause and run the front-of-queue turn immediately
+            continue;
+        }
         if matches!(&result, Err(e) if format!("{e:#}") == INTERRUPTED)
             && slot.budget_paused.swap(false, Ordering::SeqCst)
         {
@@ -674,6 +735,7 @@ pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModI
     format!(
         "You are worker thread #{number}{name} \"{title}\" in the swarm project \"{project_name}\" (folder: {dir}). \
          A lead (@lead) hands you tasks; do the work yourself in this folder.{own} \
+         Use any file or issue pointers in the brief as starting points and read the sources you need. \
          Team: you can message teammates and the lead by name with `send_message(to, text)` (`@lead`, `@<name>`, \
          `#N`, or `@all` to broadcast) and see recent team messages with `read_mailbox()`. The project has a shared \
          task board: `list_tasks()`, `claim_task(task_id?)` (the next ready task when omitted), \
@@ -704,11 +766,21 @@ pub(super) fn preamble(t: &Thread, project_name: &str, mods: &[crate::mods::ModI
         title = t.title,
         dir = t.workdir.as_deref().unwrap_or("."),
         own = match worktree::Kind::parse(t.kind.as_deref()).unwrap_or(worktree::Kind::Direct) {
-            worktree::Kind::Git => format!(
-                " This folder is your own git worktree on branch {}: change files freely, the user reviews and \
-                 applies your changes to the real project. Committing is optional.",
-                t.branch.as_deref().unwrap_or("?")
-            ),
+            worktree::Kind::Git => {
+                let wt_branch = t.branch.as_deref().unwrap_or("?");
+                if let Some(target) = t.target_branch.as_deref() {
+                    format!(
+                        " This folder is your own git worktree on local branch {wt_branch}, started from \
+                         existing branch {target}. Change, commit, or rebase freely here — open_pr pushes \
+                         your updates back onto {target}."
+                    )
+                } else {
+                    format!(
+                        " This folder is your own git worktree on branch {wt_branch}: change files freely, the user reviews and \
+                         applies your changes to the real project. Committing is optional."
+                    )
+                }
+            }
             worktree::Kind::Copy => " This folder is your own copy of the project: change files freely, the user \
                  reviews and applies your changes to the real project."
                 .to_string(),
@@ -812,9 +884,11 @@ async fn agent_for(st: &State, slot: &Slot, t: &Thread) -> Result<(Arc<AgentHand
     let mut mcps = vec![thread_shim_spec(t.project_id, t.id)?];
     let mods = active_mods(st, t.project_id);
     mcps.extend(crate::mods::mcp_servers_for(&mods, &dir, def.is_remote()));
-    // When `rtk` mod is active locally, prepend our script-safe RTK PATH shim so noisy
-    // git/cargo/pytest/gh inspection commands are auto-compacted even if the agent forgets `rtk`.
+    // Enable RTK shims for local worker shells.
     if let Some(shim_dir) = crate::mods::ensure_rtk_shim_dir(&mods, def.is_remote()) {
+        if cfg!(target_os = "linux") {
+            def.env.insert("SWARM_RTK_CAPTURE_PID".into(), "self".into());
+        }
         let base_path = def.env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
         let shim_s = shim_dir.to_string_lossy();
         let already = base_path.split(':').any(|p| p == shim_s.as_ref());

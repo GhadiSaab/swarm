@@ -14,7 +14,7 @@ pub struct Store {
 }
 
 /// Schema version stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS threads(
   context_tokens INTEGER NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,
   role TEXT, plan_mode INTEGER NOT NULL DEFAULT 0, plan_state TEXT, pr_url TEXT, task_id INTEGER,
-  budget_state INTEGER NOT NULL DEFAULT 0, budget_base INTEGER NOT NULL DEFAULT 0);
+  budget_state INTEGER NOT NULL DEFAULT 0, budget_base INTEGER NOT NULL DEFAULT 0,
+  target_branch TEXT);
 CREATE TABLE IF NOT EXISTS tasks(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -337,6 +338,15 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {col} {ty};"))?;
             }
         }
+        // v16: existing upstream branch this thread started from or pushes PR/MR updates to
+        let has_target_branch: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'target_branch'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_target_branch {
+            conn.execute_batch("ALTER TABLE threads ADD COLUMN target_branch TEXT;")?;
+        }
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS threads_number ON threads(project_id, number) WHERE number > 0;",
         )?;
@@ -372,7 +382,7 @@ pub struct Project {
 }
 
 const THREAD_COLS: &str =
-    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window, archived, role, plan_mode, plan_state, pr_url, task_id, budget_state, budget_base";
+    "id, project_id, title, harness, model, status, workdir, acp_session_id, error, created_at, updated_at, number, branch, kind, base, finish, changes, tokens_total, tokens_out, cost_usd, effort, tokens_cached, context_tokens, context_window, archived, role, plan_mode, plan_state, pr_url, task_id, budget_state, budget_base, target_branch";
 
 fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
     let status: String = r.get(5)?;
@@ -416,6 +426,7 @@ fn row_to_thread(r: &rusqlite::Row) -> rusqlite::Result<Thread> {
         plan_mode: r.get::<_, i64>(26).unwrap_or(0) != 0,
         plan_state: r.get(27)?,
         pr_url: r.get(28)?,
+        target_branch: r.get(32)?,
         task_id: r.get(29)?,
         budget_state: r.get::<_, i64>(30).unwrap_or(0),
         budget_base: r.get::<_, i64>(31).unwrap_or(0),
@@ -565,6 +576,23 @@ impl Store {
         self.conn.execute(
             "UPDATE threads SET pr_url = CASE WHEN ?1 = '' THEN pr_url ELSE ?1 END, updated_at = ?2 WHERE id = ?3",
             rusqlite::params![url, updated_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_target_branch(&self, id: i64, branch: Option<&str>, updated_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET target_branch = ?1, updated_at = max(updated_at, ?2) WHERE id = ?3",
+            rusqlite::params![branch, updated_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn reopen_budget_window(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET budget_state = CASE WHEN budget_state = 2 THEN 1 ELSE budget_state END,
+               budget_base = CASE WHEN budget_state = 2 THEN tokens_total ELSE budget_base END WHERE id = ?1",
+            [id],
         )?;
         Ok(())
     }
@@ -859,7 +887,7 @@ mod tests {
         assert_eq!(p.coordinator, "claude");
         assert_eq!(p.acp_session_id, None);
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 15);
+        assert_eq!(v, 16);
         for col in ["author", "remote_id"] {
             let has: bool = s
                 .conn
@@ -888,6 +916,7 @@ mod tests {
             "task_id",
             "budget_state",
             "budget_base",
+            "target_branch",
         ] {
             let has: bool = s
                 .conn

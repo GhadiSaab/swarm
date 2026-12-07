@@ -32,6 +32,7 @@ FAKE_MODES: "agent,read-only": advertise these session modes (first = current) a
   permission; in mode "read-only" they are refused instead.
 FAKE_ON: "<substring>=><shell command>": in tools mode, when a prompt contains the
   substring, run the shell command in the session cwd before the prompt's commands.
+             CAPTURE <shell command>: show captured stdout and exit status.
              Several commands may share a line, separated by " ;; ".
              Every prompt is appended to FAKE_LOG as "prompt=<json string>".
 FAKE_LOG: append "cwd=<session cwd>" and "proc_cwd=<process cwd>" lines there.
@@ -256,7 +257,7 @@ def tools_turn(mid, sid, text):
                 return
         elif l.startswith("SAY "):
             chunk(sid, l[4:] + "\n")
-        elif (l.startswith("APPEND ") or l.startswith("SH ")) and current_mode == "read-only":
+        elif l.startswith(("APPEND ", "SH ", "CAPTURE ")) and current_mode == "read-only":
             chunk(sid, f"refused in read-only mode: {l}\n")
         elif l.startswith("APPEND "):
             _, path, line_text = l.split(" ", 2)
@@ -264,6 +265,9 @@ def tools_turn(mid, sid, text):
                 f.write(line_text + "\n")
         elif l.startswith("SH "):
             subprocess.run(l[3:], shell=True, cwd=wd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif l.startswith("CAPTURE "):
+            result = subprocess.run(l[8:], shell=True, cwd=wd, capture_output=True, text=True)
+            chunk(sid, f"{result.stdout}exit={result.returncode}\n")
     if not os.environ.get("FAKE_SCRIPT"):
         chunk(sid, f"{name} done")
     result = {"stopReason": "end_turn"}

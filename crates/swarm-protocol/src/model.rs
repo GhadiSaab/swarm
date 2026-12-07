@@ -208,6 +208,7 @@ impl ThreadStatus {
 
 pub const PERMISSION_ERROR_PREFIX: &str = "Asks for your OK: ";
 pub const STEERED_NOTE: &str = "↳ Delivered mid-turn.";
+pub const SENT_NOW_NOTE: &str = "⚡ Sent now — interrupting current step to run next.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermission {
@@ -284,6 +285,9 @@ pub struct Thread {
     /// the pull request opened for its branch, if any
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// existing remote/upstream branch this thread started from or pushes PR/MR updates to
+    #[serde(default)]
+    pub target_branch: Option<String>,
     /// the board task (internal id) it is working on
     #[serde(default)]
     pub task_id: Option<i64>,
