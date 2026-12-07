@@ -2,6 +2,7 @@ mod accounts;
 mod agent;
 mod config;
 mod daemon;
+mod doctor;
 mod ipc;
 mod mods;
 mod paths;
@@ -36,6 +37,11 @@ enum Cmd {
     Tui,
     /// Run the interactive setup wizard (pick default agent, handle, token mode, or join a shared room)
     Setup,
+    /// Check installed agent CLIs (handshake), daemon build and environment
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the daemon in the foreground
     Daemon,
     /// Talk to the daemon (auto-spawns it)
@@ -560,6 +566,7 @@ fn main() {
     let res = match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Tui => tui::run(false),
         Cmd::Setup => tui::run(true),
+        Cmd::Doctor { json } => doctor::run(json),
         Cmd::McpShim { project, thread, socket } => shim::run(project, thread, socket),
         Cmd::Daemon => daemon::run(),
         Cmd::Ctl { json, cmd } => run_ctl(json, cmd),
