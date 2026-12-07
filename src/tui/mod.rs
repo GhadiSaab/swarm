@@ -184,6 +184,7 @@ pub fn run(force_setup: bool) -> Result<()> {
     crate::ensure_daemon()?;
     let show_setup = force_setup || first_run;
     let welcome = if first_run && !show_setup { found_line() } else { None };
+    let welcome = crate::STALE_DAEMON_NOTICE.get().cloned().or(welcome);
     let cwd = std::env::current_dir()?;
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

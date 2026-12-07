@@ -599,11 +599,61 @@ fn spawn_daemon() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_daemon() -> Result<()> {
-    if daemon_alive() {
-        return Ok(());
+/// Version + git sha + build time of this binary; the daemon reports its own in `Status`.
+pub(crate) const BUILD_ID: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("SWARMY_BUILD_ID"));
+
+/// Set when a stale daemon is left running (threads were busy); the TUI shows it on Home.
+pub(crate) static STALE_DAEMON_NOTICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `Some((daemon_build, working_threads))` when the running daemon is from a different build.
+fn stale_daemon() -> Option<(String, i64)> {
+    let v = ipc::request_sync_with_timeout(&ipc::Request::Status, std::time::Duration::from_secs(3)).ok()?;
+    let build = v.get("build").and_then(|b| b.as_str()).unwrap_or("unknown (pre-handshake build)");
+    if build == BUILD_ID {
+        return None;
     }
-    if std::env::var_os("SWARM_SOCKET").is_some() {
+    // pre-handshake daemons don't report this: read it from the database (read-only)
+    let working = v.get("working_threads").and_then(|w| w.as_i64()).or_else(working_threads_in_db).unwrap_or(-1);
+    Some((build.to_string(), working))
+}
+
+fn working_threads_in_db() -> Option<i64> {
+    let conn = rusqlite::Connection::open_with_flags(paths::db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.query_row("SELECT count(*) FROM threads WHERE status = 'working'", [], |r| r.get(0)).ok()
+}
+
+pub(crate) fn ensure_daemon() -> Result<()> {
+    let remote = std::env::var_os("SWARM_SOCKET").is_some();
+    if daemon_alive() {
+        if remote || std::env::var_os("SWARMY_KEEP_STALE_DAEMON").is_some() {
+            return Ok(());
+        }
+        let Some((build, working)) = stale_daemon() else { return Ok(()) };
+        if working != 0 {
+            let busy = if working < 0 { "an unknown number of".to_string() } else { working.to_string() };
+            let msg = format!(
+                "The running daemon is from another build ({build}; this is {BUILD_ID}). Not restarting it while \
+                 {busy} thread(s) are working. Run `swarmy ctl daemon-restart` when they finish."
+            );
+            eprintln!("swarmy: {msg}");
+            let _ = STALE_DAEMON_NOTICE.set(msg);
+            return Ok(());
+        }
+        eprintln!("swarmy: restarting daemon from another build ({build}) as {BUILD_ID}");
+        stop_daemon()?;
+        // the old daemon may predate the pid file; wait for its socket to go away
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while daemon_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if daemon_alive() {
+            bail!(
+                "a daemon from another build ({build}) is still running and did not stop; stop it manually \
+                 (`pkill -f 'swarm.* daemon'`) or set SWARMY_KEEP_STALE_DAEMON=1"
+            );
+        }
+    }
+    if remote {
         bail!("cannot reach remote Swarmy daemon socket at {}", paths::socket().display());
     }
     spawn_daemon()?;

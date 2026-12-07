@@ -597,6 +597,11 @@ impl Store {
         Ok(())
     }
 
+    /// Threads currently marked `working` (used to decide whether a daemon restart is safe).
+    pub fn count_working_threads(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT count(*) FROM threads WHERE status = 'working'", [], |r| r.get(0))?)
+    }
+
     pub fn list_project_shares(&self) -> Result<Vec<ProjectShare>> {
         let mut st = self.conn.prepare(
             "SELECT project_id, mode, room_id, room_key, endpoint, listen_port, handle, peer_id, share_activity, enabled, created_at

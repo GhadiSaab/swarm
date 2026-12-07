@@ -457,7 +457,17 @@ pub async fn serve_conn(stream: tokio::net::UnixStream, st: Arc<State>) {
             }
         };
         let ok = match req {
-            Request::Status => send(&mut w, &json!({"running": true})).await,
+            Request::Status => {
+                let working = st.db().count_working_threads().unwrap_or(0);
+                let status = json!({
+                    "running": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "build": crate::BUILD_ID,
+                    "pid": std::process::id(),
+                    "working_threads": working,
+                });
+                send(&mut w, &status).await
+            }
             Request::Harnesses => send(&mut w, &harnesses(&st)).await,
             Request::ListProjects => {
                 let r = projects::list(&st.db()).map(Response::Projects);
