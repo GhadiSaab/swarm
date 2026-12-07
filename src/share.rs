@@ -1006,6 +1006,17 @@ pub fn run_relay(listen: &str) -> Result<()> {
     })
 }
 
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never print the room key: it is the only secret protecting a shared project
+        f.debug_struct("Invite")
+            .field("endpoint", &self.endpoint)
+            .field("room_id", &self.room_id)
+            .field("room_key", &"<redacted>")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,16 +1098,5 @@ mod tests {
         };
         let overlaps = overlapping_peers(Some("src/auth.rs\t+5\t-0\tM\nsrc/other.rs\t+1\t-0\tM"), &[pt]);
         assert_eq!(overlaps, vec![("@alex#2".to_string(), vec!["src/auth.rs".to_string()])]);
-    }
-}
-
-impl std::fmt::Debug for Invite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // never print the room key: it is the only secret protecting a shared project
-        f.debug_struct("Invite")
-            .field("endpoint", &self.endpoint)
-            .field("room_id", &self.room_id)
-            .field("room_key", &"<redacted>")
-            .finish()
     }
 }

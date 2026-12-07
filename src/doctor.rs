@@ -147,7 +147,10 @@ fn acp_initialize(
     if let Some(w) = stdin.as_mut() {
         let _ = writeln!(w, "{req}");
     }
-    let stdout = child.stdout.take().expect("piped stdout");
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return Err("no stdout pipe".into());
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {

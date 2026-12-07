@@ -728,8 +728,22 @@ fn run_ctl(json: bool, cmd: CtlCmd) -> Result<()> {
         return Ok(());
     }
     ensure_daemon()?;
+    if matches!(cmd, CtlCmd::Status) {
+        // stable output for scripts; build details live in `swarmy doctor`
+        let v = ipc::request_sync(&ipc::Request::Status)?;
+        let running = v.get("running").and_then(|r| r.as_bool()).unwrap_or(false);
+        println!(
+            "{}",
+            if json {
+                serde_json::json!({ "running": running }).to_string()
+            } else {
+                "swarmy daemon: running".to_string()
+            }
+        );
+        return Ok(());
+    }
     let req = match cmd {
-        CtlCmd::Status => ipc::Request::Status,
+        CtlCmd::Status => unreachable!("handled above"),
         CtlCmd::SocketPath | CtlCmd::DaemonRestart => unreachable!("handled above"),
         CtlCmd::Harnesses => ipc::Request::Harnesses,
         CtlCmd::Projects => ipc::Request::ListProjects,

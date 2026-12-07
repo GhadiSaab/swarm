@@ -1334,19 +1334,29 @@ fn set_mods(st: &State, project: Option<i64>, mods: Option<Vec<String>>) -> Resu
 /// 0700 and refuse a directory owned by someone else: whoever controls it controls the socket.
 fn secure_runtime_dir(dir: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let uid = unsafe { libc::getuid() };
     let mut chain = vec![dir.to_path_buf()];
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         if let Some(parent) = dir.parent() {
             chain.insert(0, parent.to_path_buf());
         }
     }
-    for d in chain {
-        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&d) {
+    for d in &chain {
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(d) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(e).with_context(|| format!("creating {}", d.display()));
             }
         }
+    }
+    // our uid without FFI: the owner of the lock file (created by us if missing; an existing
+    // one must be ours too, or opening it for writing fails)
+    let lock = dir.join("swarm.lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock)
+        .with_context(|| format!("opening {}", lock.display()))?;
+    let uid = std::fs::metadata(&lock)?.uid();
+    for d in chain {
         let meta = std::fs::symlink_metadata(&d)?;
         if !meta.is_dir() || meta.uid() != uid {
             anyhow::bail!("{} is not a directory owned by you; refusing to put the daemon socket there", d.display());

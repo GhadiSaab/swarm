@@ -885,6 +885,25 @@ fn row_to_peer_thread(r: &rusqlite::Row) -> rusqlite::Result<PeerThread> {
     })
 }
 
+impl std::fmt::Debug for ProjectShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never print the room key: it is the only secret protecting a shared project
+        f.debug_struct("ProjectShare")
+            .field("project_id", &self.project_id)
+            .field("mode", &self.mode)
+            .field("room_id", &self.room_id)
+            .field("room_key", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("listen_port", &self.listen_port)
+            .field("handle", &self.handle)
+            .field("peer_id", &self.peer_id)
+            .field("share_activity", &self.share_activity)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Store;
@@ -1041,24 +1060,5 @@ mod tests {
         assert_eq!(n, vec![(1, 1), (3, 2)]);
         assert_eq!(s.thread_by_number(2, 1).unwrap().id, 2);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-impl std::fmt::Debug for ProjectShare {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // never print the room key: it is the only secret protecting a shared project
-        f.debug_struct("ProjectShare")
-            .field("project_id", &self.project_id)
-            .field("mode", &self.mode)
-            .field("room_id", &self.room_id)
-            .field("room_key", &"<redacted>")
-            .field("endpoint", &self.endpoint)
-            .field("listen_port", &self.listen_port)
-            .field("handle", &self.handle)
-            .field("peer_id", &self.peer_id)
-            .field("share_activity", &self.share_activity)
-            .field("enabled", &self.enabled)
-            .field("created_at", &self.created_at)
-            .finish()
     }
 }
